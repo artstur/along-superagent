@@ -125,6 +125,29 @@ export function supportsRecurrence(message:string,quote:string,action:string,con
   return days.includes(weekday)
 }
 
+/** Activity cadence is independent of permission to send a reminder. */
+export function supportsWeeklyActivity(message:string,quote:string,action:string,content:string,at:string,zone:string):boolean {
+  const clause=clauses(message).find(text=>text.includes(quote))
+  if (!clause || denial.test(clause) || /例如|比如|听说|据说|举例|假如|并非|不是|不再|不去|不做|不想|不安排|放弃|改为|\b(?:used to|example|stopped|not)\b/i.test(clause) ||
+      clause.includes('不'+action) ||
+      singleOccurrence(message,content,action) || !mentionsAction(content,quote,action)) return false
+  if (clauses(message).some(text=>text.includes(action)&&denial.test(text))) return false
+  // Check the complete instruction: a shorter quote must not hide a second day or frequency.
+  const sentence=message.split(/[。；;!?！？\n]/).find(text=>text.includes(clause))??clause
+  if (/例如|比如|举例|如果|假如|for example|what if/i.test(sentence) ||
+      /(?:[二两三四五六七八九十多]|[2-9]|\d{2,})\s*次|twice|multiple times|(?:two|three|[2-9]) times/i.test(clause)) return false
+  const before=clause.slice(0,clause.indexOf(action)).replace(/(每(?:个)?(?:周|星期|礼拜))(?:一|1)次/g,'$1')
+  if (!/每(?:个)?(?:周|星期|礼拜)|每逢(?:周|星期)|\b(?:weekly|every week|every (?:mon|tues|wednes|thurs|fri|satur|sun)day)\b/i.test(before)) return false
+  let day:number
+  try { day=localWeekday(at,zone) } catch { return false }
+  const days=weekdays(before)
+  const english=['monday','tuesday','wednesday','thursday','friday','saturday','sunday']
+  english.forEach((word,i)=>{if(before.toLowerCase().includes(word)) days.push(i+1)})
+  if (/周末/.test(before) && day<6) return false
+  if (weekdayOnlyCadence(clause) || /(?:周|星期|礼拜)[一二三四五六日天](?:[、和及至到-]?)[一二三四五六日天](?!点|时)/.test(before)) return false
+  return !days.length || days.every(value=>value===day)
+}
+
 function number(text:string):number {
   if (/^\d+$/.test(text)) return Number(text)
   const n=(s:string)=>'零一二三四五六七八九'.indexOf(s.replace('两','二'))

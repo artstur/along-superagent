@@ -22,7 +22,7 @@ import { isResearchTaskContent } from './recommendation.ts'
 import { z } from 'zod'
 import { healthSnapshotSuperseded, healthFactTypes } from './health-facts.ts'
 import { healthLocalDate, healthTimezone } from './health-daily.ts'
-import { PLAN, declinesReminder, localWeekday, planError, publicPlan, singleOccurrence, supportsRecurrence, weekdayOnlyCadence, type PlanInput, type Repeat } from './reminder-plan.ts'
+import { PLAN, declinesReminder, localWeekday, planError, supportsWeeklyActivity, publicPlan, singleOccurrence, supportsRecurrence, weekdayOnlyCadence, type PlanInput, type Repeat } from './reminder-plan.ts'
 import { TASK_TRIGGER_SCHEMA, type TaskCapability } from './task-trigger.ts'
 import { hasDailyMandate } from './task-schedule.ts'
 import { randomToken, type AlongStore, type ChangeSetRow, type ChangeSetSave, type GoalRevisionRow, type TaskRow } from './store.ts'
@@ -91,10 +91,10 @@ export const ALONG_OPS_SCHEMA = z.array(z.discriminatedUnion('op', [
   z.object({ op: z.literal('goal.update'), fields: z.object({
     title: ALONG_TITLE_SCHEMA.optional(), metric: ALONG_METRIC_SCHEMA.optional(), context: ALONG_CONTEXT_SCHEMA.optional() }).strict() }).strict(),
   z.object({ op: z.literal('goal.archive') }).strict(),
-  z.object({ op: z.literal('task.create'), arrangement:ARRANGEMENT.optional().describe('Single manual activity in the current user chat. Supply its own preparation, real activity and confirmation times; scheduled_at outside this object is the reminder.'), trigger:TASK_TRIGGER_SCHEMA.optional(), reminder_plan: PLAN.optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA, scheduled_at: ALONG_ISO_SCHEMA.optional(),
+  z.object({ op: z.literal('task.create'), weekly_activity:z.object({evidence:z.string().trim().min(2).max(300),action:z.string().trim().min(2).max(100)}).strict().optional().describe('Untimed weekly human activity explicitly requested in the current chat. Supply the first arrangement and a user waiting trigger. The evidence quotes the recurring action.'), arrangement:ARRANGEMENT.optional().describe('Single manual activity in the current user chat. Supply its own preparation, real activity and confirmation times; scheduled_at outside this object is the reminder.'), trigger:TASK_TRIGGER_SCHEMA.optional(), reminder_plan: PLAN.optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA, scheduled_at: ALONG_ISO_SCHEMA.optional(),
     task_client_id: ALONG_ID_SCHEMA.optional() }).strict(),
   z.object({ op: z.literal('task.update'), task_id: ALONG_ID_SCHEMA, base_revision: ALONG_BASE_REVISION_SCHEMA,
-    fields: z.object({ arrangement:ARRANGEMENT.optional(), trigger:z.union([TASK_TRIGGER_SCHEMA,z.literal('keep')]).optional(), reminder_plan: z.union([PLAN,z.literal('keep')]).optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA.optional(), scheduled_at: ALONG_ISO_SCHEMA.nullable().optional(),
+    fields: z.object({ occurrence_ref:z.object({id:ALONG_ID_SCHEMA,revision:z.number().int().positive()}).strict().optional().describe('Required with arrangement when rescheduling one weekly occurrence.'), arrangement:ARRANGEMENT.optional(), trigger:z.union([TASK_TRIGGER_SCHEMA,z.literal('keep')]).optional(), reminder_plan: z.union([PLAN,z.literal('keep')]).optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA.optional(), scheduled_at: ALONG_ISO_SCHEMA.nullable().optional(),
       status: z.enum(['open', 'done', 'cancelled']).optional() }).strict() }).strict(),
   z.object({ op: z.literal('task.cancel'), task_id: ALONG_ID_SCHEMA, base_revision: ALONG_BASE_REVISION_SCHEMA }).strict(),
 ])).min(1)
@@ -380,15 +380,30 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       return refuse('invalid','task_trigger_required')
     if(fields.trigger==='keep'&&(!priorTrigger||reopening||fields.content!==undefined&&fields.content!==existing?.content))return refuse('invalid','cannot_keep_task_trigger')
     const trigger=fields.trigger==='keep'?priorTrigger?.definition:fields.trigger??priorTrigger?.definition
+    const weekly=op.op==='task.create'?op.weekly_activity:undefined
+    const reference=op.op==='task.update'?op.fields.occurrence_ref:undefined
+    const target=reference&&existing?store.occurrences.byId(scope.userId,existing.id,reference.id):undefined
+    if (weekly || existing?.occurrence?.weekly) {
+      if (trigger?.actor!=='user'||trigger.kind!=='waiting'||trigger.resume!=='user_input'||trigger.conditions?.length||
+          fields.scheduled_at||fields.repeat||plan&&plan!=='keep'&&plan.state!=='off')
+        return refuse('invalid','weekly_activity_requires_untimed_user_task')
+      if (weekly && (!fields.arrangement || !userMessage?.timezone ||
+          !supportsWeeklyActivity(userMessage.text,weekly.evidence,weekly.action,fields.content??'',fields.arrangement.scheduled_at,userMessage.timezone) ||
+          Date.parse(fields.arrangement.scheduled_at)<Date.now()-7*86400000))
+        return refuse('invalid','weekly_activity_requires_current_mandate')
+      if (op.op==='task.update' && fields.arrangement && (!target?.weekly || target.revision!==reference?.revision ||
+          !['pending','unconfirmed'].includes(target.result))) return refuse('conflicted','occurrence_changed')
+    }
+    if (reference && (!target?.weekly || !fields.arrangement)) return refuse('invalid','invalid_occurrence_reference')
     if (fields.arrangement || existing?.occurrence) {
       if (trigger?.actor!=='user' || (fields.repeat && fields.repeat!=='once') || (existing && store.health.daily(existing.id)))
         return refuse('invalid','single_manual_arrangement_required')
       if (op.op==='task.update' && op.fields.status!==undefined)
         return refuse('invalid','occurrence_result_requires_feedback')
-      if (fields.arrangement && (!message?.timezone || message.audience!=='conversation' || message.role!=='user' ||
+      if (fields.arrangement && (!message?.timezone || !store.isCurrentChatInput(scope.userId,message.eventId,goalId) || message.audience!=='conversation' || message.role!=='user' ||
           store.findInboxEvent(scope.userId,message.eventId)?.eventType!=='along.user_message' ||
           (goalId && !store.messageLinkedToGoal(message.id,goalId)) ||
-          existing && (existing.status!=='open' || existing.occurrence && !['pending','unconfirmed'].includes(existing.occurrence.result))))
+          existing && (existing.status!=='open' || existing.occurrence && !['pending','unconfirmed'].includes((target??existing.occurrence).result))))
         return refuse('invalid','arrangement_requires_current_chat')
       if (fields.arrangement) {
         try { new Intl.DateTimeFormat('en',{timeZone:message!.timezone}) }
@@ -568,7 +583,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     ticketId: scope.ticketId, assignmentId: scope.assignmentId, reason: input.reason, ops: input.ops,
     derivedFromChangeset: input.derived_from_changeset })
 
-  const touchedTasks: { task_id: string; task_client_id?: string; revision: number; status: TaskRow['status'] }[] = []
+  const touchedTasks: { task_id: string; occurrence_id?:string; task_client_id?: string; revision: number; status: TaskRow['status'] }[] = []
   const current = createOp === undefined ? store.currentGoalRevision(goalId!) : undefined
   let title = snapshot !== undefined ? snapshot.title : current?.title
   let metric = snapshot !== undefined ? snapshot.metric : current?.metric
@@ -637,7 +652,8 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       else if (op.repeat === 'daily' && message) store.health.setDaily(task.id, {
         eventId: message.eventId, zone: message.timezone!, wallTime: op.scheduled_at! })
       if(op.trigger)store.triggers.put(store.assertTaskOwner(scope.userId,task.id),op.trigger,input.input_version)
-      if (op.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.arrangement,message!.timezone!)
+      if (op.weekly_activity && op.arrangement) store.occurrences.planWeekly(task.id,message!.timezone!,op.arrangement,message!.eventId,new Date().toISOString())
+      else if (op.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.arrangement,message!.timezone!)
       touchedTasks.push({ task_id: task.id, revision, status: 'open',
         ...(op.task_client_id !== undefined ? { task_client_id: op.task_client_id } : {}) })
     } else if (op.op === 'task.update') {
@@ -667,8 +683,12 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         store.triggers.put(task,d.actor==='agent'&&d.kind==='time'&&d.notify_before===undefined&&preserveNotice?{...d,notify_before:true}:d,input.input_version)
       }
       if(plan&&plan!=='keep'&&plan.state==='off'&&plan.reason==='opt_out')store.triggers.cancel(scope.userId,task.id)
-      if (op.fields.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.fields.arrangement,message!.timezone!)
-      touchedTasks.push({ task_id: op.task_id, revision, status })
+      if (op.fields.arrangement && op.fields.occurrence_ref) {
+        const item=store.occurrences.byId(scope.userId,task.id,op.fields.occurrence_ref.id)!
+        if (item.revision!==op.fields.occurrence_ref.revision) throw Error('occurrence_changed')
+        store.occurrences.reschedule(item,op.fields.arrangement,message!.timezone!)
+      } else if (op.fields.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.fields.arrangement,message!.timezone!)
+      touchedTasks.push({ task_id: op.task_id, revision, status, ...(op.fields.occurrence_ref?{occurrence_id:op.fields.occurrence_ref.id}:{}) })
     } else if (op.op === 'task.cancel') {
       const revision = store.appendTaskRevision({ taskId: op.task_id, userId: scope.userId, status: 'cancelled',
         basisChangeset: changesetId, originEventId })
@@ -683,7 +703,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
   }
   for (const task of touchedTasks) {
     store.appendSync({ userId: scope.userId, kind: 'task_updated', goalId, taskId: task.task_id, changesetId,
-      payload: { task_id: task.task_id, goal_id: goalId, status: task.status, revision: task.revision } })
+      payload: { task_id: task.task_id, goal_id: goalId, status: task.status, revision: task.revision, ...(task.occurrence_id?{occurrence_id:task.occurrence_id}:{}) } })
   }
   if (reminderNotes.length && userMessage) {
     const root=store.conversationRoot(scope.userId,userMessage.eventId)

@@ -47,6 +47,7 @@ export interface GoalRevisionRow {
 export interface TaskRow {
   id: string; goalId: string; userId: string; status: 'open' | 'done' | 'cancelled'; content: string
   scheduledAt?: string; reminderPlan?: ReminderPlan; previousDailyOccurrence?: string; completedFeedbackEventId?: string; currentRevision: number; createdAt: string; updatedAt: string
+  additionalOccurrences?: ManualOccurrence[]
   occurrence?: ManualOccurrence
   execution?: TaskExecutionSummary
   trigger?: TaskTriggerView
@@ -297,10 +298,10 @@ export class AlongStore {
       originEventId: this.opt(row.origin_event_id), createdAt: this.text(row.created_at) }
   }
   private taskRow(row: Record<string, SQLInputValue>): TaskRow {
-    const occurrence=this.occurrences.once(this.text(row.user_id),this.text(row.id))
+    const [occurrence,...additionalOccurrences]=this.occurrences.projected(this.text(row.id))
     return { id: this.text(row.id), goalId: this.text(row.goal_id), userId: this.text(row.user_id),
       status: this.text(row.status) as TaskRow['status'], content: this.text(row.content), scheduledAt: this.opt(row.scheduled_at),
-      ...(occurrence?{occurrence}:{}),
+      ...(occurrence?{occurrence}:{}), ...(additionalOccurrences.length?{additionalOccurrences}:{}),
       reminderPlan: this.health.reminderPlan(this.text(row.id)),
       previousDailyOccurrence: this.health.previousDailyOccurrence(this.text(row.id), this.int(row.current_revision)),
       completedFeedbackEventId: this.opt(row.completed_feedback_event_id), currentRevision: this.int(row.current_revision),
@@ -659,10 +660,13 @@ export class AlongStore {
 
   refreshOccurrenceDeadlines(userId:string,now:string) {
     this.atomic(()=>{
-      for (const row of this.occurrences.expire(userId,now)) {
+      const advanced=this.occurrences.advance(userId,now)
+      const expired=this.occurrences.expire(userId,now)
+      for (const row of [...advanced,...expired]) {
         const task=this.assertTaskOwner(userId,String(row.task_id))
         this.appendSync({userId,goalId:task.goalId,taskId:task.id,kind:'task_updated',
-          payload:{task_id:task.id,goal_id:task.goalId,status:task.status,revision:task.currentRevision}})
+          payload:{task_id:task.id,goal_id:task.goalId,status:task.status,revision:task.currentRevision,
+            ...(row.id?{occurrence_id:row.id}:{})}})
       }
     })
   }
@@ -671,10 +675,19 @@ export class AlongStore {
   workspaceSync(userId: string, afterSeq: number, limit: number, conversationVersion = 1): Page<SyncItem> {
     this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
     const page = this.syncPage(userId, afterSeq, limit)
+    const goals=new Map<string,GoalDetail>()
     return { ...page, items: page.items.map(item => {
       const message = item.messageId === undefined ? undefined : this.getMessage(userId, item.messageId)
-      const snapshot = item.goalId === undefined ? {} : { snapshot: this.goalDetail(userId, item.goalId) }
+      if (item.goalId && !goals.has(item.goalId)) goals.set(item.goalId,this.readGoalDetail(userId,item.goalId))
+      const snapshot=item.goalId ? {snapshot:goals.get(item.goalId)!} : {}
       const payload = { ...item.payload as Record<string,unknown> }
+      if (item.kind==='task_updated' && item.taskId && typeof payload.occurrence_id==='string') {
+        const occurrence=this.occurrences.byId(userId,item.taskId,payload.occurrence_id)
+        const task=this.getTask(userId,item.taskId)
+        if (occurrence && task?.goalId===item.goalId) {
+          payload.changed_task={...task,additionalOccurrences:undefined,occurrence}
+        }
+      }
       // A historical model-labelled ask has no host authority to alert a person. Project safely without
       // mutating its original audit/outbox row or refreshing the notification's age.
       if (message && this.one("SELECT 1 FROM message_audience_audit WHERE user_id=? AND message_id=? UNION ALL SELECT 1 FROM health_dispatch WHERE user_id=? AND 'followup_'||event_id=? AND json_extract(result,'$.outcome')='ask' LIMIT 1",userId,message.id,userId,message.eventId)) payload.classification_only=true
@@ -756,13 +769,17 @@ export class AlongStore {
   }
   /** Goal detail: current revision, the goal's tasks, and the most recent change notes. */
   goalDetail(userId: string, goalId: string): GoalDetail {
+    this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
+    return this.readGoalDetail(userId,goalId)
+  }
+  private readGoalDetail(userId:string,goalId:string):GoalDetail {
     return this.atomic(() => ({
       hasAutomaticTasks: Boolean(this.one(`SELECT 1 FROM task_trigger r JOIN user_task t ON t.id=r.task_id
         WHERE r.user_id=? AND t.user_id=r.user_id AND t.goal_id=? AND t.status!='cancelled'
         AND json_extract(r.definition,'$.actor')='agent' LIMIT 1`,userId,goalId)),
       occurrenceContract:1 as const,goal: this.assertGoalOwner(userId, goalId),
       revision: this.currentGoalRevision(goalId),
-      tasks: this.listTasks(userId, { goalId }, { limit: MAX_PAGE }).items.map(task => ({ ...task, execution: this.taskExecution(userId, task.id) })),
+      tasks: this.listTasks(userId, { goalId }, { limit: MAX_PAGE }).items.map(task => ({ ...task, execution: taskExecution(this.db,userId,task) })),
       recentChangesets: this.changeSetsByGoal(userId, goalId, { limit: 5 }).items,
       dataSources: this.goalDataSources(userId, goalId),
     }))
@@ -806,8 +823,26 @@ export class AlongStore {
     if (filter.goalId !== undefined) { conditions.push('goal_id = ?'); values.push(filter.goalId) }
     if (filter.automatic) conditions.push(`status!='cancelled' AND EXISTS (SELECT 1 FROM task_trigger r
       WHERE r.task_id=user_task.id AND r.user_id=user_task.user_id AND json_extract(r.definition,'$.actor')='agent')`)
-    else if (filter.history) conditions.push(`(status='done' OR id IN (SELECT task_id FROM task_occurrence
-      WHERE (result='ignored' AND user_task.status='cancelled') OR (result='unconfirmed' AND user_task.status='open')))`)
+    else if (filter.history) {
+      this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
+      const key=decodeKeyCursor(cursor.cursor)
+      const rows=this.all(`SELECT * FROM (
+        SELECT t.*,o.id AS occurrence_id,COALESCE(json_extract(o.arrangement,'$.scheduled_at'),t.updated_at) AS history_at,
+          COALESCE(o.id,t.id) AS history_id FROM user_task t LEFT JOIN task_occurrence o ON o.task_id=t.id
+        WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND
+          ((o.id IS NULL AND t.status='done') OR (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open'))
+        AND NOT EXISTS (SELECT 1 FROM task_trigger r WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent')
+      ) WHERE (? IS NULL OR (history_at,history_id)<(?,?)) ORDER BY history_at DESC,history_id DESC LIMIT ?`,
+        userId,filter.goalId,filter.goalId,key?.[0],key?.[0],key?.[1],limit)
+      const items=rows.map(row=>{
+        const task=this.taskRow(row)
+        delete task.additionalOccurrences
+        if (row.occurrence_id) task.occurrence=this.occurrences.byId(userId,task.id,String(row.occurrence_id))
+        return task
+      })
+      const last=rows.at(-1)
+      return {items,nextCursor:last&&rows.length===limit?encodeKeyCursor(String(last.history_at),String(last.history_id)):undefined}
+    }
     else if (filter.status !== undefined) { conditions.push('status = ?'); values.push(filter.status) }
     const key = decodeKeyCursor(cursor.cursor)
     if (key !== undefined) { conditions.push('(updated_at < ? OR (updated_at = ? AND id < ?))'); values.push(key[0], key[0], key[1]) }
