@@ -28,6 +28,7 @@ import { recommendedSources, type DataSourceInput, type GoalDataSource } from '.
 import { taskExecution, type TaskExecutionSummary } from './task-execution.ts'
 import { TaskIssueStore } from './task-issue.ts'
 import { GoalEventLinks } from './goal-event-link.ts'
+import { healthProgressInvalidated, sameProgressText, type GoalProgress, type GoalProgressEvidence } from './goal-progress.ts'
 import { SuggestionStore } from './task-suggestion.ts'
 import { TaskOccurrenceStore, type ManualOccurrence } from './task-occurrence.ts'
 import { TaskTriggerStore, type TaskTriggerView } from './task-trigger.ts'
@@ -147,7 +148,7 @@ export interface SyncItem {
   messageId?: string; changesetId?: string; payload: unknown; createdAt: string; deliveredAt?: string
 }
 
-export interface GoalDetail { decisionIssues?:ReturnType<TaskIssueStore['affected']>; linkedProgress?:string[]; suggestions?:ReturnType<SuggestionStore['visible']>; hasAutomaticTasks?:boolean; occurrenceContract?:1; goal: GoalRow; revision?: GoalRevisionRow; tasks: TaskRow[]; recentChangesets: ChangeSetRow[]; dataSources: GoalDataSource[] }
+export interface GoalDetail { decisionIssues?:ReturnType<TaskIssueStore['affected']>; linkedProgress?:string[]; latestProgress?:GoalProgress; suggestions?:ReturnType<SuggestionStore['visible']>; hasAutomaticTasks?:boolean; occurrenceContract?:1; goal: GoalRow; revision?: GoalRevisionRow; tasks: TaskRow[]; recentChangesets: ChangeSetRow[]; dataSources: GoalDataSource[] }
 
 /** Thrown when a resource is missing **or** belongs to another user — one shape for both, so existence never leaks (BC-07-05). */
 export class OwnershipError extends Error {
@@ -678,6 +679,7 @@ export class AlongStore {
       }
       this.run("UPDATE delivery SET status='filtered',last_error='workspace_reset' WHERE user_id=? AND status IN ('pending','failed')", userId)
       this.run('DELETE FROM health_review_schedule WHERE user_id=?', userId)
+      this.run('DELETE FROM goal_progress WHERE user_id=?', userId)
       this.memory.retirePending(userId, new Date().toISOString())
       const messageSeq = Number(this.scalar('SELECT COALESCE(MAX(seq),0) FROM message WHERE user_id=?', userId))
       // Reserve a new sync sequence even for an empty workspace, including native reminder reconciliation.
@@ -713,8 +715,10 @@ export class AlongStore {
         WHERE o.result='pending' AND j.key IN ('prepare_at','action_at','action_until','confirm_until')
       UNION ALL SELECT d.end_at FROM task_step_day d JOIN active ON active.id=d.task_id
       UNION ALL SELECT s.expires_at FROM task_suggestion s JOIN goal g ON g.id=s.goal_id
-        WHERE s.user_id=? AND g.status='active' AND s.state='pending')
-      SELECT at FROM boundaries WHERE julianday(at)>julianday(?) ORDER BY julianday(at) LIMIT 1`,userId,userId,serverTime)
+        WHERE s.user_id=? AND g.status='active' AND s.state='pending'
+      UNION ALL SELECT p.valid_until FROM goal_progress p JOIN goal g ON g.id=p.goal_id
+        WHERE p.user_id=? AND g.status='active' AND p.text IS NOT NULL)
+      SELECT at FROM boundaries WHERE julianday(at)>julianday(?) ORDER BY julianday(at) LIMIT 1`,userId,userId,userId,serverTime)
     return {serverTime,nextBoundary:row?String(row.at):null}
   }
 
@@ -735,7 +739,15 @@ export class AlongStore {
     const goals=new Map<string,GoalDetail>()
     return { ...page, items: page.items.map(item => {
       const message = item.messageId === undefined ? undefined : this.getMessage(userId, item.messageId)
-      if (item.goalId && !goals.has(item.goalId)) goals.set(item.goalId,this.readGoalDetail(userId,item.goalId))
+      if (item.goalId && !goals.has(item.goalId)) {
+        const detail=this.readGoalDetail(userId,item.goalId)
+        detail.recentChangesets=detail.recentChangesets.flatMap(change=>{
+          if (!Array.isArray(change.ops)) return [change]
+          const ops=change.ops.filter(op=>op?.op!=='progress.record'&&op?.op!=='progress.clear')
+          return ops.length ? [{...change,ops}] : []
+        })
+        goals.set(item.goalId,detail)
+      }
       const snapshot=item.goalId ? {snapshot:goals.get(item.goalId)!} : {}
       const payload = { ...item.payload as Record<string,unknown> }
       if (item.kind==='task_updated' && item.taskId && typeof payload.occurrence_id==='string') {
@@ -829,6 +841,65 @@ export class AlongStore {
     this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
     return this.readGoalDetail(userId,goalId)
   }
+  goalProgress(userId: string, goalId: string): GoalProgressEvidence | undefined {
+    if (this.assertGoalOwner(userId, goalId).status !== 'active') return undefined
+    const row = this.one('SELECT * FROM goal_progress WHERE user_id=? AND goal_id=? AND text IS NOT NULL', userId, goalId)
+    if (!row || (row.valid_until !== null && Date.parse(String(row.valid_until)) <= Date.now())) return undefined
+    return { text: String(row.text), occurredAt: String(row.occurred_at),
+      ...(row.valid_until === null ? {} : { validUntil: String(row.valid_until) }),
+      sourceKind: row.source_kind === 'health' ? 'health' : 'chat', sourceId: String(row.source_id) }
+  }
+  progressDuplicatesTask(userId: string, goalId: string, text: string): boolean {
+    return this.hasMatchingTaskProgress(userId,goalId,text,this.snapshotTasks(userId,goalId),this.links.notes(userId,goalId))
+  }
+  private hasMatchingTaskProgress(userId:string,goalId:string,text:string,
+    tasks:ReturnType<AlongStore['snapshotTasks']>,notes:string[]):boolean {
+    if (notes.some(note=>sameProgressText(text,note))) return true
+    return tasks.some(task => task.status!=='cancelled' &&
+      (sameProgressText(text,task.content.split('\n')[0]!) ||
+        task.execution.records.some(record => {
+          if (record.summary && sameProgressText(text,record.summary)) return true
+          if (!record.recommendationEventId) return false
+          const result=this.one(`SELECT json_extract(o.payload,'$.recommendation.summary') AS summary FROM sync_outbox o
+            JOIN message m ON m.id=o.message_id AND m.user_id=o.user_id
+            WHERE o.user_id=? AND o.goal_id=? AND o.task_id=? AND m.event_id=? AND json_valid(o.payload)
+            ORDER BY o.seq DESC LIMIT 1`,userId,goalId,task.id,record.recommendationEventId)
+          return typeof result?.summary==='string' && sameProgressText(text,result.summary)
+        })))
+  }
+  recordGoalProgress(userId: string, goalId: string, value: GoalProgressEvidence, changesetId?: string): boolean {
+    return this.atomic(() => {
+      if (this.assertGoalOwner(userId, goalId).status !== 'active') return false
+      const result = this.run(`INSERT INTO goal_progress(goal_id,user_id,source_kind,source_id,occurred_at,text,valid_until)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(goal_id) DO UPDATE SET source_kind=excluded.source_kind, source_id=excluded.source_id,
+        occurred_at=excluded.occurred_at,text=excluded.text,valid_until=excluded.valid_until
+        WHERE goal_progress.user_id=excluded.user_id AND goal_progress.occurred_at<excluded.occurred_at
+          AND (goal_progress.text IS NULL OR (goal_progress.source_id<>excluded.source_id
+            AND (excluded.source_kind<>'health' OR goal_progress.source_kind<>'health'
+              OR goal_progress.valid_until IS NOT excluded.valid_until)))`,
+      goalId,userId,value.sourceKind,value.sourceId,value.occurredAt,value.text,value.validUntil)
+      if (Number(result.changes) === 0) return false
+      this.appendSync({userId,goalId,changesetId,kind:'goal_updated',payload:{}})
+      return true
+    })
+  }
+  showsStepsInTasks(userId: string, goalId: string, windowEnd: string): boolean {
+    this.assertGoalOwner(userId, goalId)
+    return !!this.one(`SELECT 1 FROM task_step_day d JOIN user_task t ON t.id=d.task_id
+      WHERE t.user_id=? AND t.goal_id=? AND t.status<>'cancelled' AND julianday(d.end_at)=julianday(?) LIMIT 1`,
+    userId,goalId,windowEnd)
+  }
+  clearGoalProgress(userId: string, goalId: string, occurredAt: string, sourceId?: string, changesetId?: string): boolean {
+    return this.atomic(() => {
+      this.assertGoalOwner(userId, goalId)
+      const result = this.run(`UPDATE goal_progress SET text=NULL,valid_until=NULL,occurred_at=MAX(occurred_at,?)
+        WHERE user_id=? AND goal_id=? AND text IS NOT NULL AND (? IS NULL OR source_id=?)`,
+      occurredAt,userId,goalId,sourceId,sourceId)
+      if (Number(result.changes) === 0) return false
+      this.appendSync({userId,goalId,changesetId,kind:'goal_updated',payload:{}})
+      return true
+    })
+  }
   private snapshotTasks(userId:string,goalId:string) {
     const recent=this.listTasks(userId,{goalId},{limit:MAX_PAGE}).items
     if (recent.length===MAX_PAGE) {
@@ -841,17 +912,27 @@ export class AlongStore {
     return recent.map(task=>({...task,execution:taskExecution(this.db,userId,task)}))
   }
   private readGoalDetail(userId:string,goalId:string):GoalDetail {
-    return this.atomic(() => ({
-      hasAutomaticTasks: Boolean(this.one(`SELECT 1 FROM task_trigger r JOIN user_task t ON t.id=r.task_id
-        WHERE r.user_id=? AND t.user_id=r.user_id AND t.goal_id=? AND t.status!='cancelled'
-        AND json_extract(r.definition,'$.actor')='agent' LIMIT 1`,userId,goalId)),
-      decisionIssues:this.issues.affected(userId,goalId),linkedProgress:this.links.notes(userId,goalId),suggestions:this.suggestions.visible(userId,goalId,new Date().toISOString()),
-      occurrenceContract:1 as const,goal: this.assertGoalOwner(userId, goalId),
-      revision: this.currentGoalRevision(goalId),
-      tasks: this.snapshotTasks(userId,goalId),
-      recentChangesets: this.changeSetsByGoal(userId, goalId, { limit: 5 }).items,
-      dataSources: this.goalDataSources(userId, goalId),
-    }))
+    return this.atomic(() => {
+      const progress=this.goalProgress(userId,goalId)
+      const tasks=this.snapshotTasks(userId,goalId),linkedProgress=this.links.notes(userId,goalId)
+      const metric=this.currentGoalRevision(goalId)?.metric as {type?: string} | undefined
+      const alreadyShown=progress && (this.hasMatchingTaskProgress(userId,goalId,progress.text,tasks,linkedProgress) ||
+        progress.sourceKind==='health' && metric?.type==='steps' && progress.validUntil && this.showsStepsInTasks(userId,goalId,progress.validUntil))
+      const latestProgress=progress&&!alreadyShown?{text:progress.text,occurredAt:progress.occurredAt,
+        ...(progress.validUntil?{validUntil:progress.validUntil}:{})}:undefined
+      return {
+        hasAutomaticTasks: Boolean(this.one(`SELECT 1 FROM task_trigger r JOIN user_task t ON t.id=r.task_id
+          WHERE r.user_id=? AND t.user_id=r.user_id AND t.goal_id=? AND t.status!='cancelled'
+          AND json_extract(r.definition,'$.actor')='agent' LIMIT 1`,userId,goalId)),
+        decisionIssues:this.issues.affected(userId,goalId),linkedProgress,suggestions:this.suggestions.visible(userId,goalId,new Date().toISOString()),
+        ...(latestProgress?{latestProgress}:{}),
+        occurrenceContract:1 as const,goal: this.assertGoalOwner(userId, goalId),
+        revision: this.currentGoalRevision(goalId),
+        tasks,
+        recentChangesets: this.changeSetsByGoal(userId, goalId, { limit: 5 }).items,
+        dataSources: this.goalDataSources(userId, goalId),
+      }
+    })
   }
   /** Display recommendations are scoped to a goal; they never grant access to an account. */
   goalDataSources(userId: string, goalId: string): GoalDataSource[] {
@@ -1027,6 +1108,19 @@ export class AlongStore {
 
   // ---- health summaries (D5; the receiver derives `adapter`, the store never trusts a client claim) ------------------------
 
+  private invalidateHealthProgress(userId: string, current: HealthSummaryRow): void {
+    const candidates = this.all(`SELECT p.goal_id,h.* FROM goal_progress p JOIN health_summary h ON h.id=p.source_id
+      JOIN goal g ON g.id=p.goal_id AND g.status='active'
+      WHERE p.user_id=? AND h.user_id=p.user_id AND p.source_kind='health' AND p.text IS NOT NULL AND h.type=?`,userId,current.type)
+    for (const row of candidates) {
+      const goalId=String(row.goal_id), evidence=this.healthRow(row)
+      if (Date.parse(current.metricVersion) > Date.parse(evidence.metricVersion) &&
+          healthProgressInvalidated(this.currentGoalRevision(goalId)?.metric,evidence,current)) {
+        this.clearGoalProgress(userId,goalId,new Date(current.metricVersion).toISOString(),evidence.id)
+      }
+    }
+  }
+
   /** Saves one row per summary type, idempotent per `(user, event, type)`; unknown availability is refused. */
   saveHealthSummary(userId: string, envelope: HealthSummaryEvent, adapter: 'known' | 'pending'): void {
     this.atomic(() => {
@@ -1065,6 +1159,10 @@ export class AlongStore {
           const currentId = newer ? `hs:${userId}:${envelope.eventId}:${summary.type}` : previous!.id
           this.run(`UPDATE health_summary SET superseded=CASE WHEN id=? THEN 0 ELSE 1 END WHERE user_id=? AND type=?`,
             currentId, userId, summary.type)
+          if ((newer || summary.availability==='no_permission') && adapter==='known') {
+            const persisted=this.one('SELECT * FROM health_summary WHERE id=?',`hs:${userId}:${envelope.eventId}:${summary.type}`)
+            if (persisted) this.invalidateHealthProgress(userId,this.healthRow(persisted))
+          }
         }
       }
     })

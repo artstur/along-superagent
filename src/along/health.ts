@@ -27,6 +27,7 @@ import { healthLocalDate, healthTimezone } from './health-daily.ts'
 import { MAX_TASK_RESULT_TEXT, ResultPresentationSchema, textPresentation, recommendationPresentation, legacyTaskResultPreview } from './result-presentation.ts'
 import { healthSummaryIsCurrent, significantHealthChange, healthSnapshotSuperseded } from './health-facts.ts'
 import { wellFormedProductText } from './product-text.ts'
+import { verifiedHealthProgress } from './goal-progress.ts'
 export { healthSummaryIsCurrent, significantHealthChange } from './health-facts.ts'
 
 /** Typed goal crossings bypass noise thresholds; never infer numeric targets from prose. */
@@ -506,8 +507,16 @@ export class HealthFollowup {
           const state = store.health.state(goal.id)
           const savedClock=store.health.reviewSchedule(goal.id),observedZone=healthTimezone(observed)
           const timezoneChanged=savedClock?.inputVersion===version&&observedZone!==undefined&&savedClock.timezone!==observedZone
-          const metric = store.currentGoalRevision(goal.id)?.metric
+          const revision = store.currentGoalRevision(goal.id)
+          const metric = revision?.metric
           const watched: readonly string[] = state?.inputVersion === version ? state.types : HEALTH_SUMMARY_TYPES
+          if (revision && state?.inputVersion === version) {
+            for (const current of summaries.filter(row => watched.includes(row.type))) {
+              const progress = verifiedHealthProgress(metric,revision.title,current,state.baseline.find(row=>row.type===current.type),Date.now())
+              if (progress && !(current.type==='steps' && store.showsStepsInTasks(userId,goal.id,progress.validUntil!)) &&
+                  !store.progressDuplicatesTask(userId,goal.id,progress.text)) store.recordGoalProgress(userId,goal.id,progress)
+            }
+          }
           const unchanged = (
             state?.inputVersion === version &&
             !timezoneChanged &&
