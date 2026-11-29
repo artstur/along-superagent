@@ -72,6 +72,26 @@ it('archives at confirmation cutoff, allows historical completion and never trea
   expect(createInbox(db).acceptEvent(backfill,who).status).toBe('accepted')
   expect(db.getTask(who.userId,t.id)?.occurrence?.result).toBe('completed')
 })
+it('pages completed Agent work alongside user history while open automatic queries exclude it',()=>{
+  const user=plan()
+  const done=db.insertTask({...who,goalId,content:'核对徒步费用'})
+  db.triggers.put(done,{actor:'agent',capability:'research',kind:'immediate'},1)
+  db.appendTaskRevision({...who,taskId:done.id,status:'done'})
+
+  const open=db.insertTask({...who,goalId,content:'继续查路线'})
+  db.triggers.put(open,{actor:'agent',capability:'research',kind:'immediate'},1)
+  vi.setSystemTime(new Date(arrangement.confirm_until))
+
+  const filter={goalId,history:true}
+  const first=db.listTasks(who.userId,filter,{limit:1})
+  expect(first.items.map(t=>t.id)).toEqual([user.id])
+  expect(first.nextCursor).toBeDefined()
+  expect(db.listTasks(who.userId,filter,{limit:1,cursor:first.nextCursor}).items).toMatchObject([
+    {id:done.id,status:'done',trigger:{actor:'agent'}},
+  ])
+  expect(db.listTasks(who.userId,{goalId,automatic:true,status:'open'}).items.map(t=>t.id)).toEqual([open.id])
+  expect(db.listTasks(who.userId,{goalId,automatic:true}).items.map(t=>t.id)).toEqual(expect.arrayContaining([done.id,open.id]))
+})
 it('accepts an ignore during preparation and refuses a completion on an automatic task',()=>{
   const t=plan(),o=t.occurrence!
   expect(createInbox(db).acceptEvent(action(t.id,o.id,1,'ignore','task.ignored'),who).status).toBe('accepted')
