@@ -6,13 +6,21 @@
 
 用户意图、当前目标及约束 → Router → 原目标 Worker → 通用研究/徒步 skill → `along_web_search` / `along_web_fetch` → 绑定 scope 的持久证据 → 结构化推荐 → 原 message sync → App 卡片 → 既有 Notification 模块。
 
-工具复用 `ctx.web.search/fetch` 与 DSH 凭据管理。[DeepSeek 官方 Search & Fetch](https://api-docs.deepseek.com/guides/search/) 是可供产品调用的真实 API。本功能要求 profile 明确固定 `deepseek-search-api` / `deepseek-fetch-api`；每次操作通过公开 settings descriptor 核实，避免回退到能访问内网的 HTTP provider。旧 DSH 没有 web 服务时返回 unavailable，业务工具不接触密钥。`web-deepseek-api.sendOriginalQuestion:false` 必须显式设置并逐次核实，避免provider默认将当前原始对话加入 ori_question。
+工具复用 `ctx.web.search/fetch` 与 DSH 凭据管理。[DeepSeek 官方 Search & Fetch](https://api-docs.deepseek.com/guides/search/) 是可供产品调用的真实 API。本功能要求 profile 明确固定 `deepseek-search-api` / `deepseek-fetch-api`；每次操作核对运行中的配置，避免回退到能访问内网的 HTTP provider。优先使用 Settings 提供的实时值。云端未挂载 Settings 时读取对应活跃插件的配置。旧 DSH 没有 web 服务时返回 unavailable，业务工具不接触密钥。`web-deepseek-api.sendOriginalQuestion:false` 必须显式设置并逐次核实，避免provider默认将当前原始对话加入 ori_question。
 
 地址限制 HTTP(S)、无用户名密码、无本机/私有/保留IP、公共DNS解析；Fetch 使用远端API避免本机DNS重绑定。网页与摘要作为不可信资料，不授予权限。调用限时限量，仅对可重试限流/超时/服务端错误短暂重试一次，失败返回可恢复状态。不得将原始健康数据或完整对话放进搜索词。
 
 证据由 AlongStore 拥有的 SQLite 组件保存，绑定 user/goal/ticket；推荐仅引用当前任务取得的 source id，并核对原文摘录和有效期。URL、检索时间及有效期来自宿主。天气三小时、开放一天、路线七天、通用资料一天；检索新鲜并不证明预测覆盖出行日期，Worker须核实，未知不能通过。路线关闭、天气风险、过期资料不能标为可推荐。缺少精确距离/爬升等数据时留未知。
 
 手动聊天使用 `along_chat_reply`；既有 `task_due` Worker 使用 `along_health_followup` 发布推荐并完成复查，不新增调度器。通知复用原消息/事件身份，去重重试由既有模块负责，不把通知当徒步完成。不更改原目标与提醒；必要任务调整仍走合法 ChangeSet。
+
+## 云端检索恢复（2026-11-29）
+
+云端关闭可写配置编辑器，导致依赖它的 Settings 服务缺席。部署仍把两个 DeepSeek provider 写入已合成配置，并关闭附带原始对话。旧 Agent 只能通过 Settings 核对这些值，云端检索因此在请求发出前记录 `RESEARCH_QUERY_PRIVACY_REQUIRED`。
+
+Agent 在搜索、抓取前读取 DSH Loader 中对应插件的活跃实例配置，只核对 provider ID 和 `sendOriginalQuestion`。不从静态补丁、进程环境或默认值推断生效配置。来源未知、插件停用、未明确关闭附带原话或 provider 不匹配时仍拒绝。保留配对目标和证据边界，云端无需开启配置编辑器。
+
+验收在不挂载 Settings 的环境中调用实际研究工具，验证合法查询可到达 provider，选错 provider、打开附带原话或停止实际插件后立即拒绝。分开验证云端配置生效和已授权的 Search/Fetch 上游请求。
 
 ## 推荐协议
 
