@@ -32,7 +32,8 @@ export class Assignments extends EnginePart {
 
   /** Marks a non-ended assignment running, queues delivery of waiting undelivered inputs on an open ticket, and emits `assignment.started`. */
   started(ticketId: string, assignmentId: string): void {
-    const ticket = this.require(ticketId)
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket) return
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
     assignment.state = 'running'; assignment.startedAt ??= this.now()
@@ -58,8 +59,8 @@ export class Assignments extends EnginePart {
   }
   /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
   read(ticketId: string, inputIds: string[]): void {
-    const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) return
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket)) return
     for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
     this.repo.tickets.save(ticket)
   }
@@ -134,7 +135,7 @@ export class Assignments extends EnginePart {
   }
   /** The ticket, while it is open and `assignmentId` runs it. */
   private running(ticketId: string, assignmentId: string): Ticket | undefined {
-    const ticket = this.require(ticketId)
-    return liveTicket(ticket) && runningAssignment(ticket)?.id === assignmentId ? ticket : undefined
+    const ticket = this.repo.tickets.get(ticketId)
+    return ticket && liveTicket(ticket) && runningAssignment(ticket)?.id === assignmentId ? ticket : undefined
   }
 }
