@@ -375,7 +375,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
-| `src/along/task-step-day.ts` | Persist per-day walking targets, collection evidence and the result for each local day. |
+| `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
 | `src/along/task-suggestion.ts` | Version verified options and commit a scoped user decision with its occurrence effect. |
 | `src/along/task-issue.ts` | Keep dispatch failure receipts and project them onto the bound decision. |
 | `src/along/goal-event-link.ts` | Reconcile source facts against the receiving goal’s explicitly authorized dependency. |

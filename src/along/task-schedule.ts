@@ -15,12 +15,18 @@ function resolveCivil(target:number, civil:(instant:number)=>number):number {
   return candidates[0]!
 }
 
-export function civilDayBounds(at:string,zone:string):[string,string] {
-  const clock=civilClock(zone),dayStart=Math.floor(clock(Date.parse(at))/day)*day
+export function civilDayBounds(at:string,zone:string,boundaryHour=0):[string,string] {
+  const clock=civilClock(zone), offset=boundaryHour*3_600_000
+  const dayStart=Math.floor((clock(Date.parse(at))-offset)/day)*day+offset
   return [new Date(resolveCivil(dayStart,clock)).toISOString(),new Date(resolveCivil(dayStart+day,clock)).toISOString()]
 }
 
 /** Shift each window from its original local clock, including across gaps and overlaps. */
+export function civilMinutesAfter(at:string,zone:string,minutes:number):string {
+  const clock=civilClock(zone)
+  return new Date(resolveCivil(clock(Date.parse(at))+minutes*60_000,clock)).toISOString()
+}
+
 export function shiftCivilWeeks(original:string,zone:string,weeks:number):string {
   const at=Date.parse(original)
   if (!weeks) return new Date(at).toISOString()

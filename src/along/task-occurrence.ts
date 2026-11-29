@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import { StepDayStore } from './task-step-day.ts'
+import { HealthDayStore } from './task-health-day.ts'
 import { shiftCivilWeeks } from './task-schedule.ts'
 import { z } from 'zod'
 
@@ -52,6 +52,7 @@ export interface ManualOccurrence {
   arrangement: Arrangement
   rolloverAt?: string
   steps?: {target:number;value?:number;endAt:string}
+  sleep?: {before:string;observedAt?:string;endAt:string}
   actionEventId?:string
   weekly?: true
   result: 'pending'|'completed'|'ignored'|'skipped'|'unconfirmed'|'missed'
@@ -89,16 +90,23 @@ function read(row: Record<string,SQLOutputValue>): ManualOccurrence {
 
 /** Persists each manual activity slot on the AlongStore transaction connection. */
 export class TaskOccurrenceStore {
-  readonly steps:StepDayStore
-  constructor(private readonly db:DatabaseSync) { this.steps=new StepDayStore(db) }
+  readonly steps:HealthDayStore
+  readonly sleep:HealthDayStore
+  constructor(private readonly db:DatabaseSync) {
+    this.steps=new HealthDayStore(db,'steps')
+    this.sleep=new HealthDayStore(db,'sleep')
+  }
+  requiresData(taskId:string) { return this.steps.has(taskId)||this.sleep.has(taskId) }
   byId(userId:string,taskId:string,id:string) {
     const row=this.db.prepare(`SELECT o.* FROM task_occurrence o JOIN user_task t ON t.id=o.task_id
       WHERE t.user_id=? AND t.id=? AND o.id=?`).get(userId,taskId,id)
-    return row ? read(row) : this.steps.byId(userId,taskId,id)
+    return row ? read(row) : (this.steps.byId(userId,taskId,id)??this.sleep.byId(userId,taskId,id))
   }
   projected(taskId:string) {
     const daily=this.steps.projected(taskId,new Date().toISOString())
     if (daily.length) return daily
+    const nightly=this.sleep.projected(taskId,new Date().toISOString())
+    if (nightly.length) return nightly
     return this.db.prepare(`SELECT o.*, CASE WHEN slot!='once' AND json_extract(arrangement,'$.confirm_until') IS NULL THEN (${rollover}) END AS rollover_at
       FROM task_occurrence o WHERE task_id=? AND (slot='once' OR result='pending' OR
         (NOT EXISTS (SELECT 1 FROM task_occurrence p WHERE p.task_id=o.task_id AND p.result='pending')
@@ -137,13 +145,15 @@ export class TaskOccurrenceStore {
       JOIN user_task t ON t.id=w.task_id JOIN goal g ON g.id=t.goal_id
       WHERE w.next_boundary<=? AND t.status='open' AND g.status='active'
       UNION SELECT t.user_id FROM task_step_day d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
-      WHERE t.status='open' AND g.status='active' AND d.cadence='daily' GROUP BY t.user_id,t.id HAVING MAX(d.start_at)<=?`).all(now,now).map(row=>String(row.user_id))
+      WHERE t.status='open' AND g.status='active' AND d.cadence='daily' GROUP BY t.user_id,t.id HAVING MAX(d.start_at)<=?
+      UNION SELECT t.user_id FROM task_sleep_night n JOIN user_task t ON t.id=n.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.status='open' AND g.status='active' GROUP BY t.user_id,t.id HAVING MAX(n.start_at)<=?`).all(now,now,now).map(row=>String(row.user_id))
   }
   advance(userId:string,now:string) {
     const due=this.db.prepare(`SELECT w.* FROM task_weekly_arrangement w JOIN user_task t ON t.id=w.task_id
       JOIN goal g ON g.id=t.goal_id WHERE t.user_id=? AND t.status='open' AND g.status='active' AND w.next_boundary<=?`).all(userId,now)
     for (const row of due) this.extendWeekly(String(row.task_id),String(row.timezone),JSON.parse(String(row.template)),Number(row.last_week),now)
-    return [...due,...this.steps.advance(userId,now)]
+    return [...due,...this.steps.advance(userId,now),...this.sleep.advance(userId,now)]
   }
   reschedule(item:ManualOccurrence,arrangement:Arrangement,zone:string) {
     const normalized=shiftedWindow(arrangement,zone,0)

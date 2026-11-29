@@ -159,7 +159,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           return { status: 'rejected', event_id: envelope.event_id, reason: externalReason(existing.rejectReason ?? 'invalid_envelope') }
         }
         const action=feedback?.kind==='task.completed'||feedback?.kind==='task.ignored'
-        if (action && feedbackTask && store.occurrences.steps.has(feedbackTask.id)) return reject('task_completion_requires_data',envelope.event_id)
+        if (action && feedbackTask && store.occurrences.requiresData(feedbackTask.id)) return reject('task_completion_requires_data',envelope.event_id)
         let redundantAction=false
         if (feedback?.kind==='suggestion.accepted' || feedback?.kind==='suggestion.ignored') {
           if (!feedbackTask || feedback.task_id!==envelope.task_id || feedbackTask.goalId!==envelope.goal_id) return reject('suggestion_changed',envelope.event_id)
