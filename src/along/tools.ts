@@ -69,6 +69,7 @@ const HEALTH_TYPES = ['steps', 'workout', 'active_energy', 'weight', 'resting_he
 const taskView = (task: TaskRow) => ({ task_id: task.id, status: task.status, revision: task.currentRevision,
   content: task.content, scheduled_at: task.scheduledAt, reminder_plan:task.reminderPlan, goal_id: task.goalId,
   ...(task.occurrence?{occurrence:task.occurrence}:{}),
+  ...(task.additionalOccurrences?.length?{additional_occurrences:task.additionalOccurrences}:{}),
   ...(task.trigger?{trigger:task.trigger}:{}) })
 
 const revisionView = (revision: GoalRevisionRow) => ({ revision: revision.revision, title: revision.title,

@@ -228,7 +228,10 @@ export class HealthFollowup {
     if (this.host.closing() || this.host.paused()) return
     const { store, repo } = this.host
     const now = new Date().toISOString()
-    store.atomic(()=>{this.activation.prepare(now);reconcileSourceGoalReviews(store)})
+    store.atomic(()=>{
+      for (const user of store.occurrences.dueUsers(now)) store.refreshOccurrenceDeadlines(user,now)
+      this.activation.prepare(now);reconcileSourceGoalReviews(store)
+    })
     for (const { userId, goalId, due } of store.health.recentUnnotifiedTasks(now)) {
       if (!this.allowed(userId)) continue
       const task=store.getTask(userId,due.taskId)

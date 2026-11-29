@@ -83,6 +83,13 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
     if (payload?.task_id !== task.id || (row.goal_id !== null && row.goal_id !== task.goalId) || development(eventId)) continue
     add('event:' + eventId, { kind: 'completed', outcome: 'completed', executedAt: String(row.received_at), summary: '已收到任务完成反馈' })
   }
+  for (const row of all(`SELECT o.id,e.event_id,e.received_at FROM task_occurrence o
+    JOIN event_inbox e ON e.event_id=o.evidence_event_id AND e.user_id=? AND e.goal_id=?
+    WHERE o.task_id=? AND o.slot!='once' AND o.result='completed' AND e.status='accepted'
+      AND e.kind='task.completed' AND json_extract(e.payload,'$.occurrence_id')=o.id`,userId,task.goalId,task.id)) {
+    if (!development(String(row.event_id))) add('event:'+row.event_id,{kind:'completed',outcome:'completed',
+      executedAt:String(row.received_at),summary:'已收到本次任务完成反馈'})
+  }
   for(const row of all(`SELECT x.id,x.completion_event_id,x.completed_at,e.payload FROM task_trigger_occurrence x
     JOIN event_inbox e ON e.user_id=x.user_id AND e.event_id=x.completion_event_id
     WHERE x.user_id=? AND x.goal_id=? AND x.task_id=? AND e.status='accepted'

@@ -162,14 +162,15 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
         let redundantAction=false
         let occurrence=feedbackTask?.occurrence
         if (action && (feedback?.occurrence_id || occurrence)) {
-          if (!occurrence || !feedbackTask || feedbackTask.goalId!==envelope.goal_id ||
-              occurrence.id!==feedback?.occurrence_id || store.getGoal(identity.userId,feedbackTask.goalId)?.status!=='active')
+          if (!feedbackTask || !feedback.occurrence_id || feedbackTask.goalId!==envelope.goal_id ||
+              store.getGoal(identity.userId,feedbackTask.goalId)?.status!=='active')
             return reject('occurrence_scope_changed',envelope.event_id)
           store.refreshOccurrenceDeadlines(identity.userId,receivedAt)
-          occurrence=store.occurrences.once(identity.userId,feedbackTask.id)!
+          occurrence=store.occurrences.byId(identity.userId,feedbackTask.id,feedback.occurrence_id)
+          if (!occurrence) return reject('occurrence_scope_changed',envelope.event_id)
           redundantAction=occurrence.revision===feedback.expected_revision!+1 && (
-            feedback.kind==='task.completed' && occurrence.result==='completed' && feedbackTask.status==='done' ||
-            feedback.kind==='task.ignored' && occurrence.result==='ignored' && feedbackTask.status==='cancelled')
+            feedback.kind==='task.completed' && occurrence.result==='completed' && (occurrence.weekly?feedbackTask.status==='open':feedbackTask.status==='done') ||
+            feedback.kind==='task.ignored' && (occurrence.weekly?occurrence.result==='skipped'&&feedbackTask.status==='open':occurrence.result==='ignored'&&feedbackTask.status==='cancelled'))
           if (!redundantAction && (feedbackTask.status!=='open' || occurrence.revision!==feedback.expected_revision ||
               feedbackTask.trigger?.actor!=='user')) return reject('occurrence_changed',envelope.event_id)
           const a=occurrence.arrangement
@@ -223,7 +224,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           // `message_id` with the original never collides (§2.2.6). The text falls back server-side so the
           // non-empty constraint always has a source.
           const text = feedback.note !== undefined && feedback.note.trim() !== '' ? feedback.note
-            : feedback.kind==='task.ignored' ? `已忽略本次安排：${feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
+            : feedback.kind==='task.ignored' ? `${occurrence?.weekly?'已跳过':'已忽略'}本次安排：${occurrence?.arrangement.title??feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
           const message = store.appendMessage({ userId: identity.userId, eventId: envelope.event_id,
             role: 'user', direction: 'inbound', audience:'background', text, occurredAt: envelope.occurred_at, timezone: envelope.timezone,
             messageId: envelope.message_id, causationId: envelope.causation_id,
@@ -232,11 +233,11 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           if (occurrence && action) {
             const completed=feedback.kind==='task.completed'
             store.occurrences.settle(occurrence,completed?'completed':'ignored',envelope.event_id)
-            const status=completed?'done':'cancelled'
-            const revision=store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,status,
+            const status=occurrence.weekly?'open':completed?'done':'cancelled'
+            const revision=occurrence.weekly?feedbackTask.currentRevision:store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,status,
               originEventId:envelope.event_id,...(completed?{completedFeedbackEventId:envelope.event_id}:{})})
             store.appendSync({userId:identity.userId,goalId:feedbackTask.goalId,taskId:feedbackTask.id,kind:'task_updated',
-              payload:{task_id:feedbackTask.id,goal_id:feedbackTask.goalId,status,revision}})
+              payload:{task_id:feedbackTask.id,goal_id:feedbackTask.goalId,status,revision,occurrence_id:occurrence.id}})
           } else if (feedback.kind === 'task.completed'&&feedbackTask.status!=='cancelled') {
             const mandate=store.health.daily(feedbackTask.id)
             if(mandate&&feedbackTask.status==='open') {

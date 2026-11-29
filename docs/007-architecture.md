@@ -375,7 +375,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
-| `src/along/task-occurrence.ts` | Manual activity windows, stable slots and confirmed outcomes |
+| `src/along/task-occurrence.ts` | One-off and untimed weekly activity windows, civil-time slot generation, rescheduling and per-occurrence outcomes |
 | `src/along/task-trigger.ts` | Registered task trigger definitions, generations and durable execution/completion occurrences |
 | `src/along/source-goal-review.ts` | First-ready metadata-only legacy goal continuation, immutable human fields, bounded new Agent work and persisted trigger postconditions |
 | `src/along/task-repair.ts` | Private same-task trigger review request, evidence/current-scope checks, narrow ChangeSet boundary and persisted completion postconditions |
@@ -477,7 +477,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-source-state.spec.ts` | Source version ordering, scoped private reads, freshness recovery, revocation, negative replay, bounded summaries and restart/rollback |
 | `tests/along-task-trigger-runtime.spec.ts` | Actual Runtime/Engine/tool chain from new goal to immediate calculation, persisted result and idempotent publication |
 | `tests/along-gap-contract.spec.ts` | Future research publishes only after its persisted clock across restart; user-input waits survive restart and resume the original task once |
-| `tests/along-task-occurrence.spec.ts` | Activity preparation, rescheduling, deadlines, replay and migration |
+| `tests/along-task-occurrence.spec.ts` | Activity preparation, weekly rollover, skips, historical completion, DST, rescheduling, replay and migration |
 | `tests/along-task-trigger-review.spec.ts` | Private bridge maintenance admission, same-goal evidence, immutable task fields, durable postconditions, schema-12 migration and stale scope refusal |
 | `tests/along-task-trigger-review-runtime.spec.ts` | Real Runtime registered review Worker, exact tool boundary, same-Ticket retry and restart recovery without chat, notifications or execution counts |
 | `tests/along-task-trigger-cadence.spec.ts` | Continuing goal cadence, prior-evidence repair, two-week occurrence completion and non-recurring counterexamples |
