@@ -56,7 +56,8 @@ export type ChangeSetResult =
 export const ALONG_ID_SCHEMA = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/)
 export const ALONG_ISO_SCHEMA = z.string().refine(value => Number.isFinite(Date.parse(value)))
 export const ALONG_TITLE_SCHEMA = z.string().trim().min(1).max(80) // ≤80 non-empty, validateGoalReply alignment
-export const ALONG_CONTENT_SCHEMA = z.string().trim().min(1).max(120) // ≤120, validateTaskReply alignment
+export const ALONG_CONTENT_SCHEMA = z.string().trim().min(1).max(120)
+  .describe('First line: a concise standalone action title, e.g. 预约周二瑜伽. Put any additional requirements on the next line.')
 export const ALONG_REASON_SCHEMA = z.string().trim().min(1).max(300) // the change note shown to the user
 export const ALONG_BASE_REVISION_SCHEMA = z.number().int().min(0).describe('JSON integer, never a quoted string. Root: goal current_revision; task op: that task revision.')
 export const ALONG_INPUT_VERSION_SCHEMA = z.number().int().min(1).describe('JSON integer from along_goal_read.input_version, never a quoted string.')

@@ -213,6 +213,7 @@ it('evaluates daily steps from the matching civil window and revises history wit
     expect(inbox.acceptEvent(event,who).status).toBe('duplicate')
   }
   expect(day.steps).toMatchObject({target:8000})
+  expect(day.arrangement.title).toBe('走满 8,000 步')
   expect(inbox.acceptEvent(action(task.id,day.id,1,'manual'),who).status).toBe('rejected')
   read('noon',6000,new Date().toISOString())
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'pending',steps:{value:6000}})
