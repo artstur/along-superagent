@@ -36,6 +36,8 @@ import { CalculationStore } from './calculation-store.ts'
 import { SourceStateStore } from './source-state.ts'
 import { CalculationEvidenceStore } from './calculation-evidence.ts'
 
+const WORKSPACE_TICKET_CLEANUP_PREFIX = 'workspace_ticket_cleanup:'
+
 /** Page of rows for the paged reads; `nextCursor` feeds back through `PageCursor.cursor`/`beforeSeq`. */
 export interface Page<T> { items: T[]; nextCursor?: string }
 /** Paging input. `limit` is clamped to 200; seq-keyed pages (messages) take `beforeSeq`, keyset pages take the opaque `cursor`. */
@@ -654,8 +656,8 @@ export class AlongStore {
     return goalId !== undefined && this.getGoal(userId, goalId)?.status === 'active'
   }
 
-  /** Resets an authenticated user's workspace and persists the retry receipt in the same transaction. */
-  resetWorkspace(userId: string, requestId: string, expectedVersion: number) {
+  /** Resets an authenticated user's workspace and persists the receipt and cleanup together. */
+  resetWorkspace(userId: string, requestId: string, expectedVersion: number, ticketIds?: () => string[]) {
     return this.atomic(() => {
       this.assertUser(userId)
       const key = `workspace_reset_receipt:${userId}:${requestId}`
@@ -666,6 +668,9 @@ export class AlongStore {
         return receipt.version === expectedVersion + 1 ? receipt : undefined
       }
       if (current.version !== expectedVersion) return undefined
+      for (const ticketId of ticketIds?.() ?? []) {
+        this.run('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)', WORKSPACE_TICKET_CLEANUP_PREFIX + ticketId, userId)
+      }
       const originEventId = requestId
       for (const row of this.all("SELECT id FROM user_task WHERE user_id=? AND status='open'", userId)) {
         this.appendTaskRevision({ userId, taskId: this.text(row.id), status: 'cancelled', scheduledAt: null, originEventId })
@@ -690,6 +695,15 @@ export class AlongStore {
       this.run('INSERT INTO meta(key,value) VALUES(?,?)', key, JSON.stringify(receipt))
       return receipt
     })
+  }
+
+  pendingWorkspaceTicketCleanup(): { ticketId: string; userId: string }[] {
+    return this.all('SELECT key,value FROM meta WHERE key GLOB ? ORDER BY rowid LIMIT 100', WORKSPACE_TICKET_CLEANUP_PREFIX + '*')
+      .map(row => ({ ticketId: this.text(row.key).slice(WORKSPACE_TICKET_CLEANUP_PREFIX.length), userId: this.text(row.value) }))
+  }
+
+  finishWorkspaceTicketCleanup(ticketIds: string[]): void {
+    this.run('DELETE FROM meta WHERE key IN (SELECT ? || value FROM json_each(?))', WORKSPACE_TICKET_CLEANUP_PREFIX, JSON.stringify(ticketIds))
   }
 
   refreshOccurrenceDeadlines(userId:string,now:string) {

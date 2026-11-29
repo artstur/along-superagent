@@ -239,6 +239,25 @@ export class Store implements Repositories {
     open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
     /** Newest first. */
     active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
+    idsForActor: (source: string, actorId: string): string[] =>
+      this.db.prepare("SELECT id FROM ticket WHERE value ->> '$.mandate.actor.source' = ? AND value ->> '$.mandate.actor.id' = ?")
+        .all(source, actorId).map(row => String(row.id)),
+  }
+  /** Remove ended aggregates and their subscriptions, preserving the trigger and decision history used for deduplication. */
+  deleteEndedTickets(ids: string[]): void {
+    if (!ids.length) return
+    this.atomic(() => {
+      const deleted = this.db.prepare('DELETE FROM ticket WHERE open IS NULL AND id IN (SELECT value FROM json_each(?)) RETURNING id')
+        .all(JSON.stringify(ids)).map(row => String(row.id))
+      const removed = new Set(deleted)
+      const threads = this.values<Thread>(`SELECT value FROM thread WHERE subscribed IS NOT NULL AND EXISTS (
+        SELECT 1 FROM json_each(thread.value, '$.subscriptions') WHERE value IN (SELECT value FROM json_each(?)))`, JSON.stringify(deleted))
+      for (const thread of threads) {
+        thread.subscriptions = thread.subscriptions.filter(id => !removed.has(id))
+        if (thread.context) thread.context = thread.context.filter(id => !removed.has(id))
+        this.threads.save(thread)
+      }
+    })
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
