@@ -995,7 +995,7 @@ export class AlongStore {
     if (filter.goalId !== undefined) { conditions.push('goal_id = ?'); values.push(filter.goalId) }
     if (filter.automatic) conditions.push(`status!='cancelled' AND EXISTS (SELECT 1 FROM task_trigger r
       WHERE r.task_id=user_task.id AND r.user_id=user_task.user_id AND json_extract(r.definition,'$.actor')='agent')`)
-    else if (filter.history) {
+    if (filter.history&&!filter.automatic) {
       this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
       const key=decodeKeyCursor(cursor.cursor)
       const rows=this.all(`SELECT * FROM (
@@ -1010,7 +1010,6 @@ export class AlongStore {
           ) o ON o.task_id=t.id
         WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND
           ((o.id IS NULL AND t.status='done') OR (o.end_at IS NULL AND (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open')) OR o.end_at<=?)
-        AND NOT EXISTS (SELECT 1 FROM task_trigger r WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent')
       ) WHERE (? IS NULL OR (history_at,history_id)<(?,?)) ORDER BY history_at DESC,history_id DESC LIMIT ?`,
         userId,filter.goalId,filter.goalId,new Date().toISOString(),key?.[0],key?.[0],key?.[1],limit)
       const items=rows.map(row=>{
@@ -1022,7 +1021,7 @@ export class AlongStore {
       const last=rows.at(-1)
       return {items,nextCursor:last&&rows.length===limit?encodeKeyCursor(String(last.history_at),String(last.history_id)):undefined}
     }
-    else if (filter.status !== undefined) { conditions.push('status = ?'); values.push(filter.status) }
+    if (filter.status !== undefined) { conditions.push('status = ?'); values.push(filter.status) }
     const key = decodeKeyCursor(cursor.cursor)
     if (key !== undefined) { conditions.push('(updated_at < ? OR (updated_at = ? AND id < ?))'); values.push(key[0], key[0], key[1]) }
     values.push(limit)
