@@ -18,7 +18,9 @@ personal/
 └── along-superagent/     # Along Agent：DSH Runtime、业务服务与记忆
 ```
 
-在相邻的 Along 工程中按[本地验证与手机连接](https://github.com/artstur/Along/blob/main/docs/stage-b-tech-design.md#本地验证与手机连接)安装依赖并运行 `npm run activate`。本地手机链路无需 GitHub 账号。Hy-Memory 需要另行配置，缺省时从 SQLite 读取有效记忆。
+在相邻的 Along 工程中运行 `npm install` 和 `npm run activate`，启动 Mac 上的 DSH 与 Along Host，供本机开发验证。iPhone 从「设置 → Along 服务」配对云端 HTTPS。[Along 快速开始](https://github.com/artstur/Along/blob/main/README.md#快速开始)
+
+Hy-Memory 需要另行配置，缺省时从 SQLite 读取有效记忆。
 
 单独开发本工程：使用 `package.json` 的 `engines.node` 范围内的 Node.js（22.19+ 的 22.x 或 24+），并使用 `packageManager` 固定的 pnpm 版本。
 
