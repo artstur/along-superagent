@@ -48,7 +48,7 @@ export class SuggestionStore {
     let slot:string[],scheduledAt:string|undefined
     if(target.kind==='route') {
       const task=store.assertTaskOwner(user,target.task_id),item=store.occurrences.byId(user,task.id,target.occurrence_id)
-      if(task.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || !item || item.steps || item.sleep ||
+      if(task.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || !item || item.steps || item.sleep || item.health ||
           item.revision!==target.revision || item.result!=='pending') throw Error('suggestion_target_changed')
       scheduledAt=item.arrangement.scheduled_at
       slot=[item.id,'route']
@@ -115,7 +115,7 @@ export class SuggestionStore {
     let taskId:string|undefined,occurrenceId:string|undefined,effect:Record<string,unknown>|undefined
     if(target.kind==='route') {
       const task=store.getTask(user,target.task_id),item=store.occurrences.byId(user,target.task_id,target.occurrence_id)
-      if(task?.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || !item || item.steps || item.sleep ||
+      if(task?.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || !item || item.steps || item.sleep || item.health ||
         item.result!=='pending' || item.revision!==target.revision || Date.parse(item.arrangement.confirm_until??'')<=Date.parse(now)) return 'suggestion_target_changed'
       if(decision==='accepted') {
         store.occurrences.chooseRoute(item,option!.title)
