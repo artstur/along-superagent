@@ -1,22 +1,44 @@
-/** One civil-time occurrence each local day. During a DST gap move forward by the gap;
- * in an overlap use the earlier instant. Skip missed days after a host outage. */
-export function nextDailyTime(original: string, zone: string, now: number, wallTime = original, weekday?: number): string {
+const day = 86_400_000
+function civilClock(zone: string) {
   const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: zone, hourCycle: 'h23',
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
-  const civil = (instant: number) => {
+  return (instant: number) => {
     const p = Object.fromEntries(fmt.formatToParts(instant).map(({ type, value }) => [type, Number(value)]))
     return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!)
   }
-  const day = 86_400_000
+}
+
+function resolveCivil(target:number, civil:(instant:number)=>number):number {
+  const offsets = [-day, day].map(delta => civil(target + delta) - (target + delta))
+  const candidates = [...new Set(offsets)].map(offset => target - offset)
+      .filter(instant => civil(instant) >= target).sort((a, b) => civil(a) - civil(b) || a - b)
+  return candidates[0]!
+}
+
+export function civilDayBounds(at:string,zone:string):[string,string] {
+  const clock=civilClock(zone),dayStart=Math.floor(clock(Date.parse(at))/day)*day
+  return [new Date(resolveCivil(dayStart,clock)).toISOString(),new Date(resolveCivil(dayStart+day,clock)).toISOString()]
+}
+
+/** Shift each window from its original local clock, including across gaps and overlaps. */
+export function shiftCivilWeeks(original:string,zone:string,weeks:number):string {
+  const at=Date.parse(original)
+  if (!weeks) return new Date(at).toISOString()
+  const civil=civilClock(zone)
+  return new Date(resolveCivil(civil(at)+weeks*7*day,civil)+new Date(at).getUTCMilliseconds()).toISOString()
+}
+
+/** One civil-time occurrence each local day. During a DST gap move forward by the gap;
+ * in an overlap use the earlier instant. Skip missed days after a host outage. */
+export function nextDailyTime(original: string, zone: string, now: number, wallTime = original, weekday?: number): string {
+  const civil=civilClock(zone)
   const local = civil(Date.parse(original)), time = civil(Date.parse(wallTime)) % day
   let date = Math.max(Math.floor(local / day) + 1, Math.floor(civil(now) / day))
   for (;;) {
     if (weekday !== undefined && ((new Date(date * day).getUTCDay() || 7) !== weekday)) { date++; continue }
     const target = date * day + time
-    const offsets = [-day, day].map(delta => civil(target + delta) - (target + delta))
-    const candidates = [...new Set(offsets)].map(offset => target - offset)
-      .filter(instant => civil(instant) >= target).sort((a, b) => civil(a) - civil(b) || a - b)
-    if (candidates[0] !== undefined && candidates[0] > now) return new Date(candidates[0]).toISOString()
+    const candidate=resolveCivil(target,civil)
+    if (candidate>now) return new Date(candidate).toISOString()
     date++
   }
 }

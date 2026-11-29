@@ -61,6 +61,16 @@ function fixture(path = join(dir, 'source', 'along.sqlite')): AlongStore {
   seed('task_trigger_review', { event_id: 'dispatch_old', task_id: TASK, device_id: DEVICE, retired: 1 })
   seed('source_goal_review', { event_id: 'dispatch_old', provider: 'okx', legacy_tasks: '[]', original_task_ids: '["t_original"]', capabilities: '["trading_account_summary"]', retired: 1 })
   seed('due_notice', { task_id: TASK, due_at: Date.parse(NOW) })
+  seed('task_decision_context',{task_id:TASK})
+  seed('goal_event_link',{id:'link_test',user_id:USER,goal_id:GOAL,task_id:TASK,mandate_event:'chat',definition:'{}',dirty:0})
+  seed('task_route_mandate',{scope:'weekly',delegated:1,task_id:TASK,event_id:'route_chat',quote:'帮我选路线'})
+  seed('task_suggestion',{id:'sug_test',version:1,user_id:USER,goal_id:GOAL,task_id:TASK,source_event:'research',material:'test',
+    proposal:'{}',options:'[]',expires_at:NOW,state:'ignored'})
+  seed('task_step_day',{cadence:'daily',task_id:TASK,id:'occ_steps',timezone:'UTC',target:8000,mandate_event_id:'daily_chat',
+    start_at:'2099-11-20T00:00:00.000Z',end_at:'2099-11-21T00:00:00.000Z',result:'pending',revision:1})
+  seed('task_weekly_arrangement',{task_id:TASK,evidence_event_id:'synthetic_weekly',timezone:'UTC',template:'{}',last_week:1,next_boundary:'2099-01-09T00:00:00.000Z'})
+  seed('task_occurrence',{task_id:TASK,id:'occ_synthetic',slot:'once',timezone:'UTC',result:'pending',revision:1,
+    arrangement:JSON.stringify({title:'预约',detail:'预约课程',scheduled_at:FUTURE,prepare_at:NOW,action_at:NOW})})
   seed('task_once', { task_id: TASK })
   seed('task_daily', { task_id: TASK, evidence_event_id: 'e_direct', timezone: 'Asia/Shanghai', wall_time: NOW, weekday: 4 })
   seed('task_reminder_plan', { task_id: TASK, plan: '{"state":"scheduled","repeat":"weekly","timezone":"Asia/Shanghai"}' })
@@ -106,12 +116,12 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-18 data continuity', () => {
+describe('personal schema-21 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(50)
+      expect(packet.manifest.tables).toHaveLength(57)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
@@ -155,7 +165,7 @@ describe('personal schema-18 data continuity', () => {
   })
 
   for (const [name, sql, reason] of [
-    ['future schema', "UPDATE meta SET value='19' WHERE key='schema_version'", 'handoff_unsupported_schema'],
+    ['future schema', "UPDATE meta SET value='99' WHERE key='schema_version'", 'handoff_unsupported_schema'],
     ['unknown table', 'CREATE TABLE secret_stash(value TEXT)', 'handoff_unsupported_tables'],
     ['unknown column', 'ALTER TABLE goal ADD COLUMN secret TEXT', 'handoff_unsupported_columns'],
     ['unknown meta', "INSERT INTO meta VALUES('secret','private')", 'handoff_unknown_meta_key'],
@@ -279,6 +289,24 @@ describe('personal schema-18 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
+  it.each([18,19,20])('imports schema %i and verifies its original receipt digest',version=>{
+    const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
+    try {
+      const packet=source.exportPersonalHandoff(INPUT)
+      for(const key of ['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context']) Reflect.deleteProperty(packet.data,key)
+      if(version<20) Reflect.deleteProperty(packet.data,'task_weekly_arrangement')
+      if(version===18) Reflect.deleteProperty(packet.data,'task_occurrence')
+      packet.data.meta.find(row=>row.key==='schema_version')!.value=String(version)
+      packet.manifest.schemaVersion=version
+      packet.manifest.tables=packet.manifest.tables.filter(t=>!['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context'].includes(t.name) && (version===20 || t.name!=='task_weekly_arrangement') && (version>=19 || t.name!=='task_occurrence'))
+      packet.manifest.tables.find(t=>t.name==='meta')!.sha256=handoffSHA256(packet.data.meta)
+      packet.manifest.snapshotSHA256=handoffSHA256(packet.data)
+      expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
+      expect(expectedHandoffTarget(packet).snapshotSHA256).toBe(packet.manifest.snapshotSHA256)
+      expect(Boolean(target.getTask(USER,TASK)?.occurrence)).toBe(version>=19)
+    } finally {source.close();target.close()}
+  })
+
   it('keeps the shared synthetic proof header on the complete manifest contract', () => {
     const header = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-manifest.json', import.meta.url), 'utf8')) as PersonalHandoff['manifest']
     const source = fixture()
@@ -287,7 +315,8 @@ describe('personal schema-18 data continuity', () => {
       expect(header.format).toBe('along-personal-handoff/v1')
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
-      expect(header.tables.map(table => table.name)).toEqual([...HANDOFF_TABLES])
+      expect(header.schemaVersion).toBe(18)
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context'].includes(table) && table !== 'task_weekly_arrangement' && table !== 'task_occurrence'))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())
