@@ -21,6 +21,7 @@ import { SUGGESTION_DDL } from './task-suggestion.ts'
 import { STEP_DAY_DDL } from './task-step-day.ts'
 import { OCCURRENCE_DDL, WEEKLY_DDL } from './task-occurrence.ts'
 import { HEALTH_DAILY_DDL } from './health-daily.ts'
+import { GOAL_PROGRESS_DDL } from './goal-progress.ts'
 
 /** Raised when `along.sqlite` cannot be opened or migrated; the caller must abort startup. */
 export class AlongSchemaError extends Error {}
@@ -40,6 +41,7 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
+  22: db => db.exec(GOAL_PROGRESS_DDL),
   21: db => db.exec(STEP_DAY_DDL+SUGGESTION_DDL+LINK_DDL+ISSUE_DDL),
   20: db => db.exec(WEEKLY_DDL),
   19: db => db.exec(OCCURRENCE_DDL),
