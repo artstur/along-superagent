@@ -6,7 +6,7 @@ import { afterEach,beforeEach,it,expect,vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
 import { EventEnvelopeSchema } from '../src/along/envelope.ts'
 import { recommendation } from '../src/along/recommendation.ts'
-import { civilDayBounds } from '../src/along/task-schedule.ts'
+import { civilDayBounds, civilMinutesAfter } from '../src/along/task-schedule.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
 import type { ChangeSetOp } from '../src/along/changeset.ts'
@@ -234,6 +234,82 @@ it('evaluates daily steps from the matching civil window and revises history wit
   db.close();db=new AlongStore(join(dir,'along.sqlite'))
   expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:day.id,result:'missed',steps:{value:6400}})
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:today.id,result:'pending'})
+})
+
+it('settles a bedtime target only from sleep evidence for that night',()=>{
+  const text='每天 23:00 前睡觉'
+  chat('bedtime_plan',text)
+  expect(change('bedtime_plan',[{op:'task.create',content:'23:00 前入睡',
+    daily_sleep:{before:'23:00',evidence:text},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待睡眠汇总'}} ]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,inbox=createInbox(db)
+  expect(task.trigger).toBeUndefined()
+  expect(task.occurrence?.arrangement.prepare_at).toBe('2026-11-27T10:00:00.000Z')
+  vi.setSystemTime(new Date('2026-11-27T14:00Z'))
+  const night=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  expect(night).toMatchObject({result:'pending',sleep:{before:'23:00'}})
+  expect(inbox.acceptEvent(action(task.id,night.id,1,'manual_sleep'),who)).toMatchObject({status:'rejected',reason:'task_completion_requires_data'})
+  const legacy={schema_version:'1',event_id:'legacy_manual_sleep',event_type:'along.message',kind:'task.completed',
+    goal_id:goalId,task_id:task.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.message',kind:'task.completed',task_id:task.id}}
+  expect(inbox.acceptEvent(legacy,who)).toMatchObject({status:'rejected',reason:'task_completion_requires_data'})
+  const observe=(eventId:string,at:string,asleep:string,segments?:number)=>{
+    vi.setSystemTime(new Date(at))
+    return inbox.acceptEvent({schema_version:'1',event_id:eventId,event_type:'along.health_summary_updated',occurred_at:at,timezone:'Asia/Shanghai',
+      payload:{event_type:'along.health_summary_updated',summaries:[{type:'sleep',unit:'min',statistic:'night_sum',availability:'ok',
+        value:450,metric_version:at,summarizer_version:'along-health-v1',timezone:'Asia/Shanghai',
+        window:{start:'2026-11-27T10:00:00Z',end:'2026-11-28T10:00:00Z'},
+        context:{windowDays:7,daysWithData:1,averageThroughAt:'2026-11-27T10:00:00Z',latestWindowOpen:Date.parse(at)<Date.parse('2026-11-28T10:00:00Z'),
+          latestNightMinutes:450,...(segments===undefined?{}:{latestAsleepSegmentCount:segments}),latestSleepStartAt:asleep,latestWakeAt:'2026-11-27T22:20:00Z'}}]}},who)
+  }
+  expect(observe('fragmented','2026-11-27T23:00:00Z','2026-11-27T14:40:00Z',2).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,night.id)?.result).toBe('pending')
+  expect(observe('night_on_time','2026-11-28T00:00:00Z','2026-11-27T14:40:00Z',1).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,night.id)).toMatchObject({result:'completed',actionEventId:'night_on_time'})
+  expect(observe('sleep_without_segments','2026-11-28T01:00:00Z','2026-11-27T15:20:00Z').status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,night.id)).toMatchObject({result:'completed',actionEventId:'night_on_time'})
+  expect(observe('night_late','2026-11-28T10:05:00Z','2026-11-27T15:20:00Z',1).status).toBe('accepted')
+  expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:night.id,result:'unconfirmed',actionEventId:'night_late'})
+  expect(db.goalDetail(who.userId,goalId).tasks[0]?.occurrence).toMatchObject({result:'pending'})
+})
+
+it('replaces a manual bedtime plan only through a current explicit chat and keeps the old task revision',()=>{
+  const task=db.insertTask({...who,goalId,content:'每日 23:00 前睡觉',scheduledAt:'2026-11-27T14:30:00Z'})
+  const oldRevision=db.appendTaskRevision({...who,taskId:task.id,status:'open'})
+  const bedtime={op:'task.create',content:'23:00 前入睡',daily_sleep:{before:'23:00',evidence:'每天 23:00 前睡觉'},
+    trigger:{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待睡眠汇总'}} satisfies ChangeSetOp
+  chat('sleep_hypothetical','如果每天 23:00 前睡觉会怎样？')
+  expect(change('sleep_hypothetical',[bedtime])).toMatchObject({status:'invalid',reason:'daily_sleep_requires_current_mandate'})
+  expect(db.getTask(who.userId,task.id)?.status).toBe('open')
+  chat('sleep_instruction','每天 23:00 前睡觉，用 Apple 健康判定。')
+  expect(change('sleep_instruction',[{op:'task.cancel',task_id:task.id,base_revision:oldRevision},bedtime]).status).toBe('applied')
+  expect(db.getTask(who.userId,task.id)?.status).toBe('cancelled')
+  expect(db.goalDetail(who.userId,goalId).tasks.find(item=>item.status==='open')?.occurrence?.sleep?.before).toBe('23:00')
+})
+
+it('keeps a sleep cutoff on its local clock through a daylight-saving change',()=>{
+  const zone='America/New_York'
+  const [start,end]=civilDayBounds('2026-03-08T00:00:00Z',zone,18)
+  expect([start,end]).toEqual(['2026-03-07T23:00:00.000Z','2026-03-08T22:00:00.000Z'])
+  expect(civilMinutesAfter(start,zone,9*60+30)).toBe('2026-03-08T07:30:00.000Z')
+})
+
+it('persists all selected health metric events independently of task rules',()=>{
+  const at=new Date().toISOString()
+  const metrics=[
+    ['steps','count','sum',5000],['workout','min','sum',40],['active_energy','kcal','sum',500],
+    ['weight','kg','latest',70],['resting_heart_rate','bpm','latest',58],['wrist_temperature','degC','latest',36],['sleep','min','night_sum',450],
+  ] as const
+  const event={schema_version:'1',event_id:'all_health_metrics',event_type:'along.health_summary_updated',occurred_at:at,timezone:'Asia/Shanghai',
+    payload:{event_type:'along.health_summary_updated',summaries:metrics.map(([type,unit,statistic,value])=>({
+      type,unit,statistic,value,availability:'ok',metric_version:at,timezone:'Asia/Shanghai',summarizer_version:'along-health-v1',
+      window:{start:'2026-11-27T00:00:00Z',end:statistic==='latest'?'2026-11-27T00:00:00Z':'2026-11-27T12:00:00Z'}
+    }))}}
+  const inbox=createInbox(db)
+  expect(inbox.acceptEvent(event,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(event,who).status).toBe('duplicate')
+  expect(db.latestHealthSummaries(who.userId).map(({type,value})=>[type,value]).sort())
+    .toEqual(metrics.map(([type,,,value])=>[type,value]).sort())
 })
 
 it('corrects an exact historical action while retaining the next week and rejecting an old click',()=>{

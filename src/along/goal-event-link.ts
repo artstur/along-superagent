@@ -37,7 +37,7 @@ export class GoalEventLinks {
       const dest=store.getTask(user,link.move.task_id),item=dest&&store.occurrences.byId(user,dest.id,link.move.occurrence_id)
       const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:item?.timezone??'UTC',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(link.move.scheduled_at))
       const delegated=/(?:具体时间|改期时间|调整时间)(?:由你|你来|你|交给你)(?:决定|安排|定)|choose the new time/i.test(link.evidence)
-      if ((!link.evidence.includes(clock) && !link.evidence.includes(link.move.scheduled_at) && !delegated) || dest?.goalId!==goal || dest.status!=='open' || !item || item.steps || item.result!=='pending' || item.revision!==link.move.revision ||
+      if ((!link.evidence.includes(clock) && !link.evidence.includes(link.move.scheduled_at) && !delegated) || dest?.goalId!==goal || dest.status!=='open' || !item || item.steps || item.sleep || item.result!=='pending' || item.revision!==link.move.revision ||
         !link.evidence.includes(dest.content) || !/调整|改到|改期|顺延|move|reschedule/i.test(link.evidence)) return false
     }
     const key=createHash('sha256').update(JSON.stringify([user,goal,task.id,link.source,link.move?.occurrence_id??''])).digest('hex')

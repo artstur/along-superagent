@@ -67,6 +67,8 @@ function fixture(path = join(dir, 'source', 'along.sqlite')): AlongStore {
   seed('task_route_mandate',{scope:'weekly',delegated:1,task_id:TASK,event_id:'route_chat',quote:'帮我选路线'})
   seed('task_suggestion',{id:'sug_test',version:1,user_id:USER,goal_id:GOAL,task_id:TASK,source_event:'research',material:'test',
     proposal:'{}',options:'[]',expires_at:NOW,state:'ignored'})
+  seed('task_sleep_night',{cadence:'daily',task_id:TASK,id:'occ_sleep',timezone:'UTC',target:1381,mandate_event_id:'daily_chat',
+    start_at:'2099-11-22T18:00:00.000Z',end_at:'2099-11-23T18:00:00.000Z',result:'pending',revision:1})
   seed('task_step_day',{cadence:'daily',task_id:TASK,id:'occ_steps',timezone:'UTC',target:8000,mandate_event_id:'daily_chat',
     start_at:'2099-11-20T00:00:00.000Z',end_at:'2099-11-21T00:00:00.000Z',result:'pending',revision:1})
   seed('task_weekly_arrangement',{task_id:TASK,evidence_event_id:'synthetic_weekly',timezone:'UTC',template:'{}',last_week:1,next_boundary:'2099-01-09T00:00:00.000Z'})
@@ -117,13 +119,13 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-22 data continuity', () => {
+describe('personal schema-23 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       source.setUserNickname({ userId: USER, deviceId: DEVICE }, '当前昵称', 0)
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(58)
+      expect(packet.manifest.tables).toHaveLength(59)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
@@ -293,11 +295,12 @@ describe('personal schema-22 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
-  it.each([18,19,20,21])('imports schema %i and verifies its original receipt digest',version=>{
+  it.each([18,19,20,21,22])('imports schema %i and verifies its original receipt digest',version=>{
     const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
     try {
       const packet=source.exportPersonalHandoff(INPUT)
-      const excluded = ['goal_progress']
+      const excluded = ['task_sleep_night']
+      if (version < 22) excluded.push('goal_progress')
       if (version < 21) excluded.push('task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context')
       for(const key of excluded) Reflect.deleteProperty(packet.data,key)
       if(version<20) Reflect.deleteProperty(packet.data,'task_weekly_arrangement')
@@ -322,7 +325,7 @@ describe('personal schema-22 data continuity', () => {
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
       expect(header.schemaVersion).toBe(18)
-      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())
