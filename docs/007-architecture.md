@@ -379,6 +379,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/task-suggestion.ts` | Version verified options and commit a scoped user decision with its occurrence effect. |
 | `src/along/task-issue.ts` | Keep dispatch failure receipts and project them onto the bound decision. |
 | `src/along/goal-event-link.ts` | Reconcile source facts against the receiving goal’s explicitly authorized dependency. |
+| `src/along/goal-progress.ts` | Validate short milestone evidence and derive verified health target crossings for the goal card. |
 | `src/along/task-occurrence.ts` | One-off and untimed weekly activity windows, civil-time slot generation, rescheduling and per-occurrence outcomes |
 | `src/along/task-trigger.ts` | Registered task trigger definitions, generations and durable execution/completion occurrences |
 | `src/along/source-goal-review.ts` | First-ready metadata-only legacy goal continuation, immutable human fields, bounded new Agent work and persisted trigger postconditions |

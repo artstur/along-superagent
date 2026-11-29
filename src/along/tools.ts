@@ -251,11 +251,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const bound = scope()
         const goalId = readableGoalId(bound, args.goal_id)
         const detail = store.goalDetail(bound.userId, goalId)
+        const progress = store.goalProgress(bound.userId,goalId)
         return {
           goal: { goal_id: detail.goal.id, domain: detail.goal.domain, status: detail.goal.status,
             current_revision: detail.goal.currentRevision, input_version: store.inputVersion(goalId),
             title: detail.revision?.title, metric: detail.revision?.metric, context: detail.revision?.context },
           tasks: detail.tasks.map(taskView),
+          ...(progress?{latest_progress:{text:progress.text,occurred_at:progress.occurredAt,source_id:progress.sourceId}}:{}),
           data_sources: detail.dataSources,
           bound_task_id:store.getWorkLink(ticketId)?.taskId,
           ...(args.include_revisions === true ? { revisions: store.goalRevisions(goalId).map(revisionView) } : {}),
