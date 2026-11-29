@@ -556,6 +556,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-personal-handoff.spec.ts` | Synthetic 50-table continuity, exact sync high-water mark, owner/schema/digest/drain refusal, atomic FK rollback, actual Runtime startup fences and cold CLI stage/retry/retire/activation |
 | `tests/along-retired-dispatch-handoff.spec.ts` | Retired NULL-result due/repair/source history preservation, Runtime pending parity, cold CLI/repeat-stage/activation/reopen, ownership refusals and rollback |
 | `tests/along-maintenance.spec.ts` | Scheduled memory work through actual Runtime/Engine/tools, replay, frozen paging, backoff, restart, pause, stopping, isolation and completion |
+| `tests/along-workspace-reset.spec.ts` | Authenticated workspace reset, scoped ticket deletion, restart recovery, and stale work rejection |
 | `tests/along-phaseB.spec.ts` | Chat response, explicit goal creation, corrections, stale-input refusal and sync through registered worker tools |
 | `tests/along-runrecord-verify.spec.ts` | Along phase-A contract and integration verification: runrecord-verify |
 | `tests/along-runrecord.spec.ts` | Along phase-A contract and integration verification: runrecord |

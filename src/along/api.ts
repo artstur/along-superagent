@@ -34,7 +34,9 @@ export interface AlongApiHost {
   readonly along?: AlongService
   /** Reports whether the Runtime is accepting work into the Engine through the registered Along Source. */
   ready(): boolean
-  /** Ask Runtime to stop retired workspace tickets after the business transaction commits. */
+  /** Snapshot work tickets of the authenticated account when a new reset commits. */
+  workspaceTicketIds?(userId: string): string[]
+  /** Ask Runtime to process the reset's cleanup after the business transaction commits. */
   requestPass?(): void
   /** Expected bridge token (the hex content of the 0600 token file); unset → every call is 401. */
   readonly bridgeToken?: string
@@ -211,7 +213,8 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   if (method === 'POST' && path === 'workspace/reset') {
     if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
     const input = WorkspaceResetSchema.parse(await body())
-    const receipt = store.resetWorkspace(identity.userId, input.request_id, input.workspace_version)
+    const receipt = store.resetWorkspace(identity.userId, input.request_id, input.workspace_version,
+      () => host.workspaceTicketIds?.(identity.userId) ?? [])
     if (!receipt) throw new AlongApiError(409, 'workspace_version_changed')
     host.requestPass?.()
     return ok({ request_id: input.request_id, workspace: receipt })

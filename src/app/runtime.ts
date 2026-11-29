@@ -57,7 +57,7 @@ import { createAlongMemory, MemoryService } from '../along/memory/index.ts'
 import { packagePath } from '../infra/paths.ts'
 import { AlongStore, assertAlongDataIsolation } from '../along/store.ts'
 import { assertHandoffStartupAllowed } from '../along/handoff.ts'
-import { ALONG_SOURCE, createWorkLink, type WorkLinkModule } from '../along/worklink.ts'
+import { ALONG_SOURCE, createWorkLink, eventIdFromTriggerId, type WorkLinkModule } from '../along/worklink.ts'
 import { HealthFollowup } from '../along/health.ts'
 import { researchWeb, researchCapability } from '../along/web-research.ts'
 import { AlongMaintenance } from '../along/maintenance.ts'
@@ -213,7 +213,11 @@ export class Runtime extends Service implements SourceHost {
           if (userId) assessor.requestHealth(userId)
           else assessor.request(candidate)
         }, release: id => assessor.release(id) }, executor,
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, isCurrentTrigger: trigger => {
+          if (!along || trigger.source !== ALONG_SOURCE || trigger.actor.source !== ALONG_SOURCE) return true
+          const goalId = typeof trigger.meta.goal_id === 'string' ? trigger.meta.goal_id : undefined
+          return along.service.alongStore.isWorkspaceWorkCurrent(trigger.actor.id, eventIdFromTriggerId(trigger.id), goalId)
+        }, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Along domain-event dispatch first (design §2.7.2): through the orchestrator store's afterCommit so a
           // rolled-back Engine transaction leaves no business row; the notice logic below ignores the ordering.
           along?.dispatch(event)
@@ -239,6 +243,7 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => {
         if (along) {
           const workspace = along.service.alongStore
+          this.cleanupWorkspaceTickets(workspace)
           for (const ticket of store.tickets.open()) {
             const actor = ticket.mandate.actor
             if (actor.source !== ALONG_SOURCE) continue
@@ -324,6 +329,7 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
+    if (this.along) this.cleanupWorkspaceTickets(this.along.service.alongStore)
     this.executor.resume()
     this.passes.start()
     this.effects.start()
@@ -342,12 +348,31 @@ export class Runtime extends Service implements SourceHost {
     }
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  private cleanupWorkspaceTickets(workspace: AlongStore): void {
+    try {
+      const cleanup = workspace.pendingWorkspaceTicketCleanup()
+      if (!cleanup.length) return
+      const ownedIds: string[] = []
+      for (const { ticketId, userId } of cleanup) {
+        const ticket = this.store.tickets.get(ticketId)
+        if (!ticket || ticket.mandate.actor.source !== ALONG_SOURCE || ticket.mandate.actor.id !== userId) continue
+        if (!ticket.ended) this.engine.stopTicket(ticketId, 'workspace_reset')
+        ownedIds.push(ticketId)
+      }
+      this.store.deleteEndedTickets(ownedIds)
+      // Ack only after the orchestration write commits. An already deleted ticket is safe to retry.
+      workspace.finishWorkspaceTicketCleanup(cleanup.map(row => row.ticketId))
+    } catch (error) {
+      this.ctx.logger.warn('along workspace ticket cleanup: %s', String(error))
+    }
+  }
   /** The loopback API's host view: the assembled facade (503 before it exists), the bridge token and the Settings
    * facade that adds a paired user to `sources.along.allowed` (design §2.4.1). */
   private alongApiHost(): AlongApiHost {
     const runtime = this
     return { get along() { return runtime.along?.service },
       ready: () => runtime.alongPumpStop !== undefined && runtime.alongSourceAvailable(),
+      workspaceTicketIds: userId => runtime.store.tickets.idsForActor(ALONG_SOURCE, userId),
       requestPass: () => runtime.passes.request(),
       bridgeToken: runtime.along?.bridgeToken, settings: runtime.settings }
   }
