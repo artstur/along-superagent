@@ -274,6 +274,11 @@ it('settles a bedtime target only from sleep evidence for that night',()=>{
   expect(db.goalDetail(who.userId,goalId).tasks[0]?.occurrence).toMatchObject({result:'pending'})
   expect(observe('short_nap','2026-11-28T10:30:00Z','2026-11-28T01:00:00Z',1,'2026-11-28T01:05:00Z').status).toBe('accepted')
   expect(db.occurrences.byId(who.userId,task.id,night.id)?.result).toBe('pending')
+  chat('cancel_bedtime','取消这条入睡目标。')
+  expect(change('cancel_bedtime',[{op:'task.cancel',task_id:task.id,base_revision:task.currentRevision}]).status).toBe('applied')
+  expect(observe('late_after_cancel','2026-11-28T10:50:00Z','2026-11-27T15:20:00Z',1).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,night.id)?.result).toBe('pending')
+  expect(db.listTasks(who.userId,{goalId,history:true}).items).toHaveLength(0)
 })
 
 it('replaces a manual bedtime plan only through a current explicit chat and keeps the old task revision',()=>{

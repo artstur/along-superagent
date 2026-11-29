@@ -118,7 +118,9 @@ export class HealthDayStore {
       .all(taskId,now).map(row=>this.project(row))
   }
   reconcile(userId:string,start:string,end:string,zone:string) {
-    const days=this.db.prepare(`SELECT d.* FROM ${this.table} d JOIN user_task t ON t.id=d.task_id WHERE t.user_id=? AND d.start_at=? AND d.end_at=? AND d.timezone=?`).all(userId,start,end,zone)
+    const days=this.db.prepare(`SELECT d.* FROM ${this.table} d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.user_id=? AND d.start_at=? AND d.end_at=? AND d.timezone=?
+        AND (?='steps' OR (t.status='open' AND g.status='active'))`).all(userId,start,end,zone,this.metric)
     if (!days.length) return []
     const sample=this.db.prepare(`SELECT event_id,value,context,metric_version FROM health_summary WHERE user_id=? AND type=?
       AND adapter='known' AND summarizer_version='along-health-v1' AND unit=? AND statistic=? AND timezone=?

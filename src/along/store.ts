@@ -1000,7 +1000,8 @@ export class AlongStore {
           COALESCE(o.id,t.id) AS history_id FROM user_task t LEFT JOIN (
             SELECT task_id,id,result,arrangement,NULL AS end_at FROM task_occurrence
             UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_step_day
-            UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_sleep_night
+            UNION ALL SELECT n.task_id,n.id,n.result,json_object('scheduled_at',n.start_at),n.end_at
+              FROM task_sleep_night n JOIN user_task s ON s.id=n.task_id WHERE s.status='open' OR n.result IN ('completed','missed')
           ) o ON o.task_id=t.id
         WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND
           ((o.id IS NULL AND t.status='done') OR (o.end_at IS NULL AND (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open')) OR o.end_at<=?)
