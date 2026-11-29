@@ -28,6 +28,7 @@ import { healthLocalDate, healthTimezone } from './health-daily.ts'
 import { PLAN, declinesReminder, localWeekday, planError, supportsWeeklyActivity, publicPlan, singleOccurrence, supportsRecurrence, weekdayOnlyCadence, type PlanInput, type Repeat } from './reminder-plan.ts'
 import { TASK_TRIGGER_SCHEMA, type TaskCapability } from './task-trigger.ts'
 import { hasDailyMandate } from './task-schedule.ts'
+import { containsReportedProgress, ProgressText, type GoalProgressEvidence } from './goal-progress.ts'
 import { randomToken, type AlongStore, type ChangeSetRow, type ChangeSetSave, type GoalRevisionRow, type TaskRow } from './store.ts'
 
 export type GoalDomain = 'health' | 'finance' | 'custom'
@@ -122,6 +123,10 @@ export const ALONG_OPS_SCHEMA = z.array(z.discriminatedUnion('op', [
   z.object({op:z.literal('suggestion.undo'),suggestion_id:ALONG_ID_SCHEMA,suggestion_version:z.number().int().positive(),
     original_event_id:ALONG_ID_SCHEMA,evidence:z.string().trim().min(2).max(300)}).strict(),
   z.object({ op: z.literal('task.cancel'), task_id: ALONG_ID_SCHEMA, base_revision: ALONG_BASE_REVISION_SCHEMA }).strict(),
+  z.object({ op: z.literal('progress.record'), text: ProgressText }).strict()
+    .describe('Current direct same-goal chat only. Copy one complete short clause reporting an important achieved milestone, absent from the task list and results.'),
+  z.object({ op: z.literal('progress.clear'), source_id: z.string().min(1).max(300), evidence: ProgressText }).strict()
+    .describe('Current direct same-goal correction only. Copy the latest_progress source_id from along_goal_read and exact user words invalidating that fact.'),
 ])).min(1)
 
 export const ALONG_CHANGE_SET_INPUT_SCHEMA = z.object({
@@ -656,6 +661,32 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     }
   }
 
+  const progressOps = input.ops.filter(op => op.op === 'progress.record' || op.op === 'progress.clear')
+  const progressOp = progressOps[0]
+  let progress: GoalProgressEvidence | undefined
+  let progressAt: string | undefined
+  if (progressOp) {
+    if (progressOps.length !== 1 || !goalId || scope.allowedGoalId !== goalId || !userMessage ||
+        userMessage.audience !== 'conversation' || input.ops.some(op => op.op === 'goal.archive') ||
+        !store.isCurrentChatInput(scope.userId,userMessage.eventId,goalId) || !store.messageLinkedToGoal(userMessage.id,goalId))
+      return refuse('invalid','progress_requires_current_goal_chat')
+    const evidence = store.findInboxEvent(scope.userId,userMessage.eventId)
+    if (evidence?.status !== 'accepted' || evidence.eventType !== 'along.user_message')
+      return refuse('invalid','progress_requires_current_goal_chat')
+    progressAt = new Date(Math.min(Date.parse(evidence.occurredAt ?? evidence.receivedAt),Date.parse(evidence.receivedAt))).toISOString()
+    if (progressOp.op === 'progress.record') {
+      if (!containsReportedProgress(userMessage.text,progressOp.text))
+        return refuse('invalid','progress_requires_reported_milestone')
+      if (store.progressDuplicatesTask(scope.userId,goalId,progressOp.text))
+        return refuse('invalid','progress_already_visible_in_tasks')
+      progress={text:progressOp.text,occurredAt:progressAt,sourceKind:'chat',sourceId:evidence.eventId}
+    } else {
+      if (!userMessage.text.includes(progressOp.evidence)) return refuse('invalid','progress_requires_correction')
+      if (store.goalProgress(scope.userId,goalId)?.sourceId !== progressOp.source_id)
+        return refuse('conflicted','progress_changed')
+    }
+  }
+
   const follow=input.ops.find(op=>op.op==='goal.link_event')
   if (follow && (!goalId || !message || input.ops.length!==1 || !store.links.authorize(store,scope.userId,goalId,message.eventId,follow.link)))
     return refuse('invalid','link_requires_current_goal_mandate')
@@ -812,6 +843,19 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     }
   }
 
+  if (current && goalId) {
+    const summary = (value: unknown) => Array.isArray(value)
+      ? value.map(asRecord).find(item => item?.kind === 'goal_summary')?.text : undefined
+    const objectiveChanged = title !== current.title || stableJson(metric) !== stableJson(current.metric) ||
+      summary(context) !== summary(current.context) || goalStatus !== current.status
+    const recorded = progress && (!touchedTasks.length || !store.progressDuplicatesTask(scope.userId,goalId,progress.text)) &&
+      store.recordGoalProgress(scope.userId,goalId,progress,changesetId)
+    if (!recorded && (objectiveChanged || progressOp?.op === 'progress.clear')) {
+      const sourceId=progressOp?.op==='progress.clear'?progressOp.source_id:undefined
+      store.clearGoalProgress(scope.userId,goalId,progressAt ?? new Date().toISOString(),sourceId,changesetId)
+    }
+  }
+
   // Sync records for the phone: the changes themselves plus the short change note (001 §8.4).
   if (createOp !== undefined || snapshot !== undefined || input.ops.some(op => op.op === 'goal.update' || op.op === 'goal.archive')) {
     store.appendSync({ userId: scope.userId, kind: 'goal_updated', goalId, changesetId,
@@ -829,8 +873,10 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     store.appendSync({userId:scope.userId,kind:'message',goalId,messageId:note.id,changesetId,
       payload:{message_id:note.id,role:'assistant',text:note.text,conversation_id:root}})
   }
-  store.appendSync({ userId: scope.userId, kind: 'changeset_note', goalId, changesetId,
-    payload: { changeset_id: changesetId, goal_id: goalId, reason: input.reason } })
+  if (input.ops.length !== progressOps.length) {
+    store.appendSync({ userId: scope.userId, kind: 'changeset_note', goalId, changesetId,
+      payload: { changeset_id: changesetId, goal_id: goalId, reason: input.reason } })
+  }
 
   store.updateChangeSet(changesetId, { goalId, appliedRevision: goalRevision,
     result: { basis, goal_revision: goalRevision, tasks: touchedTasks } })

@@ -63,6 +63,7 @@ function fixture(path = join(dir, 'source', 'along.sqlite')): AlongStore {
   seed('due_notice', { task_id: TASK, due_at: Date.parse(NOW) })
   seed('task_decision_context',{task_id:TASK})
   seed('goal_event_link',{id:'link_test',user_id:USER,goal_id:GOAL,task_id:TASK,mandate_event:'chat',definition:'{}',dirty:0})
+  seed('goal_progress',{user_id:USER,goal_id:GOAL,source_kind:'chat',source_id:'e_direct',occurred_at:NOW,text:'已连续四周规律运动。'})
   seed('task_route_mandate',{scope:'weekly',delegated:1,task_id:TASK,event_id:'route_chat',quote:'帮我选路线'})
   seed('task_suggestion',{id:'sug_test',version:1,user_id:USER,goal_id:GOAL,task_id:TASK,source_event:'research',material:'test',
     proposal:'{}',options:'[]',expires_at:NOW,state:'ignored'})
@@ -116,13 +117,13 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-21 data continuity', () => {
+describe('personal schema-22 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       source.setUserNickname({ userId: USER, deviceId: DEVICE }, '当前昵称', 0)
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(57)
+      expect(packet.manifest.tables).toHaveLength(58)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
@@ -130,6 +131,7 @@ describe('personal schema-21 data continuity', () => {
       expect(target.exportPersonalHandoff(INPUT)).toEqual(packet)
       expect(target.userProfile({ userId: USER, deviceId: DEVICE })).toEqual({ nickname: '当前昵称', revision: 1 })
       expect(target.goalDetail(USER, GOAL).tasks[0]?.id).toBe(TASK)
+      expect(target.goalDetail(USER, GOAL).latestProgress).toEqual({text:'已连续四周规律运动。',occurredAt:NOW})
       const next = target.appendSync({ userId: USER, kind: 'goal_updated', goalId: GOAL, payload: {} })
       expect(next).toBe(100)
     } finally { source.close(); target.close() }
@@ -291,16 +293,18 @@ describe('personal schema-21 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
-  it.each([18,19,20])('imports schema %i and verifies its original receipt digest',version=>{
+  it.each([18,19,20,21])('imports schema %i and verifies its original receipt digest',version=>{
     const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
     try {
       const packet=source.exportPersonalHandoff(INPUT)
-      for(const key of ['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context']) Reflect.deleteProperty(packet.data,key)
+      const excluded = ['goal_progress']
+      if (version < 21) excluded.push('task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context')
+      for(const key of excluded) Reflect.deleteProperty(packet.data,key)
       if(version<20) Reflect.deleteProperty(packet.data,'task_weekly_arrangement')
       if(version===18) Reflect.deleteProperty(packet.data,'task_occurrence')
       packet.data.meta.find(row=>row.key==='schema_version')!.value=String(version)
       packet.manifest.schemaVersion=version
-      packet.manifest.tables=packet.manifest.tables.filter(t=>!['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context'].includes(t.name) && (version===20 || t.name!=='task_weekly_arrangement') && (version>=19 || t.name!=='task_occurrence'))
+      packet.manifest.tables=packet.manifest.tables.filter(t=>!excluded.includes(t.name) && (version>=20 || t.name!=='task_weekly_arrangement') && (version>=19 || t.name!=='task_occurrence'))
       packet.manifest.tables.find(t=>t.name==='meta')!.sha256=handoffSHA256(packet.data.meta)
       packet.manifest.snapshotSHA256=handoffSHA256(packet.data)
       expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
@@ -318,7 +322,7 @@ describe('personal schema-21 data continuity', () => {
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
       expect(header.schemaVersion).toBe(18)
-      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context'].includes(table) && table !== 'task_weekly_arrangement' && table !== 'task_occurrence'))
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())

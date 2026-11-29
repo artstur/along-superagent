@@ -69,7 +69,7 @@ async function setup(manualHealthRouting = false) {
   store.appendGoalRevision({ userId: USER, goalId: goal.id, title: '每天多走路', status: 'active' })
   store.ensureInputVersion(USER, goal.id)
   const task = store.insertTask({ userId: USER, goalId: goal.id, content: '晚饭后走 20 分钟' })
-  const event = (id: string, rows = summaries()) =>
+  const event = (id: string, rows: unknown[] = summaries()) =>
     along.service.acceptEvent(
       {
         event_id: id,
@@ -745,9 +745,23 @@ it('evaluates a typed goal reaching its target even when the change is below the
   })
   await h.runTool(first.worker, 'orchestrator_report', { state: 'ready', summary: '保持' })
   await h.runtime.idle()
+  expect(store.goalDetail(USER,target.id).latestProgress).toBeUndefined()
+  vi.setSystemTime(new Date('2026-11-16T05:00:00.000Z'))
   event('reached_target', summaries(8000, 'steps', '2026-11-16T05:00:00.000Z'))
   const second = await dispatch()
   expect(second.ticket.id).not.toBe(first.ticket.id)
+  expect(store.goalDetail(USER,target.id).latestProgress).toEqual({
+    text:'截至11月16日，已达到今天8000步目标。',
+    occurredAt:'2026-11-16T05:00:00.000Z',
+    validUntil:'2026-11-16T16:00:00.000Z'
+  })
+  expect(store.currentRevision('goal',target.id)).toBe(1)
+
+  vi.setSystemTime(new Date('2026-11-16T06:00:00.000Z'))
+  const revoked=summaries(0,'steps','2026-11-16T06:00:00.000Z')
+    .map(row=>({...row,availability:'no_permission',value:null}))
+  expect(event('steps_permission_revoked',revoked)).toMatchObject({status:'accepted'})
+  expect(store.goalDetail(USER,target.id).latestProgress).toBeUndefined()
 }, 25000)
 
 it('reconsiders relevance when a newly connected health type arrives without requiring a new chat', async () => {

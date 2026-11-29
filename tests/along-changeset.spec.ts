@@ -66,9 +66,9 @@ const commit = (over: Partial<ChangeSetInput> = {}, commitScope: CommitScope = s
   service.commitChangeSet(input(over, commitScope.allowedGoalId), commitScope)
 
 /** Seeds the Inbox row + original message of an assigned user chat (the target_mismatch source text). */
-function seedAssignment(text: string, eventId = 'e-assign', goalId: string | null = GOAL): void {
+function seedAssignment(text: string, eventId = 'e-assign', goalId: string | null = GOAL, occurredAt?: string): void {
   store.saveInboxEvent({ userId: USER, eventId, schemaVersion: '1', eventType: 'along.user_message', deviceId: 'd_cs_00001',
-    goalId: goalId ?? undefined, receivedAt: new Date().toISOString(), timezone: 'Asia/Shanghai',
+    goalId: goalId ?? undefined, occurredAt, receivedAt: new Date().toISOString(), timezone: 'Asia/Shanghai',
     payload: { event_type: 'along.user_message', text }, payloadHash: `hash-${eventId}`, status: 'accepted' })
   const message = store.appendMessage({ userId: USER, eventId, role: 'user', direction: 'inbound', text })
   if (goalId !== null) store.linkMessageToGoals(message.id, [goalId], 'direct')
@@ -91,6 +91,60 @@ it('validates one concise goal summary and syncs it with the current revision', 
     expect(ALONG_CHANGE_SET_INPUT_SCHEMA.safeParse(input({ ops: [{ op: 'goal.update', fields: { context } }] }, GOAL)).success)
       .toBe(false)
   }
+})
+
+it('records one important same-goal chat milestone without advancing the goal revision', async () => {
+  const first = '第一次连续跑完 5 公里。'
+  const second = '第一次连续跑完 10 公里。'
+  const a = '2026-01-10T08:00:00.000Z', b = '2026-01-11T08:00:00.000Z'
+  seedAssignment(first,'e-first',GOAL,a)
+  const submit = {ops:[{op:'progress.record' as const,text:first}],idempotency_key:'first-progress'}
+  expect(commit(submit,scope({triggerEventId:'e-first'}))).toMatchObject({status:'applied',goal_revision:1})
+  seedAssignment(second,'e-second',GOAL,b)
+  const worker=alongTools(alongHost({triggerEventId:'e-second'}),'ticket-1')
+  const write=worker.find(tool=>tool.name==='along_changes_commit')!
+  const signal=new AbortController().signal
+  const update=write.schema.parse(input({ops:[{op:'progress.record',text:second}]}))
+  expect(await write.execute(update,signal))
+    .toMatchObject({status:'applied',goal_revision:1})
+  const read=worker.find(tool=>tool.name==='along_goal_read')!
+  expect(await read.execute(read.schema.parse({}),signal))
+    .toMatchObject({latest_progress:{text:second,occurred_at:b,source_id:'e-second'}})
+  expect(commit(submit,scope({triggerEventId:'e-first'}))).toMatchObject({status:'applied',reused:true})
+  expect(store.goalDetail(USER,GOAL).latestProgress).toEqual({text:second,occurredAt:b})
+  const synced = store.workspaceSync(USER,0,50).items
+  expect(synced.map(item=>item.kind)).toEqual(['goal_updated','goal_updated'])
+  expect(synced.at(-1)?.payload).toMatchObject({snapshot:{latestProgress:{text:second,occurredAt:b},recentChangesets:[]}})
+
+  store.insertTask({userId:USER,goalId:GOAL,content:second})
+  expect(store.goalDetail(USER,GOAL).latestProgress).toBeUndefined()
+  const correction = '上次说错了，我没有跑完 10 公里。'
+  seedAssignment(correction,'e-correct',GOAL,'2026-01-12T08:00:00.000Z')
+  expect(commit({ops:[{op:'progress.clear',source_id:'e-first',evidence:correction}]},scope({triggerEventId:'e-correct'})))
+    .toMatchObject({status:'conflicted',reason:'progress_changed'})
+  expect(commit({ops:[{op:'progress.clear',source_id:'e-second',evidence:correction}]},scope({triggerEventId:'e-correct'})))
+    .toMatchObject({status:'applied',goal_revision:1})
+  expect(store.goalDetail(USER,GOAL).latestProgress).toBeUndefined()
+  expect(store.workspaceSync(USER,0,50).items.at(-1)?.payload).toMatchObject({snapshot:{recentChangesets:[]}})
+  expect(store.recordGoalProgress(USER,GOAL,{text:second,occurredAt:b,sourceKind:'chat',sourceId:'e-second'})).toBe(false)
+})
+
+it('rejects regular task updates, unverified wording and a milestone bound to another goal', () => {
+  const task=store.insertTask({userId:USER,goalId:GOAL,content:'预约周末瑜伽'})
+  const attempt=(eventId:string, text:string)=>commit({ops:[{op:'progress.record',text}]},scope({triggerEventId:eventId}))
+  expect(attempt('e-missing','第一次连续跑完 5 公里。')).toMatchObject({status:'invalid'})
+  seedAssignment('我已完成预约周末瑜伽。','e-task')
+  expect(attempt('e-task','我已完成预约周末瑜伽。')).toMatchObject({reason:'progress_already_visible_in_tasks'})
+  seedAssignment('我还没跑完 5 公里。','e-not-finished')
+  expect(attempt('e-not-finished','跑完 5 公里。')).toMatchObject({reason:'progress_requires_reported_milestone'})
+  expect(attempt('e-not-finished','我还没跑完 5 公里。')).toMatchObject({reason:'progress_requires_reported_milestone'})
+  seedAssignment('第一次连续跑完 5 公里？','e-question')
+  expect(attempt('e-question','第一次连续跑完 5 公里')).toMatchObject({reason:'progress_requires_reported_milestone'})
+  store.insertGoal({userId:USER,domain:'custom',goalId:OTHER_GOAL})
+  seedAssignment('第一次连续跑完 5 公里。','e-other',OTHER_GOAL)
+  expect(attempt('e-other','第一次连续跑完 5 公里。')).toMatchObject({status:'invalid'})
+  expect(store.getTask(USER,task.id)?.status).toBe('open')
+  expect(store.goalDetail(USER,GOAL).latestProgress).toBeUndefined()
 })
 
 describe('BC-08-04 a stale base_revision is refused and marked conflicted, current state unchanged', () => {
