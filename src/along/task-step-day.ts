@@ -19,7 +19,7 @@ type Row = Record<string,SQLOutputValue>
 function project(row:Row):ManualOccurrence {
   const start=String(row.start_at),target=Number(row.target)
   return {id:String(row.id),taskId:String(row.task_id),revision:Number(row.revision),timezone:String(row.timezone),
-    arrangement:{title:String(row.content).slice(0,60),detail:`根据 Apple 健康的当日累计步数判定，目标 ${target.toLocaleString('zh-CN')} 步。`,prepare_at:start,scheduled_at:start,action_at:start},
+    arrangement:{title:`走满 ${target.toLocaleString('zh-CN')} 步`,detail:`根据 Apple 健康的当日累计步数判定，目标 ${target.toLocaleString('zh-CN')} 步。`,prepare_at:start,scheduled_at:start,action_at:start},
     ...(row.evidence_event_id?{actionEventId:String(row.evidence_event_id)}:{}),result:row.result as ManualOccurrence['result'],steps:{target,endAt:String(row.end_at),...(row.value===null?{}:{value:Number(row.value)})}}
 }
 export function stepMandate(text:string,quote:string,target:number,cadence:'daily'|'once',content:string) {
@@ -63,11 +63,11 @@ export class StepDayStore {
     return [...rows,...archived]
   }
   byId(userId:string,taskId:string,id:string) {
-    const row=this.db.prepare('SELECT d.*,t.content FROM task_step_day d JOIN user_task t ON t.id=d.task_id WHERE t.user_id=? AND t.id=? AND d.id=?').get(userId,taskId,id)
+    const row=this.db.prepare('SELECT d.* FROM task_step_day d JOIN user_task t ON t.id=d.task_id WHERE t.user_id=? AND t.id=? AND d.id=?').get(userId,taskId,id)
     return row&&project(row)
   }
   projected(taskId:string,now:string) {
-    return this.db.prepare("SELECT d.*,t.content FROM task_step_day d JOIN user_task t ON t.id=d.task_id WHERE d.task_id=? AND (end_at>? OR cadence='once') ORDER BY start_at LIMIT 2")
+    return this.db.prepare("SELECT * FROM task_step_day WHERE task_id=? AND (end_at>? OR cadence='once') ORDER BY start_at LIMIT 2")
       .all(taskId,now).map(project)
   }
   reconcile(userId:string,start:string,end:string,zone:string) {
