@@ -233,7 +233,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
       schema:z.object({cursor:z.string().optional()}).strict(),execute:async args=>{
         const bound=scope(),page=store.listGoals(bound.userId,{limit:20,cursor:args.cursor})
         return {goals:page.items.map(goal=>{const detail=store.goalDetail(bound.userId,goal.id);return {
-          goal_id:goal.id,status:goal.status,title:detail.revision?.title,context:detail.revision?.context,tasks:detail.tasks.map(taskView)}}),next_cursor:page.nextCursor}
+          goal_id:goal.id,status:goal.status,title:detail.revision?.title,context:detail.revision?.context,tasks:detail.tasks.map(taskView),...(detail.suggestions?.length?{suggestions:detail.suggestions}:{})}}),next_cursor:page.nextCursor}
       }}),
     ...automatic,
     ...(host.memory ? memoryTools(host.memory, () => {
@@ -282,8 +282,9 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const conversation=page.items.filter(message=>message.audience==='conversation')
         const feedback=page.items.filter(message=>message.audience==='background').map(message=>{
           const source=store.findInboxEvent(bound.userId,message.eventId)!
-          const payload=source.payload as {occurrence_id?:string;expected_revision?:number}|null
+          const payload=source.payload as {occurrence_id?:string;expected_revision?:number;suggestion_id?:string;suggestion_version?:number}|null
           return {event_id:message.eventId,source:'task_event',kind:source.kind,task_id:source.taskId,
+            ...(payload?.suggestion_id?{suggestion_id:payload.suggestion_id,suggestion_version:payload.suggestion_version}:{}),
             ...(payload?.occurrence_id?{occurrence_id:payload.occurrence_id,expected_revision:payload.expected_revision}:{}),
             text:message.text,at:message.occurredAt??message.receivedAt}
         })
@@ -302,11 +303,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
       description: 'List the user\'s tasks with their stable ids, statuses and revisions — scoped to the bound goal when one is bound; use their task_id and revision for task.update and task.cancel in along_changes_commit.',
       schema: z.object({
         status: z.enum(['open', 'done', 'cancelled']).optional(),
+        history:z.boolean().optional().describe('Read settled or unconfirmed occurrences, including their actionEventId for a chat correction.'),
+        cursor:z.string().optional(),
       }).strict(),
       execute: async args => {
         const bound = scope()
-        const page = store.listTasks(bound.userId, { goalId: bound.allowedGoalId, status: args.status }, { limit: 100 })
-        return { tasks: page.items.map(taskView) }
+        const page = store.listTasks(bound.userId, { goalId: bound.allowedGoalId, status: args.status,history:args.history }, { limit: 100,cursor:args.cursor })
+        return { tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
       },
     }),
     alongTool({

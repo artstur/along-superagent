@@ -27,7 +27,7 @@ export const EVENT_SCHEMA_VERSION = '1'
  * goals change only through chat (D4), so no client event type exists for them. */
 export const EVENT_TYPES = ['along.user_message', 'along.health_summary_updated', 'along.message'] as const
 /** Only `along.message` events carry a kind; the range matches `src/sources/along.ts`'s scope口径. */
-export const MESSAGE_KINDS = ['task.completed', 'task.ignored', 'task.feedback', 'authorization.changed'] as const
+export const MESSAGE_KINDS = ['task.completed', 'task.ignored', 'suggestion.accepted','suggestion.ignored','task.feedback', 'authorization.changed'] as const
 /**
  * The D5 seven health types (`ios/AlongHealth/Sources/HealthKitReader.swift` sampleTypes, design §2.2.4): the
  * receiver derives `adapter` from this list — a summary of one of these is `known`, anything else `pending`
@@ -113,11 +113,18 @@ const PayloadSchema = z.discriminatedUnion('event_type', [
   z.object({ event_type: z.literal('along.health_summary_updated'),
     summaries: z.array(HealthSummaryPayloadSchema).min(1).max(20) }).strict(),
   z.object({ event_type: z.literal('along.message'), kind: z.enum(MESSAGE_KINDS), task_id: EVENT_ID_SCHEMA.optional(),
+    suggestion_id:EVENT_ID_SCHEMA.optional(),suggestion_version:z.number().int().positive().optional(),option_id:EVENT_ID_SCHEMA.optional(),
     occurrence_id: EVENT_ID_SCHEMA.optional(), expected_revision:z.number().int().positive().optional(),
     completed_at: EVENT_ISO_SCHEMA.optional(), note: z.string().max(500).optional(),
     reply_to_message_id: EVENT_ID_SCHEMA.optional() }).strict(),
 ]).superRefine((payload, ctx) => {
   if (payload.event_type !== 'along.message') return
+  const suggestion=payload.kind==='suggestion.accepted'||payload.kind==='suggestion.ignored'
+  if (suggestion || payload.suggestion_id!==undefined || payload.suggestion_version!==undefined || payload.option_id!==undefined) {
+    if (!suggestion || !payload.suggestion_id || !payload.suggestion_version || (payload.kind==='suggestion.accepted')!==(payload.option_id!==undefined) ||
+        payload.note!==undefined || payload.completed_at || payload.reply_to_message_id || payload.occurrence_id || payload.expected_revision)
+      ctx.addIssue({code:'custom',message:'Invalid suggestion action'})
+  }
   if (payload.kind==='task.ignored' || payload.occurrence_id!==undefined || payload.expected_revision!==undefined) {
     if (!['task.completed','task.ignored'].includes(payload.kind) || !payload.occurrence_id || !payload.expected_revision ||
         payload.note!==undefined || payload.reply_to_message_id!==undefined || payload.completed_at!==undefined)
@@ -160,7 +167,7 @@ export const EventEnvelopeSchema: z.ZodType<EventEnvelope> = EventEnvelopeObject
     ctx.addIssue({ code: 'custom', message: 'payload.event_type does not match envelope event_type', path: ['payload'] })
   }
   if (payload.event_type === 'along.message') {
-    if (payload.occurrence_id && (!envelope.goal_id || envelope.task_id!==payload.task_id)) ctx.addIssue({code:'custom',message:'Occurrence scope required'})
+    if ((payload.occurrence_id || payload.suggestion_id) && (!envelope.goal_id || envelope.task_id!==payload.task_id)) ctx.addIssue({code:'custom',message:'Occurrence scope required'})
     if (envelope.kind !== payload.kind) {
       ctx.addIssue({ code: 'custom', message: 'envelope.kind does not match payload.kind', path: ['kind'] })
     }
@@ -235,6 +242,7 @@ export function summaryText(payload: EventPayload): string {
   if (payload.event_type === 'along.message') {
     if (payload.kind === 'task.completed' && !payload.occurrence_id) return payload.note !== undefined ? `任务完成反馈：${payload.note}` : '任务完成反馈'
     if (payload.occurrence_id) return `本次安排 ${payload.occurrence_id}（任务 ${payload.task_id}）已${payload.kind==='task.completed'?'完成':'忽略'}`
+    if (payload.suggestion_id) return `建议 ${payload.suggestion_id} 版本 ${payload.suggestion_version} 已${payload.kind==='suggestion.accepted'?'接受':'忽略'}`
     if (payload.kind === 'task.feedback') return payload.note !== undefined ? `任务反馈：${payload.note}` : '任务反馈'
     return '授权状态已变化'
   }
@@ -268,6 +276,7 @@ export function envelopeForTrigger(envelope: ReceivedEnvelope, identity: BoundId
       ...(envelope.task_id !== undefined ? { task_id: envelope.task_id } : {}),
       ...(envelope.message_id !== undefined ? { message_id: envelope.message_id } : {}),
       ...(envelope.causation_id !== undefined ? { causation_id: envelope.causation_id } : {}),
+      ...(payload.event_type==='along.message' && payload.suggestion_id ? {suggestion_id:payload.suggestion_id,suggestion_version:payload.suggestion_version,option_id:payload.option_id}:{}),
       ...(payload.event_type==='along.message' && payload.occurrence_id ? {
         occurrence_id:payload.occurrence_id, expected_revision:payload.expected_revision,
       }:{}),

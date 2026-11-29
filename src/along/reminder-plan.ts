@@ -155,6 +155,7 @@ function number(text:string):number {
   return b===undefined ? n(text) : (a?n(a):1)*10+(b?n(b):0)
 }
 function clockInQuote(quote:string,time:string,zone:string,action:string,agentExecution=false):boolean {
+  quote=quote.replace(/((?:星期|礼拜|周)[一二三四五六日天])(?=[零一二两三四五六七八九十\d]+[点时])/g,'$1 ')
   const directlyReminds = (matched: RegExpMatchArray) => {
     const after = quote.slice(matched.index!+matched[0].length)
     if(agentExecution&&after.trimStart().replace(/^(?:(?:请|麻烦|你|帮我|为我|替我)\s*)+/u,'').startsWith(action))return true

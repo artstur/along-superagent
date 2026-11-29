@@ -13,7 +13,7 @@ export interface TaskExecutionRecord {
   recommendationEventId?: string
   calculationReceiptId?: string
 }
-export interface TaskExecutionSummary { version: 1; count: number; records: TaskExecutionRecord[] }
+export interface TaskExecutionSummary { version: 1; count: number; records: TaskExecutionRecord[]; failures?:{reason:string;at:string}[] }
 
 type Row = Record<string, SQLInputValue>
 const object = (value: unknown): Record<string, unknown> | undefined =>
@@ -76,6 +76,8 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
     JOIN event_inbox e ON e.user_id=r.user_id AND e.event_id=r.origin_event_id
     WHERE r.user_id=? AND r.task_id=? AND r.goal_id=? AND r.status='done'
       AND e.status='accepted' AND e.event_type='along.message' AND e.kind='task.completed'
+      AND (json_extract(e.payload,'$.occurrence_id') IS NULL OR EXISTS (SELECT 1 FROM task_occurrence o
+        WHERE o.task_id=r.task_id AND o.id=json_extract(e.payload,'$.occurrence_id') AND o.evidence_event_id=e.event_id AND o.result='completed'))
       AND COALESCE((SELECT previous.status FROM task_revision previous
         WHERE previous.task_id=r.task_id AND previous.revision<r.revision ORDER BY previous.revision DESC LIMIT 1),'open')<>'done'
     ORDER BY r.revision`, userId, task.id, task.goalId)) {
@@ -143,12 +145,18 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
       if (!one(`SELECT 1 FROM work_link WHERE ticket_id=? AND goal_id=? AND event_id=? UNION ALL
         SELECT 1 FROM run_record WHERE ticket_id=? AND user_id=? AND goal_id=? AND trigger_event_id=? LIMIT 1`,
         ticket, task.goalId, root.eventId, ticket, userId, task.goalId, root.eventId)) continue
+      const route=db.prepare(`SELECT option_id,options FROM task_suggestion WHERE user_id=? AND goal_id=? AND task_id=?
+        AND source_event=? AND state='delegated' ORDER BY version DESC LIMIT 1`).get(userId,task.goalId,task.id,String(row.event_id))
+      const choice=route && (JSON.parse(String(route.options)) as {id:string;title:string}[]).find(o=>o.id===route.option_id)
       add(root.key, { kind: 'research', outcome: 'researched', executedAt: String(row.received_at),
-        summary: '已生成研究方案', recommendationEventId: String(row.event_id) })
+        summary:choice?'Along 已选路线：'+Array.from(choice.title).slice(0,50).join(''):'已生成研究方案', recommendationEventId: String(row.event_id) })
     }
   }
   const ordered = [...records.values()].sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt) || a.id.localeCompare(b.id))
-  return { version: 1, count: ordered.length, records: ordered.slice(0, 20) }
+  const failures=all(`SELECT json_extract(payload,'$.execution_failure.reason') AS reason,json_extract(payload,'$.execution_failure.at') AS at
+    FROM sync_outbox WHERE user_id=? AND goal_id=? AND task_id=? AND kind='task_updated' AND json_type(payload,'$.execution_failure')='object'
+    ORDER BY seq DESC LIMIT 20`,userId,task.goalId,task.id).map(row=>({reason:String(row.reason),at:String(row.at)}))
+  return { version: 1, count: ordered.length, records: ordered.slice(0, 20),...(failures.length?{failures}:{}) }
 }
 
 /** Resolve only precise dispatch links; sharing a conversation root does not make later human input development. */

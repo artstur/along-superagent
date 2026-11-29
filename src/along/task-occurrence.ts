@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { StepDayStore } from './task-step-day.ts'
 import { shiftCivilWeeks } from './task-schedule.ts'
 import { z } from 'zod'
 
@@ -11,6 +12,8 @@ export const ARRANGEMENT = z.object({
   scheduled_at: instant,
   prepare_at: instant,
   action_at: instant,
+  remind_at: instant.optional(),
+  route:z.string().trim().min(1).max(120).optional(),
   action_until: instant.optional(),
   confirm_until: instant.optional(),
 }).strict().refine(a => Date.parse(a.prepare_at) <= Date.parse(a.scheduled_at) && Date.parse(a.prepare_at) <= Date.parse(a.action_at) &&
@@ -48,17 +51,19 @@ export interface ManualOccurrence {
   timezone: string
   arrangement: Arrangement
   rolloverAt?: string
+  steps?: {target:number;value?:number;endAt:string}
+  actionEventId?:string
   weekly?: true
-  result: 'pending'|'completed'|'ignored'|'skipped'|'unconfirmed'
+  result: 'pending'|'completed'|'ignored'|'skipped'|'unconfirmed'|'missed'
 }
 function shiftedWindow(template:Arrangement,zone:string,weeks:number):Arrangement {
   const window={...template}
-  for (const key of ['prepare_at','scheduled_at','action_at','action_until','confirm_until'] as const) {
+  for (const key of ['prepare_at','scheduled_at','action_at','action_until','confirm_until','remind_at'] as const) {
     if (template[key]) window[key]=shiftCivilWeeks(template[key],zone,weeks)
   }
   // A forward DST gap can map e.g. 02:50–03:10 to 03:50–03:10.
   // Keep the original interval when independent wall clocks would invert a window.
-  const after=(end:keyof Omit<Arrangement,'title'|'detail'>,start:keyof Omit<Arrangement,'title'|'detail'>)=>{
+  const after=(end:keyof Omit<Arrangement,'title'|'detail'|'route'>,start:keyof Omit<Arrangement,'title'|'detail'|'route'>)=>{
     if (window[end] && window[start] && template[end] && template[start] &&
         Date.parse(window[end])<=Date.parse(window[start]) && Date.parse(template[end])>Date.parse(template[start])) {
       window[end]=new Date(Date.parse(window[start])+Date.parse(template[end])-Date.parse(template[start])).toISOString()
@@ -77,20 +82,23 @@ const rollover = `SELECT MIN(json_extract(later.arrangement,'$.prepare_at')) FRO
 
 function read(row: Record<string,SQLOutputValue>): ManualOccurrence {
   return {id:String(row.id),taskId:String(row.task_id),revision:Number(row.revision),timezone:String(row.timezone),
-    arrangement:JSON.parse(String(row.arrangement)),...(row.slot==='once'?{}:{weekly:true as const}),
+    arrangement:JSON.parse(String(row.arrangement)),...(row.evidence_event_id?{actionEventId:String(row.evidence_event_id)}:{}),...(row.slot==='once'?{}:{weekly:true as const}),
     ...(row.rollover_at?{rolloverAt:String(row.rollover_at)}:{}),
     result:row.slot!=='once' && row.result==='ignored'?'skipped':row.result as ManualOccurrence['result']}
 }
 
 /** Persists each manual activity slot on the AlongStore transaction connection. */
 export class TaskOccurrenceStore {
-  constructor(private readonly db:DatabaseSync) {}
+  readonly steps:StepDayStore
+  constructor(private readonly db:DatabaseSync) { this.steps=new StepDayStore(db) }
   byId(userId:string,taskId:string,id:string) {
     const row=this.db.prepare(`SELECT o.* FROM task_occurrence o JOIN user_task t ON t.id=o.task_id
       WHERE t.user_id=? AND t.id=? AND o.id=?`).get(userId,taskId,id)
-    return row && read(row)
+    return row ? read(row) : this.steps.byId(userId,taskId,id)
   }
   projected(taskId:string) {
+    const daily=this.steps.projected(taskId,new Date().toISOString())
+    if (daily.length) return daily
     return this.db.prepare(`SELECT o.*, CASE WHEN slot!='once' AND json_extract(arrangement,'$.confirm_until') IS NULL THEN (${rollover}) END AS rollover_at
       FROM task_occurrence o WHERE task_id=? AND (slot='once' OR result='pending' OR
         (NOT EXISTS (SELECT 1 FROM task_occurrence p WHERE p.task_id=o.task_id AND p.result='pending')
@@ -107,6 +115,7 @@ export class TaskOccurrenceStore {
     do {
       last++
       const window=shiftedWindow(template,zone,last)
+      if (last>0) delete window.route
       const slot=new Intl.DateTimeFormat('sv-SE',{timeZone:zone}).format(new Date(window.scheduled_at))
       const id='occ_'+createHash('sha256').update(JSON.stringify([taskId,slot])).digest('hex').slice(0,40)
       this.db.prepare(`INSERT INTO task_occurrence(id,task_id,slot,timezone,arrangement,revision,result)
@@ -115,16 +124,26 @@ export class TaskOccurrenceStore {
     } while (boundary<=now || last===0)
     this.db.prepare('UPDATE task_weekly_arrangement SET last_week=?,next_boundary=? WHERE task_id=?').run(last,boundary,taskId)
   }
+  dueReminders(now:string) {
+    return this.db.prepare(`SELECT t.user_id,t.goal_id,t.id AS task_id,o.id,o.revision,json_extract(o.arrangement,'$.remind_at') AS due_at
+      FROM task_occurrence o JOIN user_task t ON t.id=o.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.status='open' AND g.status='active' AND o.result='pending' AND o.slot!='once'
+      AND julianday(json_extract(o.arrangement,'$.remind_at')) BETWEEN julianday(?,'-10 minutes') AND julianday(?)
+      AND NOT EXISTS (SELECT 1 FROM sync_outbox s WHERE s.task_id=t.id AND s.kind='task_updated'
+        AND json_extract(s.payload,'$.notification.occurrence_id')=o.id AND json_extract(s.payload,'$.notification.scheduled_at')=json_extract(o.arrangement,'$.remind_at'))`).all(now,now)
+  }
   dueUsers(now:string):string[] {
     return this.db.prepare(`SELECT DISTINCT t.user_id FROM task_weekly_arrangement w
       JOIN user_task t ON t.id=w.task_id JOIN goal g ON g.id=t.goal_id
-      WHERE w.next_boundary<=? AND t.status='open' AND g.status='active'`).all(now).map(row=>String(row.user_id))
+      WHERE w.next_boundary<=? AND t.status='open' AND g.status='active'
+      UNION SELECT t.user_id FROM task_step_day d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.status='open' AND g.status='active' AND d.cadence='daily' GROUP BY t.user_id,t.id HAVING MAX(d.start_at)<=?`).all(now,now).map(row=>String(row.user_id))
   }
   advance(userId:string,now:string) {
     const due=this.db.prepare(`SELECT w.* FROM task_weekly_arrangement w JOIN user_task t ON t.id=w.task_id
       JOIN goal g ON g.id=t.goal_id WHERE t.user_id=? AND t.status='open' AND g.status='active' AND w.next_boundary<=?`).all(userId,now)
     for (const row of due) this.extendWeekly(String(row.task_id),String(row.timezone),JSON.parse(String(row.template)),Number(row.last_week),now)
-    return due
+    return [...due,...this.steps.advance(userId,now)]
   }
   reschedule(item:ManualOccurrence,arrangement:Arrangement,zone:string) {
     const normalized=shiftedWindow(arrangement,zone,0)
@@ -149,6 +168,15 @@ export class TaskOccurrenceStore {
       AND result='pending' AND (json_extract(arrangement,'$.confirm_until')<=? OR
         (slot!='once' AND json_extract(arrangement,'$.confirm_until') IS NULL AND (${rollover})<=?))
       RETURNING task_id,id`).all(userId,now,now)
+  }
+  chooseRoute(item:ManualOccurrence,route:string|undefined) {
+    if (!this.db.prepare("UPDATE task_occurrence SET arrangement=?,revision=revision+1 WHERE id=? AND revision=? AND result='pending'")
+      .run(JSON.stringify({...item.arrangement,route}),item.id,item.revision).changes) throw Error('suggestion_target_changed')
+  }
+  undo(item:ManualOccurrence,original:string) {
+    const applied=this.db.prepare(`UPDATE task_occurrence SET result='pending',evidence_event_id=NULL,revision=revision+1
+      WHERE id=? AND revision=? AND evidence_event_id=? AND result IN ('ignored','completed')`).run(item.id,item.revision,original)
+    if (!applied.changes) throw Error('occurrence_changed')
   }
   settle(item:ManualOccurrence,result:'completed'|'ignored',eventId:string) {
     const applied=this.db.prepare(`UPDATE task_occurrence SET result=?,evidence_event_id=?,revision=revision+1

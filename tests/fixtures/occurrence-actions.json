@@ -139,5 +139,129 @@
         "expected_revision": 2
       }
     }
+  },
+  {
+    "valid": true,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.accepted",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.accepted",
+        "task_id": "t_hike",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1,
+        "option_id": "lake"
+      }
+    }
+  },
+  {
+    "valid": true,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.ignored",
+        "task_id": "t_hike",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.accepted",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.accepted",
+        "task_id": "t_hike",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.ignored",
+        "task_id": "t_hike",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1,
+        "option_id": "lake"
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.accepted",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.accepted",
+        "task_id": "t_hike",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1,
+        "option_id": "lake",
+        "expected_revision": 1
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "suggestion.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "suggestion.ignored",
+        "task_id": "t_other",
+        "suggestion_id": "s_routes",
+        "suggestion_version": 1
+      }
+    }
   }
 ]
