@@ -320,6 +320,92 @@ it('persists all selected health metric events independently of task rules',()=>
     .toEqual(metrics.map(([type,,,value])=>[type,value]).sort())
 })
 
+const dataCases = [
+  ['steps','今天走满 8,000 步','at_least',8000,'count','sum',8100,'8100 步'],
+  ['workout','今天健身至少 30 分钟','at_least',30,'min','sum',50,'35 分钟'],
+  ['active_energy','今天活动消耗至少 400 千卡','at_least',400,'kcal','sum',420,'420 千卡'],
+  ['weight','今天记录体重','recorded',undefined,'kg','latest',69.5,'69.5 公斤'],
+  ['weight','今天体重不超过 70 公斤','at_most',70,'kg','latest',69.5,'69.5 公斤'],
+  ['resting_heart_rate','今天静息心率不超过 65 次/分','at_most',65,'bpm','latest',60,'60 次/分'],
+  ['wrist_temperature','今天手腕温度不超过 37°C','at_most',37,'degC','latest',36.2,'36.2 °C'],
+  ['sleep','今天睡眠至少 7 小时','at_least',420,'min','night_sum',445,'445 分钟'],
+] as const
+
+it.each(dataCases)('settles the %s task from its own authorized evidence (%s)',(metric,evidence,comparison,target,unit,statistic,value,observation)=>{
+  const captured=new Date().toISOString(),zone='Asia/Shanghai'
+  chat('health_rule_plan',evidence)
+  expect(change('health_rule_plan',[{op:'task.create',content:evidence,
+    health_rule:{metric,repeat:'once',comparison,target,evidence},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待健康汇总'}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,o=task.occurrence!,inbox=createInbox(db)
+  expect(o).toMatchObject({result:'pending',health:{endAt:expect.any(String)}})
+  expect(task.trigger).toBeUndefined()
+  expect(inbox.acceptEvent(action(task.id,o.id,1,'manual_metric'),who)).toMatchObject({status:'rejected',reason:'task_completion_requires_data'})
+  const observed='2026-11-27T02:00:00Z'
+  const window=statistic==='latest'?{start:observed,end:observed}:metric==='workout'
+    ?{start:'2026-11-22T16:00:00Z',end:'2026-11-29T16:00:00Z'}
+    :{start:o.arrangement.prepare_at,end:o.health!.endAt}
+  const summary={type:metric,unit,statistic,availability:'ok',value,timezone:zone,
+    summarizer_version:'along-health-v1',metric_version:captured,window,
+    ...(metric==='workout'?{context:{windowDays:28,weekStartAt:window.start,todayMinutes:35,todayCount:1,yesterdayMinutes:15,latestWorkoutAt:observed,patterns:[]}}:{})}
+  const event={schema_version:'1',event_id:'metric_result',event_type:'along.health_summary_updated',occurred_at:captured,timezone:zone,
+    payload:{event_type:'along.health_summary_updated',summaries:[summary]}}
+  expect(inbox.acceptEvent(event,{userId:'u_other',deviceId:'d_other'}).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,o.id)?.result).toBe('pending')
+  expect(inbox.acceptEvent(event,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(event,who).status).toBe('duplicate')
+  expect(db.occurrences.byId(who.userId,task.id,o.id)).toMatchObject({result:'completed',health:{observation},actionEventId:'metric_result',revision:2})
+})
+
+it('uses the measurement timestamp and the newest reading of the matching day, not delivery order',()=>{
+  chat('weight_rule','每天体重不超过 70 公斤')
+  expect(change('weight_rule',[{op:'task.create',content:'体重达标',health_rule:{metric:'weight',repeat:'daily',comparison:'at_most',
+    target:70,evidence:'每天体重不超过 70 公斤'},trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待体重'}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,id=task.occurrence!.id,inbox=createInbox(db)
+  function record(eventId:string,time:string,value:number) {
+    const at=new Date().toISOString()
+    return inbox.acceptEvent({schema_version:'1',event_id:eventId,event_type:'along.health_summary_updated',occurred_at:at,timezone:'Asia/Shanghai',
+      payload:{event_type:'along.health_summary_updated',summaries:[{type:'weight',unit:'kg',statistic:'latest',availability:'ok',
+        value,timezone:'Asia/Shanghai',summarizer_version:'along-health-v1',metric_version:at,window:{start:time,end:time}}]}},who)
+  }
+  expect(record('yesterday','2026-11-26T10:00:00Z',69).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,id)?.result).toBe('pending')
+  expect(record('morning_latest','2026-11-27T02:30:00Z',71).status).toBe('accepted')
+  expect(record('late_older','2026-11-27T02:00:00Z',69).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,id)).toMatchObject({result:'unconfirmed',health:{observation:'71 公斤'},actionEventId:'morning_latest'})
+})
+it('waits for a closed energy window before marking a cumulative target missed',()=>{
+  const evidence='每天活动消耗至少 500 千卡',zone='Asia/Shanghai'
+  chat('energy_rule',evidence)
+  expect(change('energy_rule',[{op:'task.create',content:'活动消耗',health_rule:{metric:'active_energy',repeat:'daily',comparison:'at_least',target:500,evidence},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待活动消耗汇总'}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,o=task.occurrence!,inbox=createInbox(db)
+  function sum(eventId:string,value:number) {
+    const at=new Date().toISOString()
+    return inbox.acceptEvent({schema_version:'1',event_id:eventId,event_type:'along.health_summary_updated',occurred_at:at,timezone:zone,
+      payload:{event_type:'along.health_summary_updated',summaries:[{type:'active_energy',unit:'kcal',statistic:'sum',availability:'ok',
+        value,metric_version:at,timezone:zone,summarizer_version:'along-health-v1',window:{start:o.arrangement.prepare_at,end:o.health!.endAt}}]}},who)
+  }
+  expect(sum('energy_partial',333).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,o.id)).toMatchObject({result:'pending',health:{observation:'333 千卡'}})
+  vi.setSystemTime(new Date('2026-11-28T02:00:00Z'))
+  expect(sum('energy_closed',412).status).toBe('accepted')
+  expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:o.id,result:'unconfirmed',actionEventId:'energy_closed'})
+  expect(db.goalDetail(who.userId,goalId).tasks[0]?.occurrence).toMatchObject({result:'pending'})
+})
+
+it('rejects an aggregate workout rule for a named activity and an unsupported threshold',()=>{
+  const workout='每天跑步至少 30 分钟'
+  chat('running_rule',workout)
+  expect(change('running_rule',[{op:'task.create',content:workout,health_rule:{metric:'workout',repeat:'daily',comparison:'at_least',target:30,evidence:workout},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待健身记录'}}]).status).toBe('invalid')
+  const weight='今天体重不超过 70 公斤'
+  chat('mismatched_weight_rule',weight)
+  expect(change('mismatched_weight_rule',[{op:'task.create',content:weight,health_rule:{metric:'weight',repeat:'once',comparison:'at_most',target:75,evidence:weight},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待体重'}}]).status).toBe('invalid')
+  expect(db.goalDetail(who.userId,goalId).tasks).toHaveLength(0)
+})
+
 it('corrects an exact historical action while retaining the next week and rejecting an old click',()=>{
   const t=weekly(),o=t.occurrence!,inbox=createInbox(db)
   const first=action(t.id,o.id,1,'skip_button','task.ignored')

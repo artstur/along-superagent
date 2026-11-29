@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { civilDayBounds, civilMinutesAfter } from './task-schedule.ts'
 import type { ManualOccurrence } from './task-occurrence.ts'
+import { healthRuleLabel, healthRuleResults, healthRuleValueLabel, observeHealthRule, type HealthRule } from './task-health-rule.ts'
 
-const dayTable = (table: string) => `
+const dayTable = (table: string, generic = false) => `
 CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES user_task(id),
   timezone TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL,
-  target INTEGER NOT NULL CHECK(target>0), cadence TEXT NOT NULL DEFAULT 'daily' CHECK(cadence IN ('daily','once')), mandate_event_id TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 1, value INTEGER, evidence_event_id TEXT,
+  ${generic?"rule TEXT NOT NULL":"target INTEGER NOT NULL CHECK(target>0)"}, cadence TEXT NOT NULL DEFAULT 'daily' CHECK(cadence IN ('daily','once')), mandate_event_id TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1, value ${generic?"REAL":"INTEGER"}, evidence_event_id TEXT,
   result TEXT NOT NULL DEFAULT 'pending' CHECK(result IN ('pending','completed','missed')),
   UNIQUE(task_id,start_at)
 );
@@ -17,7 +18,20 @@ CREATE TABLE IF NOT EXISTS ${table} (
 export const STEP_DAY_DDL = dayTable('task_step_day') + `CREATE INDEX IF NOT EXISTS task_step_windows ON task_step_day(start_at,end_at);
 CREATE INDEX IF NOT EXISTS step_summary_window ON health_summary(user_id,type,timezone,window_start,window_end);`
 export const SLEEP_NIGHT_DDL = dayTable('task_sleep_night') + `CREATE INDEX IF NOT EXISTS task_sleep_windows ON task_sleep_night(start_at,end_at);`
+export const HEALTH_RULE_DAY_DDL = dayTable('task_health_day',true) + `
+CREATE INDEX IF NOT EXISTS task_health_windows ON task_health_day(start_at,end_at);
+CREATE INDEX IF NOT EXISTS health_summary_by_observation ON health_summary(user_id,type,statistic,window_start);`
 type Row = Record<string,SQLOutputValue>
+function projectHealth(row:Row):ManualOccurrence {
+  const rule:HealthRule=JSON.parse(String(row.rule))
+  const [title,detail]=healthRuleLabel(rule)
+  const start=String(row.start_at)
+  return {id:String(row.id),taskId:String(row.task_id),revision:Number(row.revision),timezone:String(row.timezone),
+    arrangement:{title,detail,prepare_at:start,scheduled_at:start,action_at:start},
+    ...(row.evidence_event_id?{actionEventId:String(row.evidence_event_id)}:{}),
+    result:row.result==='missed'?'unconfirmed':row.result as ManualOccurrence['result'],
+    health:{endAt:String(row.end_at),...(row.value===null?{}:{observation:healthRuleValueLabel(rule,Number(row.value))})}}
+}
 function projectSteps(row:Row):ManualOccurrence {
   const start=String(row.start_at),target=Number(row.target)
   return {id:String(row.id),taskId:String(row.task_id),revision:Number(row.revision),timezone:String(row.timezone),
@@ -71,24 +85,27 @@ export function stepMandate(text:string,quote:string,target:number,cadence:'dail
 }
 /** Persist daily health targets and the source event supporting each window’s result. */
 export class HealthDayStore {
-  readonly table: 'task_step_day' | 'task_sleep_night'
-  constructor(private readonly db:DatabaseSync, private readonly metric: 'steps' | 'sleep') {
-    this.table=metric==='steps'?'task_step_day':'task_sleep_night'
+  readonly table: 'task_step_day' | 'task_sleep_night' | 'task_health_day'
+  constructor(private readonly db:DatabaseSync, private readonly metric: 'steps' | 'sleep' | 'health') {
+    this.table=metric==='steps'?'task_step_day':metric==='sleep'?'task_sleep_night':'task_health_day'
   }
-  private bounds(at:string,zone:string) { return civilDayBounds(at,zone,this.metric==='sleep'?sleepBoundary:0) }
-  private project(row:Row) { return this.metric==='sleep'?projectSleep(row):projectSteps(row) }
+  private bounds(at:string,zone:string,rule:number|HealthRule) {
+    return civilDayBounds(at,zone,this.metric==='sleep'||typeof rule!=='number'&&rule.metric==='sleep'?sleepBoundary:0)
+  }
+  private project(row:Row) { return this.metric==='sleep'?projectSleep(row):this.metric==='health'?projectHealth(row):projectSteps(row) }
   has(taskId:string) { return Boolean(this.db.prepare(`SELECT 1 FROM ${this.table} WHERE task_id=? LIMIT 1`).get(taskId)) }
-  start(userId:string,taskId:string,zone:string,target:number,mandate:string,now:string,cadence:'daily'|'once'='daily') {
-    let [start,end]=this.bounds(now,zone)
-    if (this.metric==='sleep' && now>=sleepDeadline(start,zone,target-1)) [start,end]=this.bounds(end,zone)
-    this.insert(userId,taskId,zone,target,mandate,start,end,cadence)
+  start(userId:string,taskId:string,zone:string,rule:number|HealthRule,mandate:string,now:string,cadence:'daily'|'once'='daily') {
+    let [start,end]=this.bounds(now,zone,rule)
+    if (this.metric==='sleep' && typeof rule==='number' && now>=sleepDeadline(start,zone,rule-1)) [start,end]=this.bounds(end,zone,rule)
+    this.insert(userId,taskId,zone,rule,mandate,start,end,cadence)
     this.advance(userId,now)
   }
-  private insert(userId:string,taskId:string,zone:string,target:number,mandate:string,start:string,end:string,cadence:'daily'|'once'='daily') {
+  private insert(userId:string,taskId:string,zone:string,rule:number|HealthRule,mandate:string,start:string,end:string,cadence:'daily'|'once'='daily') {
     const id='occ_'+createHash('sha256').update(JSON.stringify([taskId,start])).digest('hex').slice(0,40)
-    this.db.prepare(`INSERT INTO ${this.table}(id,task_id,timezone,start_at,end_at,target,mandate_event_id,cadence) VALUES(?,?,?,?,?,?,?,?)`)
-      .run(id,taskId,zone,start,end,target,mandate,cadence)
-    this.reconcile(userId,start,end,zone)
+    this.db.prepare(`INSERT INTO ${this.table}(id,task_id,timezone,start_at,end_at,${this.metric==='health'?'rule':'target'},mandate_event_id,cadence) VALUES(?,?,?,?,?,?,?,?)`)
+      .run(id,taskId,zone,start,end,typeof rule==='number'?rule:JSON.stringify(rule),mandate,cadence)
+    if (typeof rule==='number') this.reconcile(userId,start,end,zone)
+    else this.reconcileHealthRows(userId,[this.db.prepare('SELECT * FROM task_health_day WHERE id=?').get(id)!])
     return id
   }
   /** Each active series carries its next day. Resume from that durable boundary after downtime. */
@@ -99,9 +116,10 @@ export class HealthDayStore {
     const archived:Row[]=[]
     for (const row of rows) {
       let start=String(row.end_at)
+      const rule=this.metric==='health'?JSON.parse(String(row.rule)) as HealthRule:Number(row.target)
       for (;;) {
-        const [,end]=this.bounds(start,String(row.timezone))
-        this.insert(userId,String(row.task_id),String(row.timezone),Number(row.target),String(row.mandate_event_id),start,end)
+        const [,end]=this.bounds(start,String(row.timezone),rule)
+        this.insert(userId,String(row.task_id),String(row.timezone),rule,String(row.mandate_event_id),start,end)
         if (start>now) break
         start=end
       }
@@ -114,8 +132,37 @@ export class HealthDayStore {
     return row&&this.project(row)
   }
   projected(taskId:string,now:string) {
-    return this.db.prepare(`SELECT * FROM ${this.table} WHERE task_id=? AND (end_at>? OR cadence='once') ORDER BY start_at LIMIT ${this.metric==='sleep'?1:2}`)
+    return this.db.prepare(`SELECT * FROM ${this.table} WHERE task_id=? AND (end_at>? OR cadence='once') ORDER BY start_at LIMIT ${this.metric==='steps'?2:1}`)
       .all(taskId,now).map(row=>this.project(row))
+  }
+  reconcileHealth(userId:string,metric:string,observedAt:string,windowStart:string,windowEnd:string,zone:string) {
+    // Daily workout facts are embedded in the weekly summary for the collection day and its previous day.
+    let first=windowStart,last=windowEnd
+    if (metric==='workout') {
+      try {
+        const [today]=civilDayBounds(observedAt,zone)
+        first=civilDayBounds(new Date(Date.parse(today)-1).toISOString(),zone)[0]
+        last=observedAt
+      } catch { return [] }
+    }
+    const rows=this.db.prepare(`SELECT d.* FROM task_health_day d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.user_id=? AND t.status='open' AND g.status='active' AND json_extract(d.rule,'$.metric')=?
+        AND d.start_at<=? AND d.end_at>?`).all(userId,metric,last,first)
+    return this.reconcileHealthRows(userId,rows)
+  }
+  private reconcileHealthRows(userId:string,days:Row[]) {
+    const changes:Row[]=[]
+    for (const day of days) {
+      const rule:HealthRule=JSON.parse(String(day.rule))
+      const observation=observeHealthRule(this.db,userId,rule,String(day.start_at),String(day.end_at),String(day.timezone))
+      if (!observation) continue
+      const result=healthRuleResults(rule,observation)
+      if (day.value===observation.value&&day.result===result) continue
+      this.db.prepare('UPDATE task_health_day SET value=?,result=?,evidence_event_id=?,revision=revision+1 WHERE id=?')
+        .run(observation.value,result,observation.eventId,day.id!)
+      changes.push(day)
+    }
+    return changes
   }
   reconcile(userId:string,start:string,end:string,zone:string) {
     const days=this.db.prepare(`SELECT d.* FROM ${this.table} d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
