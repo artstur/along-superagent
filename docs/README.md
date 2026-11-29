@@ -12,6 +12,7 @@
 | 部署云端或迁移已有个人工作区 | [Along 部署手册](https://github.com/artstur/Along/blob/main/deploy/README.md)、[个人工作区冷交接契约](along/019-personal-cloud-handoff.md) |
 | 核对按目标推荐的数据源及健康变化的跟进 | [数据源推荐](along/011-goal-data-sources.md)、[健康数据汇总](along/022-health-context.md)、[主动健康编排与任务结果](along/024-proactive-health-and-results.md) |
 | 核对已实现范围和待验项 | [实施与验收](along/003-implementation.md) 第 1 节 |
+| 核对配对账号的昵称与工作区重置 | [Along 设置与账号规则](https://github.com/artstur/Along/blob/main/docs/user-settings.md)，桥接路由见 [Along API](../src/along/api.ts) |
 | 核对任务完成、历史分页与私有数据等待 | [实施与验收](along/003-implementation.md) 第 1 节、[执行记录投影](along/013-task-execution-history.md) |
 | 核对 OKX 成交账单报告与策略复盘边界 | [私有历史报告](along/021-okx-history.md) |
 | 查找 DSH 核心模块与测试 | [代码架构索引](007-architecture.md)；Along 入口为 [`src/along/`](../src/along/) 和 [`src/app/runtime.ts`](../src/app/runtime.ts) |
@@ -41,7 +42,7 @@
 
 ## 保留的 GitHub / 飞书编程 Agent 指南
 
-这组指南面向编程 Agent 部署；Along 本地手机链路不需要 GitHub Agent 账号。
+这组指南面向编程 Agent 部署；本机开发 Along 事件协议无需 GitHub Agent 账号。
 
 - 产品与安装：[中文功能概览](overview.zh-CN.md)、[安装引导](../SETUP.md)。
 - 原理与行为：[设计原则](000-philosophy.md)、[领域模型](001-domain.md)、[授权](002-authorization.md)、[执行](003-execution.md)。
