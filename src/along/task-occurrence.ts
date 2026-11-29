@@ -7,7 +7,7 @@ import { z } from 'zod'
 // The activity clock is independent of the scheduler's reminder/dispatch clock.
 const instant = z.iso.datetime({ offset: true })
 export const ARRANGEMENT = z.object({
-  title: z.string().trim().min(1).max(60),
+  title: z.string().trim().min(1).max(60).describe('A concise action phrase for this occurrence in the user’s language. Put logistics and fallback instructions in detail.'),
   detail: z.string().trim().min(1).max(1200),
   scheduled_at: instant,
   prepare_at: instant,

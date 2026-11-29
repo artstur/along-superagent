@@ -5,6 +5,8 @@ description: Decompose a real goal into minimal user actions and Agent operation
 
 Read the original conversation, current goal, tasks and relevant authorized facts. Identify the desired outcome, current constraints, who acts, essential dependencies, and what would count as completion. Propose the smallest useful plan for this goal; no fixed task count or domain workflow. Preserve each unaffected task's content, status, schedule, reminder, recurrence and trigger. Update/cancel the same stable task ID and current revision only when justified; do not recreate it to escape a rejected edit.
 
+When creating or rewriting task content, write a standalone action title in the user's language on the first line. Name the action and its distinguishing object or target (for example, “预约周二瑜伽” or “核对本月餐费”). Keep conditions that change the meaning, including negation. Put extra instructions on a separate line. For an arrangement, put this occurrence's concise title in arrangement.title and the full requirements in arrangement.detail. Aim for 4–12 Chinese characters or a few words. Summarize the actual action even when it appears late in the request. Cutting the original sentence at a character limit loses meaning.
+
 Every newly created/replanned task has a typed `trigger`, not merely prose:
 - `actor:user, capability:reminder` is an action for the person. A delivered reminder is not completion.
 - `actor:agent, capability:research|calculation|reminder` is a genuinely supported operation. Execute it with tools when activated; creating an open card does not do the work. External bookings, payments, transactions, calendar writes or unsupported integrations must not be relabeled as one of these capabilities.
