@@ -83,13 +83,13 @@ export class HealthStore {
   retireRepair(eventId:string):void {if(this.repairSchema())this.db.prepare('UPDATE task_trigger_review SET retired=1 WHERE event_id=?').run(eventId)}
   state(
     goalId: string
-  ): { userId: string; updatedAt: string; inputVersion: number; types: string[]; baseline: HealthSummaryRow[]; seenTypes: string[] } | undefined {
+  ): { userId: string; updatedAt: string; inputVersion: number; types: string[]; baseline: HealthSummaryRow[]; seenTypes: string[]; routerOnly: boolean } | undefined {
     const row = this.db.prepare('SELECT * FROM health_followup WHERE goal_id=?').get(goalId)
     const dispatched =
       row &&
       this.db
         .prepare(
-          `SELECT snapshot FROM health_dispatch WHERE goal_id=? AND input_version=? AND result IS NOT NULL AND NOT EXISTS (SELECT 1 FROM task_review r WHERE r.event_id=health_dispatch.event_id) ${this.repairSchema()?'AND NOT EXISTS (SELECT 1 FROM task_trigger_review r WHERE r.event_id=health_dispatch.event_id)':''} ${this.sourceReviewSchema()?'AND NOT EXISTS (SELECT 1 FROM source_goal_review r WHERE r.event_id=health_dispatch.event_id)':''} ORDER BY created_at DESC,event_id DESC LIMIT 1`
+          `SELECT snapshot, json_extract(result,'$.outcome') AS outcome FROM health_dispatch WHERE goal_id=? AND input_version=? AND result IS NOT NULL AND json_extract(result,'$.outcome') IS NOT 'router_unavailable' AND NOT EXISTS (SELECT 1 FROM task_review r WHERE r.event_id=health_dispatch.event_id) ${this.repairSchema()?'AND NOT EXISTS (SELECT 1 FROM task_trigger_review r WHERE r.event_id=health_dispatch.event_id)':''} ${this.sourceReviewSchema()?'AND NOT EXISTS (SELECT 1 FROM source_goal_review r WHERE r.event_id=health_dispatch.event_id)':''} ORDER BY created_at DESC,event_id DESC LIMIT 1`
         )
         .get(goalId, Number(row.input_version))
     return row
@@ -99,6 +99,7 @@ export class HealthStore {
           seenTypes: dispatched
             ? (JSON.parse(String(dispatched.snapshot)) as HealthSummaryRow[]).map((s) => s.type)
             : [],
+          routerOnly: dispatched?.outcome === 'router_ignored',
           inputVersion: Number(row.input_version),
           types: JSON.parse(String(row.types)),
           baseline: JSON.parse(String(row.baseline))
@@ -152,7 +153,7 @@ export class HealthStore {
   /** Backfill old evaluated goals without resetting a missed next-day opportunity on every restart. */
   ensureReviewSchedule(goalId:string):void {
     const state=this.state(goalId)
-    if(!state?.types.length||this.reviewSchedule(goalId)?.inputVersion===state.inputVersion)return
+    if(!state?.types.length||state.routerOnly||this.reviewSchedule(goalId)?.inputVersion===state.inputVersion)return
     const snapshot=state.baseline.filter(row=>state.types.includes(row.type)),zone=healthTimezone(snapshot)
     if(zone)this.saveReviewSchedule(goalId,state.userId,state.inputVersion,zone,nextHealthReviewAt(snapshot,zone,Date.parse(state.updatedAt)))
   }
@@ -281,6 +282,23 @@ export class HealthStore {
       .prepare('UPDATE health_dispatch SET read_snapshot=? WHERE event_id=? AND result IS NULL')
       .run(JSON.stringify([...merged.values()]), eventId)
   }
+  /** Settle a Router decision without issuing a Worker receipt or advancing the daily review clock. */
+  settleRouting(d: HealthDispatch, outcome: 'router_ignored' | 'router_unavailable', types: string[], reason: string): void {
+    const settled = this.db.prepare('UPDATE health_dispatch SET result=? WHERE event_id=? AND result IS NULL')
+      .run(JSON.stringify({ outcome, types, reason }), d.eventId)
+    if (!settled.changes || outcome !== 'router_ignored') return
+    const prior = this.state(d.goalId)
+    const older = prior?.inputVersion === d.inputVersion
+      ? prior.baseline.filter(row => types.includes(row.type) && !d.snapshot.some(current => current.type === row.type))
+      : []
+    this.saveBaseline(d, types, [...d.snapshot, ...older], reason)
+  }
+  private saveBaseline(d: HealthDispatch, types: string[], baseline: HealthSummaryRow[], reason: string): void {
+    this.db.prepare(`INSERT INTO health_followup(goal_id,user_id,input_version,types,baseline,reason,updated_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(goal_id) DO UPDATE SET input_version=excluded.input_version,types=excluded.types,
+        baseline=excluded.baseline,reason=excluded.reason,updated_at=excluded.updated_at`)
+      .run(d.goalId, d.userId, d.inputVersion, JSON.stringify(types), JSON.stringify(baseline), reason, new Date().toISOString())
+  }
   finish(d: HealthDispatch, result: NonNullable<HealthDispatch['result']>): void {
     const observed=d.readSnapshot??d.snapshot,snapshot=observed.filter(row=>result.types.includes(row.type))
     const prior=this.reviewSchedule(d.goalId)
@@ -297,20 +315,7 @@ export class HealthStore {
     if (d.due||d.repair||d.sourceReview) return // Neither clocks nor maintenance reviews advance the observation baseline.
     if(nextAt&&timezone)this.saveReviewSchedule(d.goalId,d.userId,d.inputVersion,timezone,nextAt)
     else this.db.prepare('DELETE FROM health_review_schedule WHERE goal_id=?').run(d.goalId)
-    this.db
-      .prepare(
-        `INSERT INTO health_followup(goal_id,user_id,input_version,types,baseline,reason,updated_at) VALUES(?,?,?,?,?,?,?)
-   ON CONFLICT(goal_id) DO UPDATE SET input_version=excluded.input_version,types=excluded.types,baseline=excluded.baseline,reason=excluded.reason,updated_at=excluded.updated_at`
-      )
-      .run(
-        d.goalId,
-        d.userId,
-        d.inputVersion,
-        JSON.stringify(result.types),
-        JSON.stringify(d.readSnapshot ?? d.snapshot),
-        result.reason,
-        new Date().toISOString()
-      )
+    this.saveBaseline(d, result.types, observed, result.reason)
   }
   users(): string[] {
     return this.db

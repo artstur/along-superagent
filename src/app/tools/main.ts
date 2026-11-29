@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
+import type { HealthFollowup } from '../../along/health.ts'
 import { UserError, followupOwners, key, reasonText, liveTicket, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
@@ -25,6 +26,7 @@ export interface MainToolsHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
+  readonly healthFollowup?: Pick<HealthFollowup, 'routeObservation'>
   readonly resources: ResourceHost
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
@@ -47,6 +49,8 @@ const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason:
 const RouteItemSchema = z.object({
   kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
+  eval_id: z.string().min(1).optional().describe('Required for a health candidate: copy its live eval_id.'),
+  health_relevant_types: z.array(z.string()).max(7).optional().describe('Required for a health candidate: its goal-relevant observation types. Use [] only when none are relevant.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
@@ -56,7 +60,7 @@ const RouteItemSchema = z.object({
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
-type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
+type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'eval_id' | 'health_relevant_types'>
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
@@ -91,8 +95,19 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   // A stop of it for another ticket is the Engine's to judge.
   const earlier = decided.get(item.trigger_id)
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
-  const settings = host.store.settings()
   const trigger = host.store.triggers.get(item.trigger_id)
+  if (trigger?.source === 'along' && trigger.meta.event_type === 'along.health_summary_updated') {
+    if (item.kind !== 'accept' && item.kind !== 'ignore') return { refused: 'Health observation candidates use accept or ignore' }
+    const reason = item.reason?.trim()
+    if (!host.healthFollowup || !item.eval_id || !item.health_relevant_types || !reason || reason.length > 500)
+      return { refused: 'Health decisions require eval_id, health_relevant_types and a reason of 1–500 characters' }
+    const decision = host.healthFollowup.routeObservation({ triggerId: item.trigger_id, evalId: item.eval_id,
+      kind: item.kind, reason, relevantTypes: item.health_relevant_types })
+    return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+  }
+  const problem = invalid(item)
+  if (problem) return { refused: problem }
+  const settings = host.store.settings()
   const localAlong = settings.sources.along?.enabled === true && settings.sources.github?.enabled === false
   const allowedChat = trigger?.source === 'along' && trigger.human && trigger.meta.event_type === 'along.user_message'
     && trigger.actor?.source === 'along' && settings.policy.sources.along?.allowed.some(user => user.id === trigger.actor!.id)
@@ -135,14 +150,12 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
 function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
+    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. For a health_candidates batch, submit one accept or ignore per goal, with eval_id, health_relevant_types and reason. Health decisions are silent. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
       const results = decisions.map(item => {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
-        const problem = invalid(item)
-        if (problem) return { ...head, refused: problem }
         try {
           const result = route(host, item, decided)
           if ('refused' in result) return { ...head, ...result }
