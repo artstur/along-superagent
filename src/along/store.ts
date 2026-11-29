@@ -14,6 +14,8 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isoTime } from '../core/model.ts'
 import { migrateAlongSchema } from './migrate.ts'
+import { nicknameRevisionKey } from './schema.ts'
+import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
 import { MemoryStore } from './memory/store.ts'
 import { activateHandoffCheckpoint, applyHandoffSourceHolds, assertHandoffImportable, exportHandoffData, importHandoffData,
@@ -389,6 +391,26 @@ export class AlongStore {
         userId, deviceId ?? '', new Date().toISOString())
     })
   }
+  userProfile({ userId, deviceId }: AlongIdentity): { nickname: string | null; revision: number } {
+    const row = this.one(`SELECT u.name, m.value AS revision FROM user u LEFT JOIN meta m ON m.key = ?
+      WHERE u.id = ? AND u.device_id = ?`, nicknameRevisionKey(userId), userId, deviceId)
+    if (!row) throw new OwnershipError()
+    return { nickname: this.opt(row.name) ?? null, revision: this.int(row.revision ?? 0) }
+  }
+
+  /** NULL is unset. An explicit clear stores an empty string so a legacy nickname cannot be reimported. */
+  setUserNickname(identity: AlongIdentity, nickname: string, expectedRevision: number): ReturnType<AlongStore['userProfile']> {
+    return this.atomic(() => {
+      const current = this.userProfile(identity)
+      if (current.revision !== expectedRevision || current.nickname === nickname) return current
+      const revision = current.revision + 1
+      this.run('UPDATE user SET name = ? WHERE id = ?', nickname, identity.userId)
+      this.run('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        nicknameRevisionKey(identity.userId), String(revision))
+      return { nickname, revision }
+    })
+  }
+
   /** The user's goal row, or `undefined` when it is missing **or** owned by someone else (no existence leak). */
   getGoal(userId: string, goalId: string): GoalRow | undefined {
     const row = this.one('SELECT * FROM goal WHERE id = ?', goalId)

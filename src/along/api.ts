@@ -69,6 +69,13 @@ const MAX_PAGE_LIMIT = 200
 const MAX_MESSAGE_LIMIT = 50
 const ACK_MAX_SEQS = 500
 
+const NicknameSchema = z.string().max(24).refine(value => value === value.trim() &&
+  !Array.from(value).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127))
+const ProfileSchema = z.union([
+  z.strictObject({}),
+  z.strictObject({ nickname: NicknameSchema, revision: z.int().nonnegative() }),
+])
+
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const header = (headers: AlongSourceRequest['headers'], name: string): string | undefined => {
   const value = headers[name]
@@ -197,6 +204,10 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
+  if (method === 'POST' && path === 'profile') {
+    const input = ProfileSchema.parse(await body())
+    return ok('nickname' in input ? store.setUserNickname(identity, input.nickname, input.revision) : store.userProfile(identity))
+  }
   if (method === 'POST' && path === 'workspace/reset') {
     if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
     const input = WorkspaceResetSchema.parse(await body())

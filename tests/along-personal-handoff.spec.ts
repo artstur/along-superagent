@@ -120,6 +120,7 @@ describe('personal schema-21 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
+      source.setUserNickname({ userId: USER, deviceId: DEVICE }, '当前昵称', 0)
       const packet = source.exportPersonalHandoff(INPUT)
       expect(packet.manifest.tables).toHaveLength(57)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
@@ -127,6 +128,7 @@ describe('personal schema-21 data continuity', () => {
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
       expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
       expect(target.exportPersonalHandoff(INPUT)).toEqual(packet)
+      expect(target.userProfile({ userId: USER, deviceId: DEVICE })).toEqual({ nickname: '当前昵称', revision: 1 })
       expect(target.goalDetail(USER, GOAL).tasks[0]?.id).toBe(TASK)
       const next = target.appendSync({ userId: USER, kind: 'goal_updated', goalId: GOAL, payload: {} })
       expect(next).toBe(100)

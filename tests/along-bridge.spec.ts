@@ -327,3 +327,29 @@ describe('readiness', () => {
     expect((await asA(host, 'GET', 'nothing/here')).status).toBe(404)
   })
 })
+
+describe('nickname profile', () => {
+  it('persists the bound user’s current nickname, rejects identity claims, and prevents stale writes', async () => {
+    const { host, store } = seededHost()
+    try {
+      store.assertUser(USER_B, DEVICE_B)
+      const profileA = (body: unknown) => asA(host, 'POST', 'profile', { body })
+      const saved = (nickname: string | null, revision: number) => ({ status: 200, body: { nickname, revision } })
+      expect(await profileA({})).toEqual(saved(null, 0))
+      expect(await profileA({ nickname: '初始昵称', revision: 0 })).toEqual(saved('初始昵称', 1))
+      expect((await profileA({ nickname: 'a'.repeat(25), revision: 1 })).status).toBe(400)
+      expect((await profileA({ nickname: 'others', revision: 0, user_id: USER_B })).status).toBe(400)
+      const profileB = await call(host, 'POST', 'profile', { user: USER_B, device: DEVICE_B, body: {} })
+      expect(profileB).toEqual(saved(null, 0))
+      const oldEdit = { nickname: '新昵称', revision: 1 }
+      expect(await profileA(oldEdit)).toEqual(saved('新昵称', 2))
+      expect(await profileA(oldEdit)).toEqual(saved('新昵称', 2))
+      expect(await profileA({ nickname: '初始昵称', revision: 2 })).toEqual(saved('初始昵称', 3))
+      expect(await profileA(oldEdit)).toEqual(saved('初始昵称', 3))
+      expect(await profileA({ nickname: '', revision: 3 })).toEqual(saved('', 4))
+      expect(await profileA({ nickname: '旧昵称', revision: 0 })).toEqual(saved('', 4))
+      expect(await profileA({})).toEqual(saved('', 4))
+      expect((await call(host, 'POST', 'profile', { user: USER_A, device: DEVICE_B, body: {} })).status).toBe(404)
+    } finally { store.close() }
+  })
+})
