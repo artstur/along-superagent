@@ -25,6 +25,8 @@ function projectSteps(row:Row):ManualOccurrence {
     ...(row.evidence_event_id?{actionEventId:String(row.evidence_event_id)}:{}),result:row.result as ManualOccurrence['result'],steps:{target,endAt:String(row.end_at),...(row.value===null?{}:{value:Number(row.value)})}}
 }
 const sleepBoundary = 18
+// Require a sustained overnight observation before using the first asleep time as a bedtime fact.
+const minimumOvernightMinutes = 180
 const clockTime = (minute: number) => [Math.floor(minute / 60), minute % 60].map(n=>String(n).padStart(2,'0')).join(':')
 export const sleepTarget = (before: string) => {
   const [h,m]=before.split(':').map(Number)
@@ -54,9 +56,11 @@ function sleepObservation(sample:Row, start:string, end:string, zone:string) {
   const context=JSON.parse(String(sample.context))
   const onset=Date.parse(context.latestSleepStartAt),wake=Date.parse(context.latestWakeAt)
   const midnight=Date.parse(civilMinutesAfter(start,zone,360))
-  const noon=Date.parse(civilMinutesAfter(start,zone,1080))
+  const morning=Date.parse(civilMinutesAfter(start,zone,720))
+  const duration=(wake-onset)/60_000
   return context.latestAsleepSegmentCount===1 && context.latestNightMinutes===JSON.parse(String(sample.value)) &&
-    onset>=Date.parse(start) && onset<noon && wake>midnight && wake>onset &&
+    onset>=Date.parse(start) && onset<morning && wake>midnight && duration>=minimumOvernightMinutes &&
+    Math.abs(duration-context.latestNightMinutes)<=1 &&
     wake<=Math.min(Date.parse(end),Date.parse(String(sample.metric_version))) ? onset : null
 }
 export function stepMandate(text:string,quote:string,target:number,cadence:'daily'|'once',content:string) {
