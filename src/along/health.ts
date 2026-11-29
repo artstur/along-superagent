@@ -13,6 +13,7 @@ import type { Store } from '../app/store.ts'
 import type { AlongStore, HealthSummaryRow } from './store.ts'
 import type { HealthDispatch } from './health-store.ts'
 import { HEALTH_SUMMARY_TYPES } from './envelope.ts'
+import { PROPOSAL } from './task-suggestion.ts'
 import { supportsRecurrence } from './reminder-plan.ts'
 import { hasDailyMandate, nextDailyTime } from './task-schedule.ts'
 import { alongTool } from './tool.ts'
@@ -228,18 +229,31 @@ export class HealthFollowup {
     if (this.host.closing() || this.host.paused()) return
     const { store, repo } = this.host
     const now = new Date().toISOString()
-    store.atomic(()=>{this.activation.prepare(now);reconcileSourceGoalReviews(store)})
+    store.atomic(()=>{
+      for (const user of new Set([...store.links.users(),...store.occurrences.dueUsers(now)])) store.refreshOccurrenceDeadlines(user,now)
+      for (const row of store.occurrences.dueReminders(now)) {
+        const userId=String(row.user_id),goalId=String(row.goal_id),taskId=String(row.task_id)
+        if (!this.allowed(userId)) continue
+        const eventId='reminder_'+createHash('sha256').update(JSON.stringify([row.id,row.due_at])).digest('hex').slice(0,40)
+        store.appendSync({userId,goalId,taskId,kind:'task_updated',payload:{task_id:taskId,goal_id:goalId,occurrence_id:row.id,
+          notification:{event_id:eventId,kind:'reminder_due',revision:row.revision,scheduled_at:row.due_at,occurrence_id:row.id}}})
+      }
+      this.activation.prepare(now);reconcileSourceGoalReviews(store)
+    })
     for (const { userId, goalId, due } of store.health.recentUnnotifiedTasks(now)) {
       if (!this.allowed(userId)) continue
       const task=store.getTask(userId,due.taskId)
       if(!task||!this.activation.allowDue(task)||!this.activation.notifyBefore(task))continue
+      if(task.occurrence && (task.occurrence.result!=='pending' ||
+          task.occurrence.arrangement.confirm_until && task.occurrence.arrangement.confirm_until<=now))continue
       store.atomic(() => {
         if (!store.health.claimDueNotice(due.taskId, due.dueAt)) return
         const eventId = 'reminder_' + createHash('sha256')
           .update(JSON.stringify([userId, goalId, due.taskId, Date.parse(due.dueAt)])).digest('hex').slice(0,40)
         store.appendSync({ userId, goalId, taskId:due.taskId, kind:'task_updated',
           payload:{ task_id:due.taskId, goal_id:goalId, revision:due.revision, status:'open',
-            notification:{event_id:eventId,kind:'reminder_due',revision:due.revision,scheduled_at:due.dueAt} } })
+            notification:{event_id:eventId,kind:'reminder_due',revision:due.revision,scheduled_at:due.dueAt,
+              ...(task.occurrence?{occurrence_id:task.occurrence.id}:{})} } })
       })
     }
     // A crash after business completion but before the Worker's final report must not hold this goal forever.
@@ -285,6 +299,8 @@ export class HealthFollowup {
         if(d.due&&occurrence&&store.sources.awaitingData({userId:d.userId,goalId:d.goalId,taskId:d.due.taskId,
           taskRevision:d.due.revision,inputVersion:d.inputVersion,ticketId:ticket.id,executionKey:occurrence.id}))continue
         const last = latestAssignment(ticket)
+        if (d.due && (last?.report?.state==='failed'||last?.report?.state==='blocked'))
+          store.atomic(()=>store.issues.observe(store,d.userId,d.due!.taskId,d.eventId,ticket.id,last.report!.at,last.report!.state as 'failed'|'blocked'))
         const retryFrom = ticket.delivery?.at ?? last?.report?.at ?? last?.endedAt
         if (
           !ticket.ended &&
@@ -538,6 +554,7 @@ export class HealthFollowup {
             next_review_at:z.string().max(64).optional().describe('Automatic review only: future next-local-day planning review within 48 hours in trusted observation timezone. With types:[] it requires an applied relevant goal plan or continuation of its current review schedule. Reconsideration only, not a notification or new observation.'),
             presentation:ResultPresentationSchema.optional().describe('Actual due task result only: concise product title/summary/actions with complete optional sections. No tool traces or unverified numbers/sources; does not change task or notification authority.'),
             source_request_id:z.string().min(1).max(128).optional().describe('Typed Agent research only: this occurrence’s actual ready trading_history request_id. Publishes Host-rendered facts plus qualitative text without fabricating web citations; fresh scoped read is rechecked at finish.'),
+            proposals:z.array(PROPOSAL).min(1).max(4).optional().describe('Actionable choices backed by this research result. Bind a route to its owned occurrence and put additional actions such as booking in separate create proposals. Omit for information only.'),
             recommendation: RECOMMENDATION_INPUT.optional().describe('Due research task only: structured result grounded in this ticket’s actual web source ids and exact quotes. Read the research skill.'),
             calculation_receipt:z.string().min(1).max(96).optional().describe('Calculation task only: the receipt_id returned by the registered along_calculate tool in this exact occurrence.')
           })
@@ -586,8 +603,17 @@ export class HealthFollowup {
             const dailyEvidence = args.renew_daily_from_event ?? (d.due && store.health.daily(d.due.taskId)?.evidence)
             if (dailyEvidence) this.renewDaily(d, dailyEvidence, !args.renew_daily_from_event)
             const originalContent=d.due?store.taskRevisionContent(d.userId,d.due.taskId,d.due.revision):undefined
+            const hiking=hikingIntent(originalContent??'') || args.proposals?.some(proposal=>{
+              if (proposal.kind==='create') return hikingIntent(proposal.arrangement.title)
+              const destination=store.getTask(d.userId,proposal.task_id)
+              return destination?.goalId===d.goalId && hikingIntent(destination.content)
+            })
             const structured=args.recommendation?recommendation(store.research,{userId:d.userId,goalId:d.goalId,ticketId,
-              ...(hikingIntent(originalContent??'')?{requiredKind:'hiking' as const}:{})},args.recommendation):undefined
+              ...(hiking?{requiredKind:'hiking' as const}:{})},args.recommendation):undefined
+            if(args.proposals) {
+              if (!structured || !d.due || args.outcome==='ask' || definition?.actor!=='agent' || definition.capability!=='research') throw Error('proposal_requires_verified_research')
+              for (const proposal of args.proposals) store.suggestions.publish(store,d.userId,d.goalId,d.due.taskId,'followup_'+d.eventId,structured,proposal)
+            }
             if(args.text&&args.text.length>1200&&!structured&&!calculation&&!historyReport)throw new Error('long task result text requires actual verified research or calculation evidence; reminder text remains bounded')
             if(definition?.actor==='agent'&&definition.capability==='research'&&args.outcome!=='ask'&&!structured?.sources.length&&!historyReport)
               throw new Error('research execution requires actual verified sources; report failed or blocked, not completion')
@@ -598,6 +624,11 @@ export class HealthFollowup {
               ?structured?recommendationPresentation(structured):calculation||historyReport?textPresentation(resultText):args.presentation??textPresentation(resultText)
               :undefined
             const priorSources=JSON.stringify(store.goalDataSources(d.userId,d.goalId))
+            if (d.due && args.outcome!=='ask') {
+              const at=new Date().toISOString()
+              if (structured) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,structured,at)
+              else if (historyReport||calculation) store.issues.recovered(store,d.userId,d.goalId,d.due.taskId,at)
+            }
             store.health.finish(d, args)
             this.activation.settle(d,args.outcome==='ask'?'waiting':calculation?'calculated':historyReport?'agent_researched':structured?(definition?.actor==='agent'&&definition.capability==='research'?'agent_researched':'researched'):'notification_queued')
             if(definition?.actor==='agent'&&args.outcome==='ask') {

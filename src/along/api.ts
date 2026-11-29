@@ -246,9 +246,16 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
         throw new AlongApiError(409, 'workspace_version_changed')
       if (!goalId || store.getGoal(identity.userId, goalId)?.status !== 'active') throw new AlongApiError(404, 'not_found')
     }
+    if(query.has('occurrence_id') || query.has('task_id')) {
+      const taskId=query.get('task_id'),occurrenceId=query.get('occurrence_id')
+      const task=taskId && store.getTask(identity.userId,taskId)
+      const occurrence=task && occurrenceId && store.occurrences.byId(identity.userId,task.id,occurrenceId)
+      if(!task || !occurrence || !goalId || task.goalId!==goalId) throw new AlongApiError(404,'not_found')
+      return ok({items:[{...task,additionalOccurrences:undefined,occurrence}]})
+    }
     const filter: { status?: 'open' | 'done' | 'cancelled'; goalId?: string } = status === null ? {} : { status: status as 'open' | 'done' | 'cancelled' }
     if (goalId !== null && goalId !== '') filter.goalId = goalId
-    const page = store.listTasks(identity.userId, filter, keysetCursor(query))
+    const page = store.listTasks(identity.userId, { ...filter,history:query.get('history')==='1',automatic:query.get('actor')==='agent' }, keysetCursor(query))
     // 与目标快照同一口径：任务行附带执行摘要，详情据此显示「已记录 N 次执行」与完成反馈。
     return ok({ ...page, items: page.items.map(task => ({ ...task, execution: store.taskExecution(identity.userId, task.id) })) })
   }
@@ -262,7 +269,10 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
     const { version, afterSeq: floor } = store.workspace(identity.userId)
     if (version > 0 && !supportsReset) throw new AlongApiError(426, 'workspace_upgrade_required')
     const page = store.workspaceSync(identity.userId, Math.max(afterSeq, floor), pageLimit(query, MAX_PAGE_LIMIT), conversationVersion === '1' ? 1 : 0)
-    return ok(supportsReset ? { ...page, workspace: { version, afterSeq: floor } } : page)
+    const terminal=page.nextCursor===undefined
+    const clock=terminal && query.get('dynamic_tasks')==='1'?store.displayClock(identity.userId):undefined
+    const notificationPlan=terminal && query.get('notification_plan')==='1'?store.notificationPlan(identity.userId):undefined
+    return ok(supportsReset ? { ...page,...(clock?{clock}:{}),...(notificationPlan?{notificationPlan}:{}), workspace: { version, afterSeq: floor } } : page)
   }
   if (method === 'POST' && path === 'sync/ack') {
     const input = SyncAckSchema.parse(await body())
