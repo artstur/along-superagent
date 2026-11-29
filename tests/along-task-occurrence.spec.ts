@@ -253,14 +253,15 @@ it('settles a bedtime target only from sleep evidence for that night',()=>{
     goal_id:goalId,task_id:task.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
     payload:{event_type:'along.message',kind:'task.completed',task_id:task.id}}
   expect(inbox.acceptEvent(legacy,who)).toMatchObject({status:'rejected',reason:'task_completion_requires_data'})
-  const observe=(eventId:string,at:string,asleep:string,segments?:number)=>{
+  const observe=(eventId:string,at:string,asleep:string,segments?:number,wake='2026-11-27T22:20:00Z')=>{
     vi.setSystemTime(new Date(at))
+    const minutes=Math.floor((Date.parse(wake)-Date.parse(asleep))/60_000)
     return inbox.acceptEvent({schema_version:'1',event_id:eventId,event_type:'along.health_summary_updated',occurred_at:at,timezone:'Asia/Shanghai',
       payload:{event_type:'along.health_summary_updated',summaries:[{type:'sleep',unit:'min',statistic:'night_sum',availability:'ok',
-        value:450,metric_version:at,summarizer_version:'along-health-v1',timezone:'Asia/Shanghai',
+        value:minutes,metric_version:at,summarizer_version:'along-health-v1',timezone:'Asia/Shanghai',
         window:{start:'2026-11-27T10:00:00Z',end:'2026-11-28T10:00:00Z'},
         context:{windowDays:7,daysWithData:1,averageThroughAt:'2026-11-27T10:00:00Z',latestWindowOpen:Date.parse(at)<Date.parse('2026-11-28T10:00:00Z'),
-          latestNightMinutes:450,...(segments===undefined?{}:{latestAsleepSegmentCount:segments}),latestSleepStartAt:asleep,latestWakeAt:'2026-11-27T22:20:00Z'}}]}},who)
+          latestNightMinutes:minutes,...(segments===undefined?{}:{latestAsleepSegmentCount:segments}),latestSleepStartAt:asleep,latestWakeAt:wake}}]}},who)
   }
   expect(observe('fragmented','2026-11-27T23:00:00Z','2026-11-27T14:40:00Z',2).status).toBe('accepted')
   expect(db.occurrences.byId(who.userId,task.id,night.id)?.result).toBe('pending')
@@ -271,6 +272,8 @@ it('settles a bedtime target only from sleep evidence for that night',()=>{
   expect(observe('night_late','2026-11-28T10:05:00Z','2026-11-27T15:20:00Z',1).status).toBe('accepted')
   expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:night.id,result:'unconfirmed',actionEventId:'night_late'})
   expect(db.goalDetail(who.userId,goalId).tasks[0]?.occurrence).toMatchObject({result:'pending'})
+  expect(observe('short_nap','2026-11-28T10:30:00Z','2026-11-28T01:00:00Z',1,'2026-11-28T01:05:00Z').status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,night.id)?.result).toBe('pending')
 })
 
 it('replaces a manual bedtime plan only through a current explicit chat and keeps the old task revision',()=>{
