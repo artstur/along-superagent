@@ -605,6 +605,8 @@ const TEXT = {
   'reason.ignoredFromCard': ['仅凭候选卡片忽略，未经规则研判', 'Ignored from its card, without a rule assessment'],
   'reason.observed': ['观察模式：本会接单（{text}）', 'Observe mode: would accept ({text})'],
   'reason.explicitRouted': ['名单里的人明确请求，由主 Session 接单', 'Explicit request from someone on the list, accepted by the main Session'],
+  'reason.healthRouteAccepted': ['Router 派发健康跟进：{text}', 'Router accepted health follow-up: {text}'],
+  'reason.healthRouteIgnored': ['Router 跳过健康跟进：{text}', 'Router skipped health follow-up: {text}'],
   'reason.legacyImport': ['从旧版工单记录导入', 'Imported from a legacy Ticket record'],
   'reason.channelGone': ['对话已无法接收消息', 'The conversation can no longer receive messages'],
   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
