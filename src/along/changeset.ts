@@ -276,6 +276,8 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     return { status, reason,...(diagnostic?{diagnostic}:{}) }
   }
 
+  if (!store.isWorkspaceWorkCurrent(scope.userId, scope.triggerEventId, scope.allowedGoalId))
+    return refuse('conflicted', 'conflicted_input')
   const health = scope.triggerEventId === undefined ? undefined : store.health.get(scope.triggerEventId)
   if (health && (health.userId !== scope.userId || health.goalId !== scope.allowedGoalId
     || health.inputVersion !== store.inputVersion(health.goalId))) return refuse('conflicted', 'conflicted_input')

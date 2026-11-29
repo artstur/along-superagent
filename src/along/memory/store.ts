@@ -39,17 +39,31 @@ export class MemoryStore {
   blocked(userId: string, messageId: string): boolean {
     return this.rows("SELECT 1 FROM memory_blocked_source WHERE user_id=? AND message_id=? UNION ALL SELECT 1 FROM message_audience_audit WHERE user_id=? AND message_id=? LIMIT 1", userId, messageId, userId, messageId).length > 0
   }
-  /** Withdrawn or evidence-audited development input is withheld; real older conversation remains available. */
+  /** Only current-workspace messages with eligible evidence can enter the planner's chat context. */
   contextAllowed(userId: string, messageId: string, text: string): boolean {
     const row = this.rows('SELECT seq,text FROM message WHERE user_id=? AND id=?', userId, messageId)[0]
-    if (!row || row.text !== text || this.blocked(userId, messageId)) return false
+    if (!row || row.text !== text || Number(row.seq) <= this.workspaceCutoff(userId) || this.blocked(userId, messageId)) return false
     return true
+  }
+  private workspaceCutoff(userId: string): number {
+    const row = this.rows("SELECT json_extract(value,'$.messageSeq') AS seq FROM meta WHERE key=?", `workspace_reset:${userId}`)[0]
+    return Number(row?.seq ?? 0)
+  }
+  /** Invalidates outstanding extraction attempts without changing governed memories or their evidence. */
+  retirePending(userId: string, at: string): void {
+    this.run("UPDATE memory_attempt SET status='failed',finished_at=? WHERE finished_at IS NULL AND operation_id IN (SELECT id FROM memory_operation WHERE user_id=? AND status='pending')", at, userId)
+    this.run("UPDATE memory_operation SET status='done',finished_at=? WHERE user_id=? AND status='pending'", at, userId)
   }
   /** Only actual inbound chat is eligible, never task feedback, health events or assistant suggestions. */
   sources(userId: string, ids?: readonly string[], unprocessed = false, throughSeq = Number.MAX_SAFE_INTEGER): MemorySource[] {
     if (ids?.length === 0) return []
+    const workspaceCutoff = this.workspaceCutoff(userId)
+    const rebuilding = workspaceCutoff > 0 && this.projectionPending(userId)
     const rows = this.rows(`SELECT m.* FROM message m LEFT JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
       WHERE m.user_id=? AND m.seq<=? AND m.role='user' AND m.direction='inbound'
+      AND (m.seq > ? OR (? = 1 AND EXISTS(SELECT 1 FROM memory kept JOIN memory_detail d ON d.memory_id=kept.id, json_each(d.source_ids) evidence
+        WHERE kept.user_id=m.user_id AND d.goal_id IS NULL AND kept.status='active' AND evidence.value=m.id
+        AND (kept.expires_at IS NULL OR kept.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')))))
       AND NOT EXISTS(SELECT 1 FROM message_audience_audit a WHERE a.user_id=m.user_id AND a.message_id=m.id)
       AND (e.event_id IS NULL OR (e.event_type='along.user_message' AND e.status='accepted'))
       AND NOT EXISTS(SELECT 1 FROM memory_blocked_source b WHERE b.user_id=m.user_id AND b.message_id=m.id)
@@ -59,15 +73,16 @@ export class MemoryStore {
           AND (kept.expires_at IS NULL OR kept.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))))
       ${unprocessed ? 'AND NOT EXISTS(SELECT 1 FROM memory_processed p WHERE p.user_id=m.user_id AND p.message_id=m.id)' : ''}
       ${ids ? `AND m.id IN (${ids.map(() => '?').join(',')})` : ''}
-      ORDER BY m.seq ${unprocessed ? 'LIMIT 20' : ''}`, userId, throughSeq, ...(ids ?? []))
+      ORDER BY m.seq ${unprocessed ? 'LIMIT 20' : ''}`, userId, throughSeq, workspaceCutoff, rebuilding ? 1 : 0, ...(ids ?? []))
     const cutoff = Number(this.rows('SELECT IFNULL(MAX(through_seq),0) AS seq FROM memory_suppression WHERE user_id=?', userId)[0]!.seq)
-    const kept = cutoff > 0 ? this.memories(userId).filter(item => item.status === 'active'
+    const kept = cutoff > 0 || rebuilding ? this.memories(userId).filter(item => item.status === 'active'
       && (item.expiresAt === undefined || Date.parse(item.expiresAt) > Date.now())) : []
     return rows.map(row => ({
       // After a withdrawal, old history is not re-sent wholesale. Only unchanged governed quotes can rebuild its projection.
-      id: String(row.id), text: Number(row.seq) > cutoff ? String(row.text)
-        : [...new Set(kept.filter(item => item.sourceMessageIds.includes(String(row.id))).map(item => item.content))].join('\n'), seq: Number(row.seq),
-      goalIds: this.rows("SELECT goal_id FROM message_goal_link WHERE user_id=? AND message_id=? AND relation='direct'", userId, String(row.id))
+      id: String(row.id), text: Number(row.seq) > Math.max(cutoff, workspaceCutoff) ? String(row.text)
+        : [...new Set(kept.filter(item => (Number(row.seq) > workspaceCutoff || item.goalId === undefined) &&
+          item.sourceMessageIds.includes(String(row.id))).map(item => item.content))].join('\n'), seq: Number(row.seq),
+      goalIds: Number(row.seq) <= workspaceCutoff ? [] : this.rows("SELECT goal_id FROM message_goal_link WHERE user_id=? AND message_id=? AND relation='direct'", userId, String(row.id))
         .map(link => String(link.goal_id)),
     }))
   }
@@ -155,6 +170,11 @@ export class MemoryStore {
     const now = stamp()
     this.run('INSERT INTO memory_revision(memory_id,revision,content,status,created_at) VALUES(?,?,?,?,?)', id, memory.revision + 1, memory.content, status, now)
     this.run('UPDATE memory SET status=?,current_revision=current_revision+1,updated_at=? WHERE id=? AND user_id=?', status, now, id, userId)
+  }
+  /** A replay of retained evidence may refresh its index references only. */
+  indexRetained(memory: GovernedMemory, backendIds: string[]): void {
+    this.run('UPDATE memory_detail SET backend_ids=? WHERE memory_id=?',
+      JSON.stringify([...new Set([...memory.backendIds, ...backendIds])]), memory.id)
   }
   /** Synchronous withdrawal; closure over shared evidence also covers derived/merged memories. */
   forget(userId: string, id: string): string[] {

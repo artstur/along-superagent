@@ -237,7 +237,7 @@ describe('乱序与缺登记边界（重放收敛）', () => {
 })
 
 describe('BC-07-01（模块口径）：新增登记路径不引入凭证', () => {
-  const ALLOWED_STORE = new Set(['getWorkLink', 'recordRunRecord', 'getRunRecord', 'changeSetsByWork', 'atomic',
+  const ALLOWED_STORE = new Set(['getWorkLink', 'recordRunRecord', 'getRunRecord', 'changeSetsByWork', 'atomic', 'isWorkspaceWorkCurrent',
     'getMessage', 'appendMessage', 'linkMessageToGoals', 'appendSync'])
   const FAKE = { KIMI_API_TOKEN: 'kimi-fake-token-123', ALONG_BRIDGE_TOKEN: 'bridge-fake-token-456', DSH_ADMIN_TOKEN: 'dsh-fake-token-789' }
 
