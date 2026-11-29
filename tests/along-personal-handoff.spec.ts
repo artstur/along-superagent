@@ -61,6 +61,8 @@ function fixture(path = join(dir, 'source', 'along.sqlite')): AlongStore {
   seed('task_trigger_review', { event_id: 'dispatch_old', task_id: TASK, device_id: DEVICE, retired: 1 })
   seed('source_goal_review', { event_id: 'dispatch_old', provider: 'okx', legacy_tasks: '[]', original_task_ids: '["t_original"]', capabilities: '["trading_account_summary"]', retired: 1 })
   seed('due_notice', { task_id: TASK, due_at: Date.parse(NOW) })
+  seed('task_occurrence',{task_id:TASK,id:'occ_synthetic',slot:'once',timezone:'UTC',result:'pending',revision:1,
+    arrangement:JSON.stringify({title:'预约',detail:'预约课程',scheduled_at:FUTURE,prepare_at:NOW,action_at:NOW})})
   seed('task_once', { task_id: TASK })
   seed('task_daily', { task_id: TASK, evidence_event_id: 'e_direct', timezone: 'Asia/Shanghai', wall_time: NOW, weekday: 4 })
   seed('task_reminder_plan', { task_id: TASK, plan: '{"state":"scheduled","repeat":"weekly","timezone":"Asia/Shanghai"}' })
@@ -106,12 +108,12 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-18 data continuity', () => {
+describe('personal schema-19 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(50)
+      expect(packet.manifest.tables).toHaveLength(51)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
@@ -155,7 +157,7 @@ describe('personal schema-18 data continuity', () => {
   })
 
   for (const [name, sql, reason] of [
-    ['future schema', "UPDATE meta SET value='19' WHERE key='schema_version'", 'handoff_unsupported_schema'],
+    ['future schema', "UPDATE meta SET value='20' WHERE key='schema_version'", 'handoff_unsupported_schema'],
     ['unknown table', 'CREATE TABLE secret_stash(value TEXT)', 'handoff_unsupported_tables'],
     ['unknown column', 'ALTER TABLE goal ADD COLUMN secret TEXT', 'handoff_unsupported_columns'],
     ['unknown meta', "INSERT INTO meta VALUES('secret','private')", 'handoff_unknown_meta_key'],
@@ -279,6 +281,22 @@ describe('personal schema-18 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
+  it('imports an original schema-18 packet and verifies its original receipt digest',()=>{
+    const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
+    try {
+      const packet=source.exportPersonalHandoff(INPUT)
+      Reflect.deleteProperty(packet.data,'task_occurrence')
+      packet.data.meta.find(row=>row.key==='schema_version')!.value='18'
+      packet.manifest.schemaVersion=18
+      packet.manifest.tables=packet.manifest.tables.filter(t=>t.name!=='task_occurrence')
+      packet.manifest.tables.find(t=>t.name==='meta')!.sha256=handoffSHA256(packet.data.meta)
+      packet.manifest.snapshotSHA256=handoffSHA256(packet.data)
+      expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
+      expect(expectedHandoffTarget(packet).snapshotSHA256).toBe(packet.manifest.snapshotSHA256)
+      expect(target.getTask(USER,TASK)?.occurrence).toBeUndefined()
+    } finally {source.close();target.close()}
+  })
+
   it('keeps the shared synthetic proof header on the complete manifest contract', () => {
     const header = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-manifest.json', import.meta.url), 'utf8')) as PersonalHandoff['manifest']
     const source = fixture()
@@ -287,7 +305,8 @@ describe('personal schema-18 data continuity', () => {
       expect(header.format).toBe('along-personal-handoff/v1')
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
-      expect(header.tables.map(table => table.name)).toEqual([...HANDOFF_TABLES])
+      expect(header.schemaVersion).toBe(18)
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => table !== 'task_occurrence'))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())

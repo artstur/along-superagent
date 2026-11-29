@@ -1,3 +1,4 @@
+import { ALONG_SCHEMA_VERSION } from '../src/along/schema.ts'
 import { expect, it } from 'vitest'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -86,7 +87,7 @@ it('persists validated context per user and migrates a scalar schema15 row witho
     expect(migrated.latestHealthSummaries('u_context')[0]?.context).toBeUndefined()
     migrated.close()
     const checked = new DatabaseSync(file)
-    expect(checked.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value).toBe('18')
+    expect(checked.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value).toBe(String(ALONG_SCHEMA_VERSION))
     const columns = Object.keys(before[0]!).map(key => '"' + key + '"').join(',')
     expect(checked.prepare('SELECT ' + columns + ' FROM health_summary').all()).toEqual(before)
     checked.close()
@@ -118,6 +119,6 @@ it('upgrades schema16 completed health assessments additively and retains the or
   const next=new AlongStore(file);expect(next.health.get(source.eventId)?.result).toEqual({outcome:'keep',types:['sleep'],reason:'Original completed decision'});expect(next.health.get(source.eventId)?.reassessment).toBeUndefined();next.close()
   const checked=new DatabaseSync(file)
   for(const t of tables){const cols=Object.keys(before[t]![0]!).map(c=>'"'+c+'"').join(',');expect(checked.prepare('SELECT '+cols+' FROM '+t).all()).toEqual(before[t])}
-  expect(checked.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value).toBe('18');checked.close()
+  expect(checked.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value).toBe(String(ALONG_SCHEMA_VERSION));checked.close()
  } finally {rmSync(dir,{recursive:true,force:true})}
 })

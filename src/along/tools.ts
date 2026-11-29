@@ -68,6 +68,7 @@ const HEALTH_TYPES = ['steps', 'workout', 'active_energy', 'weight', 'resting_he
 
 const taskView = (task: TaskRow) => ({ task_id: task.id, status: task.status, revision: task.currentRevision,
   content: task.content, scheduled_at: task.scheduledAt, reminder_plan:task.reminderPlan, goal_id: task.goalId,
+  ...(task.occurrence?{occurrence:task.occurrence}:{}),
   ...(task.trigger?{trigger:task.trigger}:{}) })
 
 const revisionView = (revision: GoalRevisionRow) => ({ revision: revision.revision, title: revision.title,
@@ -280,7 +281,9 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const conversation=page.items.filter(message=>message.audience==='conversation')
         const feedback=page.items.filter(message=>message.audience==='background').map(message=>{
           const source=store.findInboxEvent(bound.userId,message.eventId)!
+          const payload=source.payload as {occurrence_id?:string;expected_revision?:number}|null
           return {event_id:message.eventId,source:'task_event',kind:source.kind,task_id:source.taskId,
+            ...(payload?.occurrence_id?{occurrence_id:payload.occurrence_id,expected_revision:payload.expected_revision}:{}),
             text:message.text,at:message.occurredAt??message.receivedAt}
         })
         const context = host.memory?.context({ userId: bound.userId, goalId: bound.allowedGoalId }, conversation)

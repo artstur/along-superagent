@@ -5,7 +5,7 @@ import type { ThreadRef } from '../core/index.ts'
 import { threadFor, type ThreadNamingContext, type ThreadNamingEvent } from '../along/worklink.ts'
 import type { SourceKind } from './kind.ts'
 
-const messageKinds = new Set(['task.completed', 'task.feedback', 'authorization.changed'])
+const messageKinds = new Set(['task.completed', 'task.ignored', 'task.feedback', 'authorization.changed'])
 export const alongKind: SourceKind = {
   kind: 'along', title: { zh: 'Along', en: 'Along' },
   description: { zh: '接收服务端已校验的用户对话、授权健康摘要与任务反馈。', en: 'Receives server-validated user messages, authorized health summaries and task feedback.' },

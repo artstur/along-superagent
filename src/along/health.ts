@@ -233,13 +233,16 @@ export class HealthFollowup {
       if (!this.allowed(userId)) continue
       const task=store.getTask(userId,due.taskId)
       if(!task||!this.activation.allowDue(task)||!this.activation.notifyBefore(task))continue
+      if(task.occurrence && (task.occurrence.result!=='pending' ||
+          task.occurrence.arrangement.confirm_until && task.occurrence.arrangement.confirm_until<=now))continue
       store.atomic(() => {
         if (!store.health.claimDueNotice(due.taskId, due.dueAt)) return
         const eventId = 'reminder_' + createHash('sha256')
           .update(JSON.stringify([userId, goalId, due.taskId, Date.parse(due.dueAt)])).digest('hex').slice(0,40)
         store.appendSync({ userId, goalId, taskId:due.taskId, kind:'task_updated',
           payload:{ task_id:due.taskId, goal_id:goalId, revision:due.revision, status:'open',
-            notification:{event_id:eventId,kind:'reminder_due',revision:due.revision,scheduled_at:due.dueAt} } })
+            notification:{event_id:eventId,kind:'reminder_due',revision:due.revision,scheduled_at:due.dueAt,
+              ...(task.occurrence?{occurrence_id:task.occurrence.id}:{})} } })
       })
     }
     // A crash after business completion but before the Worker's final report must not hold this goal forever.
