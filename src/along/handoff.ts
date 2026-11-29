@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { lockSync } from 'proper-lockfile'
 import { migrateAlongSchema, alongSchemaVersion } from './migrate.ts'
-import { ALONG_SCHEMA_VERSION } from './schema.ts'
+import { ALONG_SCHEMA_VERSION, nicknameRevisionKey } from './schema.ts'
 import { SourceStateStore } from './source-state.ts'
 
 export const HANDOFF_FORMAT = 'along-personal-handoff/v1' as const
@@ -212,7 +212,7 @@ function scopeData(data: HandoffData, userId: string, deviceId: string, goalIds:
     if ('goal_id' in row && row.goal_id !== null && !goals.has(String(row.goal_id))) return fail('handoff_cross_goal_row')
     if ('task_id' in row && row.task_id !== null && !tasks.has(String(row.task_id))) return fail('handoff_orphan_task')
   }
-  const metaKeys = new Set(['schema_version', `memory_epoch:${userId}`, `memory_rebuild:${userId}`, `maintenance_time:${userId}`])
+  const metaKeys = new Set(['schema_version', `memory_epoch:${userId}`, `memory_rebuild:${userId}`, `maintenance_time:${userId}`, nicknameRevisionKey(userId)])
   if (data.meta.some(row => !metaKeys.has(String(row.key)))) return fail('handoff_unknown_meta_key')
 }
 
