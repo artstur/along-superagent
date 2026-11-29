@@ -315,7 +315,7 @@ export class AlongStore {
   private taskRow(row: Record<string, SQLInputValue>): TaskRow {
     const [occurrence,...additionalOccurrences]=this.occurrences.projected(this.text(row.id))
     // Older clients render ordinary occurrence actions only when they see a user trigger.
-    const trigger=occurrence?.sleep ? undefined : this.triggers.view(this.text(row.user_id),this.text(row.id))
+    const trigger=occurrence?.sleep||occurrence?.health ? undefined : this.triggers.view(this.text(row.user_id),this.text(row.id))
     return { id: this.text(row.id), goalId: this.text(row.goal_id), userId: this.text(row.user_id),
       status: this.text(row.status) as TaskRow['status'], content: this.text(row.content), scheduledAt: this.opt(row.scheduled_at),
       lastFailure:this.issues.forTask(this.text(row.id)),...(occurrence?{occurrence}:{}), ...(additionalOccurrences.length?{additionalOccurrences}:{}),
@@ -732,6 +732,8 @@ export class AlongStore {
       UNION ALL SELECT d.end_at FROM task_step_day d JOIN active ON active.id=d.task_id
       UNION ALL SELECT n.end_at FROM task_sleep_night n JOIN active ON active.id=n.task_id
       UNION ALL SELECT n.start_at FROM task_sleep_night n JOIN active ON active.id=n.task_id
+      UNION ALL SELECT h.start_at FROM task_health_day h JOIN active ON active.id=h.task_id
+      UNION ALL SELECT h.end_at FROM task_health_day h JOIN active ON active.id=h.task_id
       UNION ALL SELECT s.expires_at FROM task_suggestion s JOIN goal g ON g.id=s.goal_id
         WHERE s.user_id=? AND g.status='active' AND s.state='pending'
       UNION ALL SELECT p.valid_until FROM goal_progress p JOIN goal g ON g.id=p.goal_id
@@ -925,7 +927,8 @@ export class AlongStore {
       const actionable=this.all(`SELECT t.* FROM user_task t WHERE t.user_id=? AND t.goal_id=? AND t.status='open'
         AND (EXISTS (SELECT 1 FROM task_occurrence o WHERE o.task_id=t.id AND o.result='pending')
           OR EXISTS (SELECT 1 FROM task_step_day d WHERE d.task_id=t.id AND d.end_at>?)
-          OR EXISTS (SELECT 1 FROM task_sleep_night n WHERE n.task_id=t.id AND n.end_at>?))`,userId,goalId,new Date().toISOString(),new Date().toISOString())
+          OR EXISTS (SELECT 1 FROM task_sleep_night n WHERE n.task_id=t.id AND n.end_at>?)
+          OR EXISTS (SELECT 1 FROM task_health_day h WHERE h.task_id=t.id AND h.end_at>?))`,userId,goalId,new Date().toISOString(),new Date().toISOString(),new Date().toISOString())
       for(const row of actionable) if(!seen.has(String(row.id))) recent.push(this.taskRow(row))
     }
     return recent.map(task=>({...task,execution:taskExecution(this.db,userId,task)}))
@@ -1002,6 +1005,8 @@ export class AlongStore {
             UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_step_day
             UNION ALL SELECT n.task_id,n.id,n.result,json_object('scheduled_at',n.start_at),n.end_at
               FROM task_sleep_night n JOIN user_task s ON s.id=n.task_id WHERE s.status='open' OR n.result IN ('completed','missed')
+            UNION ALL SELECT h.task_id,h.id,h.result,json_object('scheduled_at',h.start_at),h.end_at
+              FROM task_health_day h JOIN user_task s ON s.id=h.task_id WHERE s.status='open' OR h.result IN ('completed','missed')
           ) o ON o.task_id=t.id
         WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND
           ((o.id IS NULL AND t.status='done') OR (o.end_at IS NULL AND (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open')) OR o.end_at<=?)
@@ -1161,9 +1166,14 @@ export class AlongStore {
           windowStart, windowEnd, summary.timezone ?? envelope.timezone, summary.unit, summary.statistic,
           jsonOrUndefined(summary.value), summary.availability, summary.summarizerVersion, adapter, envelope.eventId, receivedAt, jsonOrUndefined(summary.context))
         const zone=summary.timezone??envelope.timezone
-        if ((summary.type==='steps'||summary.type==='sleep') && adapter==='known' && windowStart && windowEnd && zone &&
-            Number.isFinite(Date.parse(windowStart)) && Number.isFinite(Date.parse(windowEnd))) {
-          const changes=this.occurrences[summary.type].reconcile(userId,new Date(windowStart).toISOString(),new Date(windowEnd).toISOString(),zone)
+        if (adapter==='known' && summary.summarizerVersion==='along-health-v1' && summary.availability==='ok' &&
+            windowStart && windowEnd && zone &&
+            [windowStart,windowEnd,summary.metricVersion].every(at=>Number.isFinite(Date.parse(at)))) {
+          const start=new Date(windowStart).toISOString(),end=new Date(windowEnd).toISOString()
+          const observedAt=new Date(summary.metricVersion).toISOString()
+          const changes=this.occurrences.health.reconcileHealth(userId,summary.type,observedAt,start,end,zone)
+          if (summary.type==='steps'||summary.type==='sleep')
+            changes.push(...this.occurrences[summary.type].reconcile(userId,start,end,zone))
           for (const row of changes) {
             const task=this.assertTaskOwner(userId,String(row.task_id))
             this.appendSync({userId,goalId:task.goalId,taskId:task.id,kind:'task_updated',payload:{

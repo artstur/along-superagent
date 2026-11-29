@@ -20,6 +20,7 @@
 import { LINK } from './goal-event-link.ts'
 import { routeInstruction, recurringChoice } from './task-suggestion.ts'
 import { sleepMandate, sleepTarget, stepMandate } from './task-health-day.ts'
+import { HEALTH_RULE, healthRuleMandate } from './task-health-rule.ts'
 import { ARRANGEMENT } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
 import { z } from 'zod'
@@ -106,6 +107,7 @@ export const ALONG_OPS_SCHEMA = z.array(z.discriminatedUnion('op', [
       .describe('Numeric step target for today or every day. Cite the exact request and use a human waiting trigger.'),
     daily_sleep:z.object({before:z.string().regex(/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/),evidence:z.string().trim().min(2).max(300)}).strict().optional()
       .describe('Daily observed asleep by the requested local clock time. Cite the exact request and use a human waiting trigger.'),
+    health_rule: HEALTH_RULE.optional().describe('Apple Health data rule for today or every day. Cite the exact user request. Use a waiting user trigger.'),
     weekly_activity:z.object({reminder:PLAN.optional(),evidence:z.string().trim().min(2).max(300),action:z.string().trim().min(2).max(100)}).strict().optional()
       .describe('Explicit weekly human activity from current chat. Use the first arrangement and a waiting user trigger. Pair its optional remind_at with a scheduled reminder mandate.'),
     arrangement:ARRANGEMENT.optional().describe('Manual activity with independent preparation, activity and confirmation windows.'),
@@ -377,7 +379,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
           !store.messageLinkedToGoal(message.id,goalId) || !store.isCurrentChatInput(scope.userId,message.eventId,goalId) ||
           store.findInboxEvent(scope.userId,message.eventId)?.eventType!=='along.user_message' || !message.text.includes(op.evidence))
         return refuse('invalid','occurrence_requires_current_chat')
-      if (!item || item.steps || item.sleep || item.revision!==op.expected_revision || task.trigger?.actor!=='user') return refuse('conflicted','occurrence_changed')
+      if (!item || item.steps || item.sleep || item.health || item.revision!==op.expected_revision || task.trigger?.actor!=='user') return refuse('conflicted','occurrence_changed')
       if (op.action==='skip') {
         if (!item.weekly || task.status!=='open' || item.result!=='pending' || op.original_event_id ||
             Date.parse(item.arrangement.prepare_at)>Date.now() || Date.parse(item.arrangement.confirm_until??'')<=Date.now() ||
@@ -431,15 +433,17 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     if(fields.trigger==='keep'&&(!priorTrigger||reopening||fields.content!==undefined&&fields.content!==existing?.content))return refuse('invalid','cannot_keep_task_trigger')
     const trigger=fields.trigger==='keep'?priorTrigger?.definition:fields.trigger??priorTrigger?.definition
     const weekly=op.op==='task.create'?op.weekly_activity:undefined
-    if (op.op==='task.create' && (op.daily_steps||op.daily_sleep)) {
-      if ((op.daily_steps&&op.daily_sleep) || weekly || op.arrangement || op.scheduled_at || op.repeat || (plan && plan!=='keep' && plan.state!=='off') ||
+    if (op.op==='task.create' && (op.daily_steps||op.daily_sleep||op.health_rule)) {
+      if ([op.daily_steps,op.daily_sleep,op.health_rule].filter(Boolean).length!==1 || weekly || op.arrangement || op.scheduled_at || op.repeat || (plan && plan!=='keep' && plan.state!=='off') ||
           trigger?.actor!=='user' || trigger.kind!=='waiting' || trigger.conditions?.length || trigger.resume!=='user_input' ||
           !userMessage?.timezone || userMessage.eventId!==scope.triggerEventId || !store.isCurrentChatInput(scope.userId,userMessage.eventId,goalId) ||
           store.findInboxEvent(scope.userId,userMessage.eventId)?.eventType!=='along.user_message' ||
           (goalId && !store.messageLinkedToGoal(userMessage.id,goalId)) ||
           !(op.daily_steps
             ? stepMandate(userMessage.text,op.daily_steps.evidence,op.daily_steps.target,op.daily_steps.repeat??'daily',fields.content??'')
-            : sleepMandate(userMessage.text,op.daily_sleep!.evidence,op.daily_sleep!.before))) return refuse('invalid',op.daily_steps?'daily_steps_require_current_mandate':'daily_sleep_requires_current_mandate')
+            : op.daily_sleep ? sleepMandate(userMessage.text,op.daily_sleep.evidence,op.daily_sleep.before)
+            : healthRuleMandate(userMessage.text,op.health_rule!)))
+        return refuse('invalid',op.daily_steps?'daily_steps_require_current_mandate':op.daily_sleep?'daily_sleep_requires_current_mandate':'health_rule_requires_current_mandate')
       try { new Intl.DateTimeFormat('en',{timeZone:userMessage.timezone}) } catch { return refuse('invalid','invalid_timezone') }
     }
     if (existing && store.occurrences.requiresData(existing.id)) return refuse('invalid','data_task_requires_new_rule')
@@ -447,7 +451,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     const target=reference&&existing?store.occurrences.byId(scope.userId,existing.id,reference.id):undefined
     if (op.op==='task.create' && op.decision_context) {
       const c=op.decision_context,task=store.getTask(scope.userId,c.task_id),o=task&&store.occurrences.byId(scope.userId,task.id,c.occurrence_id)
-      if (!goalId || task?.goalId!==goalId || task.status!=='open' || !o || o.steps || o.sleep || o.result!=='pending' ||
+      if (!goalId || task?.goalId!==goalId || task.status!=='open' || !o || o.steps || o.sleep || o.health || o.result!=='pending' ||
           trigger?.actor!=='agent'||trigger.capability!=='research') return refuse('invalid','decision_context_outside_goal')
     }
     const choice=op.op==='task.create'?op.route_delegation:op.fields.route_choice?.evidence
@@ -460,7 +464,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       if(op.op==='task.update') {
         const id=op.fields.route_choice!.occurrence_id
         const occurrence=id?store.occurrences.byId(scope.userId,op.task_id,id):existing?.occurrence
-        if(!occurrence || occurrence.steps || occurrence.sleep || existing?.status!=='open' || (id?occurrence.result!=='pending':
+        if(!occurrence || occurrence.steps || occurrence.sleep || occurrence.health || existing?.status!=='open' || (id?occurrence.result!=='pending':
           !occurrence.weekly || !recurringChoice(message.text,choice))) return refuse('invalid','invalid_route_scope')
       }
     }
@@ -785,6 +789,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       if (op.decision_context) store.issues.bind(task.id,op.decision_context.occurrence_id,op.decision_context.subject)
       if (op.daily_steps) store.occurrences.steps.start(scope.userId,task.id,message!.timezone!,op.daily_steps.target,message!.eventId,new Date().toISOString(),op.daily_steps.repeat)
       else if (op.daily_sleep) store.occurrences.sleep.start(scope.userId,task.id,message!.timezone!,sleepTarget(op.daily_sleep.before),message!.eventId,new Date().toISOString())
+      else if (op.health_rule) store.occurrences.health.start(scope.userId,task.id,message!.timezone!,op.health_rule,message!.eventId,new Date().toISOString(),op.health_rule.repeat)
       else if (op.weekly_activity && op.arrangement) store.occurrences.planWeekly(task.id,message!.timezone!,op.arrangement,message!.eventId,new Date().toISOString())
       else if (op.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.arrangement,message!.timezone!)
       if(op.route_delegation) {
