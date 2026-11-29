@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { FiberState } from '@deepseek-ai/cordis'
+import { reference } from './fixtures/deployment.ts'
 import { Store } from '../src/app/store.ts'
 import { AlongStore } from '../src/along/store.ts'
 import { AlongService } from '../src/along/service.ts'
@@ -107,6 +109,52 @@ it('fails closed when the public settings select an unsafe local fetch provider 
  expect(()=>researchWeb(context('deepseek-fetch-api') as any)!.assertProvider('search')).toThrow('QUERY_PRIVACY')
  const privateSearch={get:(name:string)=>name==='web'?{search:async()=>({sources:[],truncated:false}),fetch:async()=>({})}:name==='settings'?{describe:()=>[{ns:'web',value:{searchProvider:'deepseek-search-api',fetchProvider:'deepseek-fetch-api'}},{ns:'web-deepseek-api',value:{sendOriginalQuestion:false}}]}:undefined}
  expect(()=>researchWeb(privateSearch as any)!.assertProvider('search')).not.toThrow()
+})
+it('uses active provider settings for cloud research without the writable settings service',async()=>{
+ const {store,scope}=fixture(),url='https://www.gz.gov.cn/route'
+ const search=vi.fn(async()=>({sources:[{url,summary:'官方步道开放'}],truncated:false}))
+ const fetch=vi.fn(async()=>({url,statusCode:200,body:{kind:'text' as const,content:'官方步道开放'},truncated:false}))
+ const active: FiberState.ACTIVE=2,unloading: FiberState.UNLOADING=5
+ const privacy=reference(false),searchProvider=reference('deepseek-search-api'),fetchProvider=reference('deepseek-fetch-api')
+ const webEntry={options:{id:'web',name:'@deepseek-ai/dsh-web'},fiber:{
+  state:active as FiberState,effectiveConfig:{searchProvider,fetchProvider},
+ }}
+ const privacyEntry={options:{id:'web-deepseek-api',name:'@deepseek-ai/dsh-web-deepseek-api'},fiber:{
+  state:active as FiberState,effectiveConfig:{sendOriginalQuestion:privacy},
+ }}
+ const loader={*entries(){yield webEntry;yield privacyEntry}}
+ const ctx={get:(name:string)=>name==='web'?{search,fetch}:name==='loader'?loader:undefined}
+ const web=researchWeb(ctx as any)
+ expect(researchCapability(web)).toEqual({configured:true})
+ const tools=researchTools(store.research,()=>scope,()=>web,async value=>publicHttpsUrl(value))
+ const signal=new AbortController().signal
+ const run=(name:string,args:unknown)=>{
+  const tool=tools.find(t=>t.name===name)!
+  return tool.execute(tool.schema.parse(args),signal)
+ }
+ const query={query:'官方步道 开放',purpose:'access'}
+ const searched=await run('along_web_search',query) as {status:string;sources:{id:string}[]}
+ expect(searched.status).toBe('ok')
+ expect(search).toHaveBeenCalledWith({query:query.query,maxResults:4},expect.any(AbortSignal))
+ const source={source_id:searched.sources[0]!.id,purpose:'access'}
+ expect(await run('along_web_fetch',source)).toMatchObject({status:'ok',source:{fetched:true}})
+ expect(fetch).toHaveBeenCalledTimes(1)
+
+ privacy.set(true)
+ expect(await run('along_web_search',query)).toMatchObject({status:'failed',error:{code:'RESEARCH_QUERY_PRIVACY_REQUIRED'}})
+ privacy.set(false)
+ searchProvider.set('auto')
+ expect(await run('along_web_search',query)).toMatchObject({status:'failed',error:{code:'RESEARCH_REMOTE_PROVIDER_REQUIRED'}})
+ searchProvider.set('deepseek-search-api')
+ privacyEntry.fiber.state=unloading
+ expect(await run('along_web_search',query)).toMatchObject({status:'failed',error:{code:'RESEARCH_QUERY_PRIVACY_REQUIRED'}})
+ privacyEntry.fiber.state=active
+ privacyEntry.options.name='@fixture/other-implementation'
+ expect(await run('along_web_search',query)).toMatchObject({status:'failed',error:{code:'RESEARCH_QUERY_PRIVACY_REQUIRED'}})
+ expect(search).toHaveBeenCalledTimes(1)
+ fetchProvider.set('http')
+ expect(await run('along_web_fetch',source)).toMatchObject({status:'failed',error:{code:'RESEARCH_REMOTE_PROVIDER_REQUIRED'}})
+ expect(fetch).toHaveBeenCalledTimes(1)
 })
 it('persists a recommendation in existing message sync with original goal/task, idempotent event and unchanged reminders',async()=>{
  const {store,scope,save,deviceId}=fixture(),inbox=createInbox(store),event='research_chat'
