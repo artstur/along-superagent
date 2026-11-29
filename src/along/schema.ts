@@ -10,6 +10,8 @@ export const ALONG_SCHEMA_VERSION = 21
 /** The oldest schema version this build can open and migrate directly; older databases need a backup restore. */
 export const ALONG_OLDEST_SCHEMA = 1
 
+export const nicknameRevisionKey = (userId: string): string => `nickname_revision:${userId}`
+
 /**
  * The full baseline schema (version 1). Every statement is idempotent (`IF NOT EXISTS`) so opening an
  * existing database re-runs it safely inside the single migration transaction.
