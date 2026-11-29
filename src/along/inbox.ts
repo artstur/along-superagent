@@ -107,6 +107,13 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
         const parsed = EventEnvelopeSchema.safeParse(input)
         if (!parsed.success) return reject('invalid_envelope', rawEventId)
         const envelope = parsed.data
+        const workspace = store.workspace(identity.userId)
+        const workspaceWrite = envelope.event_type === 'along.user_message' ||
+          (envelope.event_type === 'along.message' && envelope.kind !== 'authorization.changed')
+        if (workspaceWrite && (envelope.workspace_version ?? 0) !== workspace.version) {
+          // A stale retry must never overwrite an accepted inbox row with a refusal.
+          return { status: 'rejected', event_id: envelope.event_id, reason: 'workspace_version_changed' }
+        }
 
         // b — kind range, read off the envelope (§2.2.1b; the same口径 as `src/sources/along.ts`'s scope). The
         // schema's enum already restricts kinds, so this guards the range against future schema loosening.
@@ -129,6 +136,15 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
         } catch (error) {
           if (!(error instanceof OwnershipError)) throw error
           return reject('ownership', envelope.event_id)
+        }
+        if (workspaceWrite && workspace.version > 0) {
+          const taskId = envelope.task_id ?? feedback?.task_id
+          const goalId = envelope.goal_id ?? (taskId ? store.getTask(identity.userId, taskId)?.goalId : undefined)
+          const parent = envelope.causation_id && store.getMessage(identity.userId, `msg:${identity.userId}:${envelope.causation_id}`)
+          if ((goalId && store.getGoal(identity.userId, goalId)?.status !== 'active') ||
+              (parent && parent.seq <= workspace.messageSeq)) {
+            return { status: 'rejected', event_id: envelope.event_id, reason: 'workspace_version_changed' }
+          }
         }
 
         // d — dedup against **accepted** rows only (§2.2.1d): same hash → duplicate (BC-08-03), different hash →

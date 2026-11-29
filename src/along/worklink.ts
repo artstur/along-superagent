@@ -291,7 +291,7 @@ export function createWorkLink(deps: WorkLinkDeps) {
       if (row === undefined) return undefined
       const actor = repo.tickets.get(ticketId)?.mandate.actor
       const userId = actor?.source === ALONG_SOURCE ? actor.id : undefined
-      if (userId === undefined) return undefined
+      if (userId === undefined || !store.isWorkspaceWorkCurrent(userId, row.eventId, row.goalId)) return undefined
       // A create-work starts without a goal. Once its validated ChangeSet created one, subsequent reads,
       // replies and task adjustments bind to that same goal; the worker still cannot choose another id.
       const createdGoal = row.goalId === undefined ? store.changeSetsByWork(row.workId)

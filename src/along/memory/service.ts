@@ -33,13 +33,16 @@ export class MemoryService {
       return { processed: 0, saved: 0, status: 'idle' }
     }
     const attemptId = memory.startAttempt(operation)
+    const workspace = this.store.workspace(userId)
     try {
       const sources = memory.sources(userId, operation.sourceIds)
       // All sources can have been withdrawn since this operation was queued. Do not send old text to Python.
       const result = sources.length === 0 ? { candidates: [], backendIds: [] } : await this.backend.extract({
-        userId, operationId: operation.id, attemptId, sources, existing: memory.memories(userId).filter(item => item.status !== 'withdrawn'),
+        userId, operationId: operation.id, attemptId, sources, existing: memory.memories(userId).filter(item => item.status !== 'withdrawn' &&
+          (!workspace.version || !item.goalId || this.store.getGoal(userId, item.goalId)?.status === 'active')),
       })
       if (this.closed) return { processed: 0, saved: 0, status: 'pending' }
+      if (this.store.workspace(userId).version !== workspace.version) return { processed: 0, saved: 0, status: 'idle' }
       if (!Array.isArray(result.candidates) || result.candidates.length > 100 || !Array.isArray(result.backendIds)
         || result.backendIds.some(id => typeof id !== 'string')) throw new Error('invalid memory response')
       // Validate the entire proposal before committing anything; malformed output must stay retryable.
@@ -78,6 +81,14 @@ export class MemoryService {
     const sourceSeq = Math.max(...verified.map(source => source.seq))
     if (memory.suppressed(userId, candidate, sourceSeq)) return false
     const previous = memory.memories(userId)
+    const cutoff = this.store.workspace(userId).messageSeq
+    if (verified.some(source => source.seq <= cutoff)) {
+      const retained = previous.find(item => item.status === 'active' && item.goalId === undefined && candidate.goalId === undefined
+        && item.topic === candidate.topic && item.category === candidate.category && item.content === candidate.quote
+        && candidate.sourceMessageIds.every(id => item.sourceMessageIds.includes(id)))
+      if (retained) memory.indexRetained(retained, candidate.backendIds)
+      return false
+    }
     const related = previous.filter(item => item.topic === candidate.topic && item.goalId === candidate.goalId
       && (item.status === 'active' || item.status === 'conflict'))
     const now = Date.now()
@@ -124,9 +135,11 @@ export class MemoryService {
     if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) degraded = true
     const effective = this.store.memory.effective(scope.userId, scope.goalId)
     degraded ||= effective.some(item => item.backendIds.length === 0)
-    const ranked = degraded ? effective : effective.filter(item => item.backendIds.some(id => ids.includes(id)))
+    const matched = degraded ? [] : effective.filter(item => item.backendIds.some(id => ids.includes(id)))
       .sort((a, b) => Math.min(...a.backendIds.filter(id => ids.includes(id)).map(id => ids.indexOf(id)))
         - Math.min(...b.backendIds.filter(id => ids.includes(id)).map(id => ids.indexOf(id))))
+    if (this.store.workspace(scope.userId).version > 0 && effective.length > 0 && matched.length === 0) degraded = true
+    const ranked = degraded ? effective : matched
     const now = Date.now()
     const needsClarification = this.store.memory.memories(scope.userId).some(item => item.status === 'conflict'
       && (item.goalId === undefined || item.goalId === scope.goalId)
