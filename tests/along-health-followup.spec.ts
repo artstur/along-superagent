@@ -48,13 +48,13 @@ afterEach(async () => {
   vi.useRealTimers()
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
-async function setup() {
+async function setup(manualHealthRouting = false) {
   const h = (host = await startRuntime((s) =>
     s.saveSettings({
       ...s.settings(),
       sources: { along: { enabled: true, config: {} }, github: { enabled: false, config: {} } },
       policy: { ...s.settings().policy, sources: { along: { allowed: [{ id: USER }], admission: {} } } }
-    })
+    }), { manualHealthRouting }
   ))
   h.runtime.sources.register(alongKind)
   h.runtime.store.saveSettings({
@@ -84,13 +84,126 @@ async function setup() {
   const dispatch = async () => {
     await h.runtime.pump()
     await h.runtime.idle()
-    const ticket = h.runtime.store.tickets.list().find((t) => t.mandate.basis.via === 'health' && !t.ended)!
-    expect(ticket).toBeDefined()
+    const openHealth = () => h.runtime.store.tickets.list().find((t) => t.mandate.basis.via === 'health' && !t.ended)
+    await vi.waitFor(() => expect(openHealth()).toBeDefined(), { timeout: 3000 })
+    const ticket = openHealth()!
     await vi.waitFor(() => expect(h.tools.has(`worker-${ticket.id}`)).toBe(true), { timeout: 10_000 })
     return { ticket, worker: `worker-${ticket.id}` }
   }
   return { h, store, goal, task, event, dispatch }
 }
+it('routes one observation to multiple goals before creating any tickets', async () => {
+  const { h, store, goal, event } = await setup(true)
+  store.appendGoalRevision({ userId: USER, goalId: goal.id, title: '根据睡眠调整半马训练', status: 'active' })
+  const sleep = store.insertGoal({ userId: USER, domain: 'health' })
+  store.appendGoalRevision({ userId: USER, goalId: sleep.id, title: '改善睡眠', status: 'active' })
+  const french = store.insertGoal({ userId: USER, domain: 'custom' })
+  store.appendGoalRevision({ userId: USER, goalId: french.id, title: '学法语', status: 'active' })
+  event('shared_sleep', summaries(320, 'sleep', '2026-11-16T04:00:00Z', {
+    start: '2026-11-15T10:00:00Z', end: '2026-11-16T10:00:00Z'
+  }))
+  await h.runtime.pump()
+  await h.runtime.idle()
+  const tickets = () => h.runtime.store.tickets.list().filter(t => t.mandate.basis.via === 'health')
+  expect(tickets()).toHaveLength(0)
+  await vi.waitFor(() => expect(h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')).toHaveLength(1), { timeout: 1000 })
+  const groups = h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')
+  expect(groups).toHaveLength(1)
+  const candidates = groups[0]!.candidates as { trigger_id: string; eval_id: string; goal: { title: string } }[]
+  expect(candidates.map(item => item.goal.title)).toEqual(expect.arrayContaining(['根据睡眠调整半马训练', '改善睡眠', '学法语']))
+  const decisions = candidates.map(({ trigger_id, eval_id, goal }) => ({
+    trigger_id, eval_id, kind: goal.title === '学法语' ? 'ignore' : 'accept',
+    health_relevant_types: goal.title === '学法语' ? [] : ['sleep'],
+    reason: goal.title === '学法语' ? '学习安排不依赖睡眠' : '复查受短睡影响的今天安排'
+  }))
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions })).toMatchObject({
+    results: decisions.map(item => ({ decision: item.kind }))
+  })
+  await h.runtime.idle()
+  expect(tickets().map(t => h.runtime.store.triggers.get(t.origin.triggerId)?.meta.goal_id).sort()).toEqual([goal.id, sleep.id].sort())
+  expect(store.health.state(french.id)?.types).toEqual([])
+  expect(store.counts(USER).messages).toBe(0)
+  vi.setSystemTime(new Date('2026-11-16T04:01:00Z'))
+  event('shared_sleep_followup', summaries(280, 'sleep', '2026-11-16T04:01:00Z', {
+    start: '2026-11-15T10:00:00Z', end: '2026-11-16T10:00:00Z'
+  }))
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')).toHaveLength(1)
+  expect(tickets()).toHaveLength(2)
+})
+it('keeps a relevant type watched after an ignore without creating a daily review', async () => {
+  const { h, store, goal, event } = await setup(true)
+  const window = { start: '2026-11-15T10:00:00Z', end: '2026-11-16T10:00:00Z' }
+  event('rest_day', summaries(320, 'sleep', '2026-11-16T04:00:00Z', window))
+  const groups = () => h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')
+  await h.runtime.pump()
+  await vi.waitFor(() => expect(groups()).toHaveLength(1))
+  const [candidate] = groups()[0]!.candidates as { trigger_id: string; eval_id: string }[]
+  const fields = { trigger_id: candidate!.trigger_id, eval_id: candidate!.eval_id }
+  expect(await h.route({ ...fields, kind: 'ignore', health_relevant_types: ['sleep'], reason: '训练目标关注睡眠，今天无训练' }))
+    .toMatchObject({ decision: 'ignore' })
+  await h.runtime.pump()
+  expect(store.health.state(goal.id)?.types).toEqual(['sleep'])
+  expect(store.health.reviewSchedule(goal.id)).toBeUndefined()
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
+  vi.setSystemTime(new Date('2026-11-16T04:01:00Z'))
+  event('rest_day_smaller_change', summaries(315, 'sleep', '2026-11-16T04:01:00Z', window))
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(groups()).toHaveLength(1)
+  vi.setSystemTime(new Date('2026-11-16T04:02:00Z'))
+  event('rest_day_meaningful_change', summaries(280, 'sleep', '2026-11-16T04:02:00Z', window))
+  await h.runtime.pump()
+  await vi.waitFor(() => expect(groups()).toHaveLength(2))
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
+})
+it('retries Router evaluation and refuses a reply from the expired attempt', async () => {
+  const { h, store, goal, event } = await setup(true)
+  event('health_router_timeout')
+  const groups = () => h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')
+  await h.runtime.pump()
+  await vi.waitFor(() => expect(groups()).toHaveLength(1))
+  const [original] = groups()[0]!.candidates as { trigger_id: string; eval_id: string }[]
+  const trigger = original!.trigger_id
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await h.runtime.idle()
+    const evaluation = h.runtime.engine.candidate(trigger)?.thread.evaluating
+    expect(evaluation?.delivered).toBeTruthy()
+    vi.setSystemTime(new Date(Date.parse(evaluation!.deadline) + 1000))
+    await h.runtime.pump()
+    if (attempt < 3) await vi.waitFor(() => expect(groups()).toHaveLength(attempt + 1))
+    if (attempt === 1) {
+      await expect(h.route({ kind: 'accept', trigger_id: trigger, eval_id: original!.eval_id,
+        health_relevant_types: ['steps'], reason: 'Late reply' })).rejects.toThrow('no longer current')
+    }
+  }
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(groups()).toHaveLength(3)
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
+  expect(store.health.pending()).toHaveLength(0)
+  expect(store.health.state(goal.id)).toBeUndefined()
+})
+it('routes the newer observation when an earlier candidate is still waiting', async () => {
+  const { h, store, event } = await setup(true)
+  event('routing_older', summaries(1000))
+  const groups = () => h.relays(h.runtime.masterId).filter(item => item.kind === 'health_candidates')
+  await h.runtime.pump()
+  await vi.waitFor(() => expect(groups()).toHaveLength(1))
+  const older = (groups()[0]!.candidates as { trigger_id: string; eval_id: string }[])[0]!
+  vi.setSystemTime(new Date('2026-11-16T04:01:00Z'))
+  event('routing_newer', summaries(2000, 'steps', '2026-11-16T04:01:00Z'))
+  await expect(h.route({ trigger_id: older.trigger_id, eval_id: older.eval_id, kind: 'accept', health_relevant_types: ['steps'], reason: 'Older observation' }))
+    .rejects.toThrow('no longer current')
+  await h.runtime.pump()
+  await vi.waitFor(() => expect(groups()).toHaveLength(2))
+  const newer = (groups()[1]!.candidates as { trigger_id: string; eval_id: string; observations: { type: string; value: number }[] }[])[0]!
+  expect(newer.observations).toMatchObject([{ type: 'steps', value: 2000 }])
+  expect(newer.trigger_id).not.toBe(older.trigger_id)
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
+  expect(store.health.pending()).toHaveLength(1)
+})
 it.each(['all_then_missing','typed_then_missing'])('accumulates health reads without treating a missing type as a new observation (%s)',async mode=>{
  const {h,store,task,event,dispatch}=await setup()
  event('sleep_for_read_projection',summaries(420,'sleep','2026-11-16T04:00:00Z',{start:'2026-11-15T10:00:00Z',end:'2026-11-16T10:00:00Z'}))
@@ -396,8 +509,9 @@ it('splits one summary across two goals, allows read-only coordination, and cont
   event('two_goals')
   await h.runtime.pump()
   await h.runtime.idle()
-  const tickets = h.runtime.store.tickets.list().filter((t) => t.mandate.basis.via === 'health')
-  expect(tickets).toHaveLength(2)
+  const healthTickets = () => h.runtime.store.tickets.list().filter((t) => t.mandate.basis.via === 'health')
+  await vi.waitFor(() => expect(healthTickets()).toHaveLength(2), { timeout: 3000 })
+  const tickets = healthTickets()
   const first = tickets.find((t) => store.getWorkLink(t.id)?.goalId === goal.id)!,
     second = tickets.find((t) => t.id !== first.id)!
   for (const t of tickets) await vi.waitFor(() => expect(h.tools.has(`worker-${t.id}`)).toBe(true), { timeout: 10_000 })

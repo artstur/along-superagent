@@ -1,7 +1,7 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
+import { key, reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
   type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
@@ -61,6 +61,7 @@ export interface AssessorHost {
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
+  healthCandidates?(userId: string): { evalId: string; card: Record<string, unknown> }[]
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -93,8 +94,19 @@ export class MasterAssessor implements Assessor {
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
     // Start the evaluation deadline only after the main Session receives the candidate card, so a busy Session does not consume evaluation time.
-    host.effects.handle('assessment', async ({ triggerId }, evalId) => {
-      const candidate = this.host.engine.candidate(triggerId)
+    host.effects.handle('assessment', async (payload, evalId) => {
+      if ('healthUserId' in payload) {
+        const pending = this.host.healthCandidates?.(payload.healthUserId).sort((a, b) => a.evalId.localeCompare(b.evalId)) ?? []
+        for (let offset = 0; offset < pending.length; offset += 20) {
+          const group = pending.slice(offset, offset + 20)
+          await this.host.deliver(`health-candidates:${key(...group.map(item => item.evalId))}`, JSON.stringify({
+            kind: 'health_candidates', candidates: group.map(item => item.card)
+          }))
+          for (const item of group) this.host.engine.candidateDelivered(item.evalId)
+        }
+        return
+      }
+      const candidate = this.host.engine.candidate(payload.triggerId)
       if (candidate?.evalId !== evalId) return
       await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
       this.host.engine.candidateDelivered(evalId)
@@ -102,6 +114,8 @@ export class MasterAssessor implements Assessor {
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
   request(candidate: Candidate): void { this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) }
+  /** A single durable effect gathers a user's ready observation evaluations after the Engine pass. */
+  requestHealth(userId: string): void { this.host.effects.enqueue('assessment', `health:${userId}`, { healthUserId: userId }) }
   /** Whether `evalId` is still the active evaluation for `trigger`. */
   private live(evalId: string, trigger: Trigger): boolean { return this.host.engine.candidate(trigger.id)?.evalId === evalId }
   /** Drop an Eval's context and reads once it finishes; any running load for it discards its result. */

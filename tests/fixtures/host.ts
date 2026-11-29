@@ -36,6 +36,8 @@ export interface StartOptions {
   /** Production memory backend configuration; tests replace only external SDK I/O. */
   alongMemory?: Machine['alongMemory']
   alongMaintenanceTime?: Machine['alongMaintenanceTime']
+  /** Health Worker tests simulate Router admission by default; routing tests drive the real tool themselves. */
+  manualHealthRouting?: boolean
 }
 
 /** Build a Feishu mention trigger from Alice in `oc_team`, using the digits in `id` as the timestamp offset in seconds. */
@@ -222,7 +224,18 @@ export async function startRuntime(seed?: (store: Store) => void, options: Start
       claims.set(sessionId, () => { take(false, true) })
       const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
         inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
-        deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
+        const text = message.content.map(block => block.type === 'text' ? block.text : '').join('')
+        deliveries({ sessionId, mode, id: message.id, text })
+        if (!options.manualHealthRouting && text.startsWith('{"kind":"health_candidates"')) {
+          const { candidates } = JSON.parse(text) as { candidates: { trigger_id: string; eval_id: string; observations: { type: string }[] }[] }
+          void sessionTools.get('orchestrator_route')!.execute({
+            decisions: candidates.map(candidate => ({
+              kind: 'accept', trigger_id: candidate.trigger_id, eval_id: candidate.eval_id,
+              health_relevant_types: candidate.observations.map(row => row.type),
+              reason: 'Synthetic Router accepts the observation for this Worker fixture'
+            }))
+          }, { signal: new AbortController().signal })
+        }
         // A message wakes an idle agent: its turn starts at once, and DSH says so, and its first step takes what waits.
         const agent = agents.get(sessionId)!
         if (agent.status !== 'idle') return

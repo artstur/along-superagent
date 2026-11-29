@@ -201,13 +201,18 @@ export class Runtime extends Service implements SourceHost {
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate),
+        healthCandidates: userId => along?.healthFollowup.routingCandidates(userId) ?? [] })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => policyFor(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy,
-        assessor: { request: candidate => { if (!along?.maintenance.assess(candidate) && !along?.healthFollowup.assess(candidate)) assessor.request(candidate) },
-          release: id => assessor.release(id) }, executor,
+        assessor: { request: candidate => {
+          if (along?.maintenance.assess(candidate) || along?.healthFollowup.assess(candidate)) return
+          const userId = along?.healthFollowup.routingUser(candidate)
+          if (userId) assessor.requestHealth(userId)
+          else assessor.request(candidate)
+        }, release: id => assessor.release(id) }, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Along domain-event dispatch first (design §2.7.2): through the orchestrator store's afterCommit so a
           // rolled-back Engine transaction leaves no business row; the notice logic below ignores the ordering.

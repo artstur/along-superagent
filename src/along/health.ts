@@ -7,7 +7,7 @@ import { z } from 'zod'
 import type { Candidate, Policy } from '../core/index.ts'
 import type { Engine } from '../core/engine.ts'
 import { canRetry, latestAssignment } from '../core/index.ts'
-import type { Trigger } from '../core/model.ts'
+import type { Decision, Trigger } from '../core/model.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import type { AlongStore, HealthSummaryRow } from './store.ts'
@@ -59,10 +59,13 @@ export function healthTargetCrossed(
     (current.value - value) * (previous.value - value) <= 0
   )
 }
+function observationChanged(current: HealthSummaryRow, previous: HealthSummaryRow | undefined, metric: unknown): boolean {
+  return significantHealthChange(current, previous) || healthTargetCrossed(current, previous, metric)
+}
 interface HealthHost {
   store: AlongStore
-  repo: Pick<Store, 'tickets' | 'triggers' | 'threads'>
-  engine(): Pick<Engine, 'receive' | 'decide' | 'reevaluate' | 'retryTicket' | 'report'>
+  repo: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions'>
+  engine(): Pick<Engine, 'receive' | 'candidate' | 'decide' | 'reevaluate' | 'retryTicket' | 'report'>
   settings(): Settings
   paused(): boolean
   closing(): boolean
@@ -203,11 +206,118 @@ export class HealthFollowup {
       }
     }
   }
+  routingUser(candidate: Candidate): string | undefined {
+    const trigger = candidate.triggers[0]
+    if (candidate.triggers.length !== 1 || trigger?.meta.event_type !== 'along.health_summary_updated') return
+    return this.bound(trigger)?.userId
+  }
+  routingCandidates(userId: string): { evalId: string; card: Record<string, unknown> }[] {
+    const { repo, store } = this.host
+    return repo.threads.active().flatMap(thread => {
+      const evaluation = thread.evaluating
+      if (!evaluation?.primary || evaluation.delivered || evaluation.basis.via !== 'health' || evaluation.actor.id !== userId) return []
+      const trigger = repo.triggers.get(evaluation.primary)
+      if (trigger?.meta.event_type !== 'along.health_summary_updated') return []
+      const dispatch = this.bound(trigger)
+      if (!dispatch || dispatch.userId !== userId) return []
+      const goal = store.currentGoalRevision(dispatch.goalId)
+      const state = store.health.state(dispatch.goalId)
+      const prior = state?.inputVersion === dispatch.inputVersion ? state : undefined
+      const tasks = store.listTasks(userId, { goalId: dispatch.goalId, status: 'open' }, { limit: 8 })
+      return [{ evalId: evaluation.id, card: {
+        trigger_id: trigger.id, eval_id: evaluation.id,
+        goal: { title: (goal?.title ?? '').slice(0, 240), metric: goal?.metric, context: JSON.stringify(goal?.context)?.slice(0, 1200) },
+        open_tasks: tasks.items.map(task => ({
+          text: task.content.slice(0, 350),
+          scheduled_at: task.occurrence?.arrangement.scheduled_at ?? task.scheduledAt,
+          trigger_state: task.trigger?.state
+        })),
+        more_tasks: !!tasks.nextCursor,
+        watched_types: prior?.types ?? [],
+        observations: dispatch.snapshot.map(row => {
+          const previous = prior?.baseline.find(previous => previous.type === row.type)
+          return { type: row.type, unit: row.unit, value: row.value, availability: row.availability,
+            window_start: row.windowStart, window_end: row.windowEnd,
+            previous_value: previous?.availability === 'ok' ? previous.value : undefined,
+            changed: observationChanged(row, previous, goal?.metric) }
+        })
+      } }]
+    })
+  }
+  private routingCurrent(dispatch: HealthDispatch): boolean {
+    const store = this.host.store
+    const goal = store.getGoal(dispatch.userId, dispatch.goalId)
+    if (goal?.status !== 'active' || goal.domain === 'finance' || !this.current(dispatch)) return false
+    const state = store.health.state(dispatch.goalId)
+    const current = store.latestHealthSummaries(dispatch.userId)
+    const watched: readonly string[] = state?.inputVersion === dispatch.inputVersion
+      ? [...state.types, ...HEALTH_SUMMARY_TYPES.filter(type => !state.seenTypes.includes(type))]
+      : HEALTH_SUMMARY_TYPES
+    if (healthSnapshotSuperseded(current, [], watched, dispatch.snapshot)) return false
+    const metric = store.currentGoalRevision(dispatch.goalId)?.metric
+    return !current.some(row => watched.includes(row.type) && healthSummaryIsCurrent(row) &&
+      healthTargetCrossed(row, dispatch.snapshot.find(previous => previous.type === row.type), metric))
+  }
+  routeObservation(input: {
+    triggerId: string; evalId: string; kind: 'accept' | 'ignore'; reason: string; relevantTypes: string[]
+  }): Decision {
+    const { repo, store } = this.host, engine = this.host.engine()
+    const trigger = repo.triggers.get(input.triggerId)
+    const candidate = engine.candidate(input.triggerId)
+    const dispatch = trigger?.meta.event_type === 'along.health_summary_updated' ? this.bound(trigger) : undefined
+    if (!dispatch || candidate?.evalId !== input.evalId || this.routingUser(candidate) !== dispatch.userId ||
+      dispatch.result || this.host.paused() || this.host.closing() || !this.allowed(dispatch.userId) ||
+      !this.routingCurrent(dispatch)) {
+      throw new Error('Health candidate is no longer current')
+    }
+    const state = store.health.state(dispatch.goalId)
+    const prior = state?.inputVersion === dispatch.inputVersion ? state : undefined
+    const known = new Set([...dispatch.snapshot.map(row => row.type), ...prior?.types ?? []])
+    if (new Set(input.relevantTypes).size !== input.relevantTypes.length || input.relevantTypes.some(type => !known.has(type))) {
+      throw new Error('Health relevance must use distinct types from this candidate')
+    }
+    if (input.kind === 'accept') {
+      const metric = store.currentGoalRevision(dispatch.goalId)?.metric
+      const actionableChange = dispatch.snapshot.some(row => {
+        if (!input.relevantTypes.includes(row.type)) return false
+        const previous = prior?.baseline.find(previous => previous.type === row.type)
+        return observationChanged(row, previous, metric)
+      })
+      if (!actionableChange) throw new Error('Health follow-up requires a changed, relevant observation in the candidate')
+    }
+    const decision = engine.decide(input.triggerId, input.kind === 'accept' ? {
+      evalId: input.evalId, kind: 'accept', title: '健康变化跟进', name: 'health-followup',
+      scope: 'Evaluate this existing goal using the scoped health context and apply validated task changes only as warranted. Never change the goal.',
+      reason: { code: 'healthRouteAccepted', values: { text: input.reason } },
+      note: trigger!.text
+    } : {
+      evalId: input.evalId, kind: 'ignore',
+      reason: { code: 'healthRouteIgnored', values: { text: input.reason, types: JSON.stringify(input.relevantTypes) } }
+    })
+    this.settleObservation(dispatch, decision)
+    return decision
+  }
+  /** The committed Engine decision is authoritative. Reconcile it after a crash between the two stores. */
+  private settleObservation(dispatch: HealthDispatch, decision: Decision | undefined): boolean {
+    const store = this.host.store
+    const details = decision?.reason.find(reason => reason.code === 'healthRouteIgnored')?.values
+    if (decision?.kind === 'ignore' && details?.types && details.text) {
+      const types = JSON.parse(details.types) as string[]
+      const text = details.text
+      store.atomic(() => store.health.settleRouting(dispatch, 'router_ignored', types, text))
+      return true
+    }
+    if (decision?.kind === 'unavailable' && decision.reason.some(reason => reason.code === 'timeout')) {
+      store.atomic(() => store.health.settleRouting(dispatch, 'router_unavailable', [], 'Router assessment timed out'))
+      return true
+    }
+    return false
+  }
   assess(candidate: Candidate): boolean {
     if (candidate.triggers.length !== 1) return false
     const t = candidate.triggers[0]!,
       d = this.bound(t)
-    if (!d || d.result) return false
+    if (!d || d.result || t.meta.event_type === 'along.health_summary_updated') return false
     this.host.engine().decide(t.id, {
       evalId: candidate.evalId,
       kind: 'accept',
@@ -278,7 +388,18 @@ export class HealthFollowup {
     for (const d of store.health.pending()) {
       if (!this.allowed(d.userId)) continue
       if(!this.activation.capabilityAvailable(d))continue
-      const ticket = repo.tickets.list().find((t) => t.origin.triggerId === this.trigger(d).id)
+      const trigger = this.trigger(d)
+      const decisionId = repo.triggers.disposition(trigger.id)?.decisionId
+      if (trigger.meta.event_type === 'along.health_summary_updated' && decisionId &&
+        this.settleObservation(d, repo.decisions.get(decisionId))) continue
+      const ticket = repo.tickets.list().find((t) => t.origin.triggerId === trigger.id)
+      if (!ticket && trigger.meta.event_type === 'along.health_summary_updated' && !this.routingCurrent(d)) {
+        const engine = this.host.engine()
+        const evalId = engine.candidate(trigger.id)?.evalId
+        if (evalId) engine.decide(trigger.id, { evalId, kind: 'ignore', reason: 'Health candidate was superseded' })
+        store.atomic(() => store.health.settleRouting(d, 'router_unavailable', [], 'Health candidate was superseded'))
+        continue
+      }
       if(d.sourceReview?.capabilities.includes('trading_history')) {
         if(!d.sourceReview.legacyTasks.length&&sourceReviewHistoryAlreadyPlanned(store,d)) {
           store.health.retireSourceReview(d.eventId)
@@ -394,15 +515,7 @@ export class HealthFollowup {
             !summaries.some(
               (s) =>
                 watched.includes(s.type) &&
-                (significantHealthChange(
-                  s,
-                  state.baseline.find((b) => b.type === s.type)
-                ) ||
-                  healthTargetCrossed(
-                    s,
-                    state.baseline.find((b) => b.type === s.type),
-                    metric
-                  ))
+                observationChanged(s, state.baseline.find(b => b.type === s.type), metric)
             )
           )
           if(unchanged) {
