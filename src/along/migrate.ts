@@ -18,7 +18,7 @@ import { CALCULATION_EVIDENCE_DDL } from './calculation-evidence.ts'
 import { ISSUE_DDL } from './task-issue.ts'
 import { LINK_DDL } from './goal-event-link.ts'
 import { SUGGESTION_DDL } from './task-suggestion.ts'
-import { STEP_DAY_DDL } from './task-step-day.ts'
+import { SLEEP_NIGHT_DDL, STEP_DAY_DDL } from './task-health-day.ts'
 import { OCCURRENCE_DDL, WEEKLY_DDL } from './task-occurrence.ts'
 import { HEALTH_DAILY_DDL } from './health-daily.ts'
 import { GOAL_PROGRESS_DDL } from './goal-progress.ts'
@@ -41,6 +41,7 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
+  23: db => db.exec(SLEEP_NIGHT_DDL),
   22: db => db.exec(GOAL_PROGRESS_DDL),
   21: db => db.exec(STEP_DAY_DDL+SUGGESTION_DDL+LINK_DDL+ISSUE_DDL),
   20: db => db.exec(WEEKLY_DDL),
