@@ -17,7 +17,7 @@ export interface AlongIdentity { userId: string; deviceId: string }
 export interface AlongEventEnvelope {
   event_id: string; schema_version: string; event_type: string; kind?: string
   goal_id?: string; task_id?: string; occurred_at: string; timezone: string
-  message_id?: string; causation_id?: string; base_revision?: number; payload: Record<string, unknown>
+  message_id?: string; causation_id?: string; base_revision?: number; workspace_version?: number; payload: Record<string, unknown>
 }
 /** Persistent receive receipt (design §2.2); `received_seq` is the message seq when the event carried one. */
 export interface AlongEventReceipt {

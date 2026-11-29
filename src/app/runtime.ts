@@ -57,7 +57,7 @@ import { createAlongMemory, MemoryService } from '../along/memory/index.ts'
 import { packagePath } from '../infra/paths.ts'
 import { AlongStore, assertAlongDataIsolation } from '../along/store.ts'
 import { assertHandoffStartupAllowed } from '../along/handoff.ts'
-import { createWorkLink, type WorkLinkModule } from '../along/worklink.ts'
+import { ALONG_SOURCE, createWorkLink, type WorkLinkModule } from '../along/worklink.ts'
 import { HealthFollowup } from '../along/health.ts'
 import { researchWeb, researchCapability } from '../along/web-research.ts'
 import { AlongMaintenance } from '../along/maintenance.ts'
@@ -231,7 +231,22 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { along?.maintenance.tick(); along?.healthFollowup.tick(); engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => {
+        if (along) {
+          const workspace = along.service.alongStore
+          for (const ticket of store.tickets.open()) {
+            const actor = ticket.mandate.actor
+            if (actor.source !== ALONG_SOURCE) continue
+            const work = workspace.getWorkLink(ticket.id)
+            if (work && !workspace.isWorkspaceWorkCurrent(actor.id, work.eventId, work.goalId))
+              engine.stopTicket(ticket.id, 'workspace_reset')
+          }
+          along.maintenance.tick()
+          along.healthFollowup.tick()
+        }
+        engine.evaluateDue()
+        evals.set(evalsHealth(store))
+      }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
@@ -328,6 +343,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     return { get along() { return runtime.along?.service },
       ready: () => runtime.alongPumpStop !== undefined && runtime.alongSourceAvailable(),
+      requestPass: () => runtime.passes.request(),
       bridgeToken: runtime.along?.bridgeToken, settings: runtime.settings }
   }
   /**

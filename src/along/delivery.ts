@@ -104,6 +104,7 @@ export async function deliverDueDeliveries(store: AlongStore, deps: DeliveryDeps
   for (const row of rows) {
     // A Source can unload while a previous row is awaiting intake. Leave the remaining claims on their leases.
     if (deps.canDeliver?.() === false) break
+    if (store.getDelivery(row.triggerId)?.status === 'filtered') continue
     const at = isoTime(new Date().toISOString())
     try {
       const result = await deps.receive(triggerForDelivery(store, row))

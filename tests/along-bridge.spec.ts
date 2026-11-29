@@ -17,6 +17,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { alongSourceRequest, type AlongApiHost } from '../src/along/api.ts'
 import { AlongService, type AlongEventReceipt } from '../src/along/service.ts'
 import { AlongStore } from '../src/along/store.ts'
+import { createInbox } from '../src/along/inbox.ts'
+import { createChangeSetModule } from '../src/along/changeset.ts'
 
 const BRIDGE_TOKEN = 'a'.repeat(64)
 const USER_A = 'u_aaaa1111'
@@ -230,9 +232,55 @@ describe('event receipts map to the contract status codes', () => {
 })
 
 describe('reads, sync pull and ack', () => {
+  it('resets only the bound workspace and fences stale messages and work across restart', async () => {
+    const { host, store } = seededHost()
+    const realHost = { ...host, along: new AlongService(store, { inbox: createInbox(store), changeset: createChangeSetModule(store) }) }
+    const oldMessage = envelope({ event_id: 'old-chat' })
+    expect((await asA(realHost, 'POST', 'events', { body: oldMessage })).status).toBe(200)
+    const reset = { request_id: 'reset-1', workspace_version: 0 }
+    expect((await call(realHost, 'POST', 'workspace/reset', { user: USER_A, device: DEVICE_A, token: null, body: reset })).status).toBe(401)
+    expect((await asA(realHost, 'POST', 'workspace/reset', { body: { ...reset, user_id: USER_B } })).status).toBe(400)
+    const result = await asA(realHost, 'POST', 'workspace/reset', { body: reset })
+    expect(result).toMatchObject({ status: 200, body: { request_id: 'reset-1', workspace: { version: 1 } } })
+    expect(store.getGoal(USER_A, GOAL_A)?.status).toBe('archived')
+    expect(store.getTask(USER_A, TASK_A)).toMatchObject({ status: 'cancelled' })
+    expect(store.getGoal(USER_B, GOAL_B)?.status).toBe('active')
+    expect(store.getDelivery(`along:${USER_A}:old-chat`)?.status).toBe('filtered')
+    const sync = { user_id: USER_A, after_seq: '0', workspace_protocol: '1' }
+    expect(await asA(realHost, 'GET', 'sync', { query: { user_id: USER_A } })).toMatchObject({ status: 426 })
+    expect(await asA(realHost, 'GET', 'sync', { query: sync })).toMatchObject({ status: 200, body: { items: [], workspace: { version: 1 } } })
+    for (const body of [oldMessage, envelope({ event_id: 'offline-chat' }),
+      envelope({ event_id: 'old-root', workspace_version: 1, causation_id: 'old-chat' }),
+      envelope({ event_id: 'old-completion', workspace_version: 0, event_type: 'along.message', kind: 'task.completed',
+        goal_id: GOAL_A, task_id: TASK_A, payload: { event_type: 'along.message', kind: 'task.completed', task_id: TASK_A } })]) {
+      expect(await asA(realHost, 'POST', 'events', { body }))
+        .toMatchObject({ status: 400, body: { reason: 'workspace_version_changed' } })
+    }
+    expect(realHost.along.commitChangeSet({ idempotency_key: 'old-worker', base_revision: 0, input_version: 1,
+      reason: 'late result', ops: [{ op: 'goal.create', domain: 'custom', title: 'Old goal', metric: null, context: null }] },
+    { userId: USER_A, triggerEventId: 'old-chat' })).toMatchObject({ status: 'conflicted', reason: 'conflicted_input' })
+    expect((await asA(realHost, 'POST', 'events', { body: envelope({ event_id: 'new-chat', workspace_version: 1 }) })).status).toBe(200)
+    expect(realHost.along.commitChangeSet({ idempotency_key: 'new-worker', base_revision: 0, input_version: 1,
+      reason: 'new goal after reset', ops: [{ op: 'goal.create', domain: 'custom', title: '新目标', metric: null, context: null }] },
+    { userId: USER_A, triggerEventId: 'new-chat' })).toMatchObject({ status: 'applied' })
+    store.close()
+    const reopened = new AlongStore(join(directory, 'along.sqlite'))
+    const recovered = { ...host, along: new AlongService(reopened) }
+    try {
+      expect(await asA(recovered, 'POST', 'workspace/reset', { body: reset })).toEqual(result)
+      expect((await asA(recovered, 'POST', 'workspace/reset', { body: { ...reset, request_id: 'racing-device' } })).status).toBe(409)
+      expect(await asA(recovered, 'GET', 'sync', { query: sync }))
+        .toMatchObject({ status: 200, body: { workspace: { version: 1 } } })
+      expect(reopened.listGoals(USER_A, { limit: 10 }).items.filter(goal => goal.status === 'active'))
+        .toMatchObject([expect.objectContaining({ status: 'active' })])
+      expect(reopened.isCurrentChatInput(USER_A, 'new-chat')).toBe(true)
+    } finally { reopened.close() }
+  })
+
   it('serves the status probe, paged reads and goal detail', async () => {
     const { host } = seededHost()
-    expect(await asA(host, 'GET', 'goals/along-status-probe')).toEqual({ status: 200, body: { service: 'along-source', ready: true } })
+    expect(await asA(host, 'GET', 'goals/along-status-probe')).toEqual({ status: 200,
+      body: { service: 'along-source', ready: true, workspaceReset: 1, workspaceVersion: 0 } })
     const goals = await asA(host, 'GET', 'goals', { query: { user_id: USER_A } })
     expect(goals.status).toBe(200)
     expect(goals.body).toMatchObject({ items: [{ id: GOAL_A, userId: USER_A, domain: 'health' }] })
