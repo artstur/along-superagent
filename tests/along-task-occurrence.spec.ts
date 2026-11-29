@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach,beforeEach,it,expect,vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
 import { EventEnvelopeSchema } from '../src/along/envelope.ts'
+import { recommendation } from '../src/along/recommendation.ts'
+import { civilDayBounds } from '../src/along/task-schedule.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
 import type { ChangeSetOp } from '../src/along/changeset.ts'
@@ -85,7 +87,7 @@ it('reopens two independent schema-18 copies without inferring an activity clock
   const t=db.insertTask({...who,goalId,content:'预约课程',scheduledAt:'2026-11-28T01:00:00Z'})
   db.close()
   const original=join(dir,'along.sqlite'),raw=new DatabaseSync(original)
-  raw.exec("DROP TABLE task_occurrence; UPDATE meta SET value='18' WHERE key='schema_version'");raw.close()
+  raw.exec("DROP TABLE task_decision_context; DROP TABLE goal_event_link; DROP TABLE task_suggestion; DROP TABLE task_route_mandate; DROP TABLE task_step_day; DROP TABLE task_weekly_arrangement; DROP TABLE task_occurrence; UPDATE meta SET value='18' WHERE key='schema_version'");raw.close()
   for(const copy of ['a.sqlite','b.sqlite']){
     const path=join(dir,copy);copyFileSync(original,path)
     for(let i=0;i<2;i++){
@@ -195,4 +197,251 @@ it('can choose the weekday within an explicit once-per-week activity mandate',()
   chat('once_a_week','每周一次徒步，具体时间你安排。')
   expect(change('once_a_week',[{op:'task.create',content:'周末徒步',weekly_activity:{action:'徒步',evidence:'每周一次徒步'},
     arrangement,trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待反馈'}}]).status).toBe('applied')
+})
+
+it('evaluates daily steps from the matching civil window and revises history without changing today',()=>{
+  const text='每天走满 8,000 步'
+  chat('step_plan',text)
+  expect(change('step_plan',[{op:'task.create',content:'每日步数',daily_steps:{target:8000,evidence:text},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待健康汇总'}}])).toMatchObject({status:'applied'})
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,day=task.occurrence!,inbox=createInbox(db)
+  const read=(id:string,value:number|null,at:string)=>{
+    const event={schema_version:'1',event_id:id,event_type:'along.health_summary_updated',occurred_at:at,timezone:day.timezone,
+      payload:{event_type:'along.health_summary_updated',summaries:[{type:'steps',unit:'count',statistic:'sum',availability:value===null?'unavailable':'ok',
+        value,metric_version:at,summarizer_version:'along-health-v1',timezone:day.timezone,window:{start:day.arrangement.prepare_at,end:day.steps!.endAt}}]}}
+    expect(inbox.acceptEvent(event,who).status).toBe('accepted')
+    expect(inbox.acceptEvent(event,who).status).toBe('duplicate')
+  }
+  expect(day.steps).toMatchObject({target:8000})
+  expect(inbox.acceptEvent(action(task.id,day.id,1,'manual'),who).status).toBe('rejected')
+  read('noon',6000,new Date().toISOString())
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'pending',steps:{value:6000}})
+  const firstRead=db.getTask(who.userId,task.id)!.occurrence!
+  read('retry_other_device',6000,new Date().toISOString())
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({revision:firstRead.revision,actionEventId:firstRead.actionEventId})
+  vi.setSystemTime(new Date('2026-11-27T12:00Z'))
+  read('evening',8100,new Date().toISOString())
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:day.id,result:'completed'})
+  expect(db.listTasks(who.userId,{goalId,history:true}).items).toHaveLength(0)
+  vi.setSystemTime(new Date('2026-11-28T05:00Z'))
+  const today=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  expect(today.id).not.toBe(day.id)
+  read('closed_without_data',null,new Date().toISOString())
+  expect(db.occurrences.byId(who.userId,task.id,day.id)).toMatchObject({result:'completed',steps:{value:8100}})
+  read('full_day',6400,new Date().toISOString())
+  read('late_partial',8222,'2026-11-27T13:00:00Z')
+  db.close();db=new AlongStore(join(dir,'along.sqlite'))
+  expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:day.id,result:'missed',steps:{value:6400}})
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:today.id,result:'pending'})
+})
+
+it('corrects an exact historical action while retaining the next week and rejecting an old click',()=>{
+  const t=weekly(),o=t.occurrence!,inbox=createInbox(db)
+  const first=action(t.id,o.id,1,'skip_button','task.ignored')
+  expect(inbox.acceptEvent(first,who).status).toBe('accepted')
+  const undo={op:'task.occurrence_action' as const,task_id:t.id,base_revision:t.currentRevision,occurrence_id:o.id,
+    expected_revision:2,action:'undo' as const,original_event_id:'skip_button',evidence:'刚才误点忽略了'}
+  chat('undo_skip',undo.evidence)
+  expect(change('undo_skip',[undo]).status).toBe('applied')
+  expect(db.occurrences.byId(who.userId,t.id,o.id)).toMatchObject({result:'pending',revision:3})
+  expect(change('undo_skip',[undo])).toMatchObject({reused:true})
+  expect(inbox.acceptEvent({...first,event_id:'late_click'},who).status).toBe('rejected')
+  chat('skip_chat','这周不去了')
+  expect(change('skip_chat',[{...undo,original_event_id:undefined,expected_revision:3,action:'skip',evidence:'这周不去了'}]).status).toBe('applied')
+  expect(db.occurrences.byId(who.userId,t.id,o.id)).toMatchObject({result:'skipped',actionEventId:'skip_chat'})
+  expect(db.getTask(who.userId,t.id)?.occurrence?.id).toBe(t.additionalOccurrences![0]!.id)
+})
+
+it('schedules weekly reminder instances on their own clock and withdraws only the skipped instance',()=>{
+  const text='每周六徒步，每周六八点提醒我徒步'
+  chat('schedule',text)
+  const remind_at='2026-11-28T08:00:00+08:00'
+  expect(change('schedule',[{op:'task.create',content:'周六徒步',weekly_activity:{evidence:'每周六徒步',action:'徒步',
+    reminder:{state:'scheduled',source:'user',action:'徒步',explanation:'按指定时间提醒',evidence:'每周六八点提醒我徒步'}},
+    arrangement:{...arrangement,remind_at},trigger:{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待完成'}}]).status).toBe('applied')
+  const t=db.goalDetail(who.userId,goalId).tasks[0]!,o=t.occurrence!
+  expect(db.occurrences.dueReminders('2026-11-28T00:01:00.000Z')).toHaveLength(1)
+  expect(createInbox(db).acceptEvent(action(t.id,o.id,1,'skip','task.ignored'),who).status).toBe('accepted')
+  expect(db.occurrences.dueReminders('2026-11-28T00:01:00.000Z')).toHaveLength(0)
+  expect(db.occurrences.dueReminders('2026-12-05T00:01:00.000Z')).toHaveLength(1)
+})
+
+function research() {
+  const task=db.insertTask({...who,goalId,content:'查询路线'})
+  db.triggers.put(task,{actor:'agent',kind:'immediate',capability:'research'},db.inputVersion(goalId))
+  return task
+}
+function verified(title='湖边 B 线') {
+  const scope={userId:who.userId,goalId,ticketId:'synthetic_research'}
+  const source=db.research.save(scope,{title:'路线介绍',url:'https://example.org/route',purpose:'route',fetched:true,content:'开放步道有湖边段。'})
+  return recommendation(db.research,scope,{kind:'general',title:'路线选择',summary:'请选择路线',constraints:[],nextStep:'准备出发',
+    options:[{id:'lake',title,reason:'有开放步道',conditions:[],unknowns:[],checks:[],
+      facts:[{label:'路线',value:'湖边步道',evidence:[{sourceId:source.id,quote:'开放步道有湖边段'}]}]}]})
+}
+function choose(task:string,suggestion:string,version:number,id:string,accept=true) {
+  const kind=accept?'suggestion.accepted':'suggestion.ignored'
+  return {schema_version:'1',event_id:id,event_type:'along.message',kind,goal_id:goalId,task_id:task,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.message',kind,task_id:task,suggestion_id:suggestion,suggestion_version:version,...(accept?{option_id:'lake'}:{})}}
+}
+it('binds option decisions to verified versions, replays once, and reverses only the accepted route',()=>{
+  const task=plan(),o=task.occurrence!,auto=research(),inbox=createInbox(db)
+  const target={kind:'route' as const,task_id:task.id,occurrence_id:o.id,revision:o.revision}
+  const publish=(ev:string,title?:string)=>db.atomic(()=>db.suggestions.publish(db,who.userId,goalId,auto.id,ev,verified(title),target))
+  publish('verified1')
+  const query=()=>db.goalDetail(who.userId,goalId).suggestions!
+  const s=query()[0]!
+  expect(s.options).toMatchObject([{id:'lake',title:'湖边 B 线'}])
+  expect(inbox.acceptEvent(choose(auto.id,s.id,1,'ignore',false),who).status).toBe('accepted')
+  publish('verified2')
+  expect(query()).toEqual([])
+  publish('verified3','海边 C 线')
+  expect(query()[0]?.version).toBe(2)
+  expect(inbox.acceptEvent(choose(auto.id,s.id,1,'stale'),who).status).toBe('rejected')
+  const event=choose(auto.id,s.id,2,'choose_C')
+  expect(inbox.acceptEvent(event,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(event,who).status).toBe('duplicate')
+  expect(inbox.acceptEvent({...event,event_id:'double_click'},who).status).toBe('duplicate')
+  expect(db.getDelivery('along:u_test:double_click')).toBeUndefined()
+  db.close();db=new AlongStore(join(dir,'along.sqlite'))
+  expect(db.occurrences.byId(who.userId,task.id,o.id)).toMatchObject({revision:2,result:'pending',arrangement:{route:'海边 C 线'}})
+  chat('undo_choice','误点了刚才的路线建议，撤销')
+  expect(change('undo_choice',[{op:'suggestion.undo',suggestion_id:s.id,suggestion_version:2,original_event_id:'choose_C',evidence:'误点了刚才的路线建议'}]).status).toBe('applied')
+  expect(db.occurrences.byId(who.userId,task.id,o.id)?.arrangement.route).toBeUndefined()
+  expect(query()[0]).toMatchObject({id:s.id,version:3})
+  vi.setSystemTime(new Date(Date.parse(query()[0]!.expiresAt)+1))
+  expect(createInbox(db).acceptEvent(choose(auto.id,s.id,3,'expired'),who).status).toBe('rejected')
+  expect(query()).toHaveLength(0)
+})
+it('applies a delegated route, preserves an explicit route, and creates an extra activity only on acceptance',()=>{
+  chat('delegate','每周六徒步，每周帮我选路线，这次已选 A 线')
+  expect(change('delegate',[{op:'task.create',content:'徒步',route_delegation:'帮我选路线',weekly_activity:{evidence:'每周六徒步',action:'徒步'},
+    arrangement:{...arrangement,route:'已选 A 线'},trigger:{kind:'waiting',actor:'user',capability:'reminder',resume:'user_input',reason:'等待反馈'}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,first=task.occurrence!,second=task.additionalOccurrences![0]!,auto=research(),rec=verified()
+  for(const [i,o] of [first,second].entries()) db.atomic(()=>db.suggestions.publish(db,who.userId,goalId,auto.id,'run'+i,rec,{kind:'route',
+    task_id:task.id,occurrence_id:o.id,revision:o.revision}))
+  expect(db.occurrences.byId(who.userId,task.id,first.id)?.arrangement.route).toBe('已选 A 线')
+  expect(db.occurrences.byId(who.userId,task.id,second.id)).toMatchObject({result:'pending',arrangement:{route:'湖边 B 线'}})
+  const target={kind:'create' as const,timezone:'Asia/Shanghai',action_key:'tickets',arrangement:{...arrangement,title:'订票'}}
+  db.suggestions.publish(db,who.userId,goalId,auto.id,'followup_tickets',rec,target)
+  expect(db.listTasks(who.userId,{goalId}).items).toHaveLength(2)
+  const choice=db.goalDetail(who.userId,goalId).suggestions!.find(s=>'title' in s && s.title==='订票')!
+  expect(createInbox(db).acceptEvent(choose(auto.id,choice.id,1,'book'),who).status).toBe('accepted')
+  expect(createInbox(db).acceptEvent(choose(auto.id,choice.id,1,'book_again'),who).status).toBe('duplicate')
+  expect(db.listTasks(who.userId,{goalId}).items.filter(t=>t.content==='订票')).toHaveLength(1)
+})
+it('updates linked progress once and retracts it when the original event is corrected',()=>{
+  const t=weekly(),o=t.occurrence!,target='g_training',text='把周末徒步的这一次完成计入训练进度'
+  db.insertGoal({...who,goalId:target,domain:'custom'});db.appendGoalRevision({...who,goalId:target,title:'训练进度',status:'active'});db.ensureInputVersion(who.userId,target)
+  const inbox=createInbox(db)
+  expect(inbox.acceptEvent({event_id:'link_chat',schema_version:'1',goal_id:target,event_type:'along.user_message',occurred_at:new Date().toISOString(),
+    timezone:o.timezone,payload:{event_type:'along.user_message',text}},who).status).toBe('accepted')
+  expect(createChangeSetModule(db).commitChangeSet({idempotency_key:'link',goal_id:target,base_revision:1,input_version:db.inputVersion(target),reason:'关联进度',
+    ops:[{op:'goal.link_event',link:{evidence:text,source_task_id:t.id,source:{kind:'occurrence',id:o.id}}}]},{userId:who.userId,allowedGoalId:target,triggerEventId:'link_chat'}).status).toBe('applied')
+  vi.setSystemTime(new Date('2026-11-28T01:15Z'))
+  const completed=action(t.id,o.id,1,'completed')
+  expect(inbox.acceptEvent(completed,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(completed,who).status).toBe('duplicate')
+  expect(db.goalDetail(who.userId,target).linkedProgress).toEqual([expect.stringContaining('已完成')])
+  chat('undo_link','点错了完成，请撤销')
+  expect(change('undo_link',[{op:'task.occurrence_action',action:'undo',task_id:t.id,base_revision:t.currentRevision,
+    occurrence_id:o.id,expected_revision:2,original_event_id:'completed',evidence:'点错了完成'}]).status).toBe('applied')
+  expect(db.goalDetail(who.userId,target).linkedProgress).toEqual([])
+  expect(db.occurrences.byId(who.userId,t.id,t.additionalOccurrences![0]!.id)?.revision).toBe(1)
+})
+it('reports a failed fetch on the bound card, persists the actual reason and clears it on recovery',()=>{
+  const t=weekly(),o=t.occurrence!,auto=research(),now=new Date().toISOString(),scope={userId:who.userId,goalId,ticketId:'ticket'}
+  db.issues.bind(auto.id,o.id,'weather')
+  const request=db.research.claimRequest(scope,'fetch')!
+  db.research.finishRequest(scope,request,'WEB_FETCH_TIMEOUT')
+  db.issues.observe(db,who.userId,auto.id,'dispatch',scope.ticketId,now,'failed')
+  const detail=db.goalDetail(who.userId,goalId)
+  expect(detail.decisionIssues).toEqual([{occurrenceId:o.id,text:'天气待核实'}])
+  expect(detail.tasks.find(task=>task.id===auto.id)?.lastFailure?.reason).toBe('读取网页超时')
+  db.issues.recovered(db,who.userId,goalId,auto.id,now)
+  expect(db.goalDetail(who.userId,goalId).decisionIssues).toEqual([])
+  expect(db.taskExecution(who.userId,auto.id).failures).toEqual([{reason:'读取网页超时',at:now}])
+})
+it('uses local midnight over DST and keeps a one-day step target out of subsequent days',()=>{
+  const [start,end]=civilDayBounds('2026-11-01T06:30:00Z','America/New_York')
+  expect(Date.parse(end)-Date.parse(start)).toBe(25*3600000)
+  chat('today','今天走满 8000 步')
+  expect(change('today',[{op:'task.create',content:'今天的步数',daily_steps:{target:8000,evidence:'今天走满 8000 步',repeat:'once'},
+    trigger:{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待步数'}}]).status).toBe('applied')
+  const first=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  vi.setSystemTime(new Date('2026-12-01T03:00Z'))
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!
+  expect(task.additionalOccurrences).toBeUndefined()
+  expect(db.listTasks(who.userId,{goalId,history:true}).items.map(t=>t.occurrence?.id)).toEqual([first.id])
+})
+
+it('returns future display boundaries and includes active tasks outside the bounded history snapshot in notification inventory',()=>{
+  const planned=plan()
+  expect(db.displayClock(who.userId)).toMatchObject({nextBoundary:planned.occurrence!.arrangement.action_at})
+  for(let i=0;i<205;i++) db.insertTask({...who,goalId,content:'任务 '+i})
+  const inventory=db.notificationPlan(who.userId)
+  expect(inventory.complete).toBe(true)
+  expect(inventory.tasks).toHaveLength(206)
+  expect(inventory.tasks.some(item=>item.id===planned.id)).toBe(true)
+  expect(db.notificationPlan('another_user').tasks).toHaveLength(0)
+})
+it('reconciles the exact linked suggestion on ignore, restore, acceptance and expiry',()=>{
+  const t=plan(),o=t.occurrence!,auto=research(),target='g_second',inbox=createInbox(db)
+  db.suggestions.publish(db,who.userId,goalId,auto.id,'verified',verified(),{kind:'route',task_id:t.id,occurrence_id:o.id,revision:o.revision})
+  const s=db.goalDetail(who.userId,goalId).suggestions![0]!
+  db.insertGoal({...who,goalId:target,domain:'custom'});db.appendGoalRevision({...who,goalId:target,title:'训练',status:'active'});db.ensureInputVersion(who.userId,target)
+  const text='关联这次查询路线的建议'
+  expect(inbox.acceptEvent({schema_version:'1',goal_id:target,event_id:'link_s',event_type:'along.user_message',occurred_at:new Date().toISOString(),
+    timezone:o.timezone,payload:{event_type:'along.user_message',text}},who).status).toBe('accepted')
+  expect(db.links.authorize(db,who.userId,target,'link_s',{source_task_id:auto.id,source:{kind:'suggestion',id:s.id,version:1},evidence:text})).toBe(true)
+  const notes=()=>db.goalDetail(who.userId,target).linkedProgress
+  expect(notes()).toEqual(['查询路线 · 待选建议'])
+  expect(inbox.acceptEvent(choose(auto.id,s.id,1,'ignore_link',false),who).status).toBe('accepted')
+  expect(notes()).toEqual([])
+  chat('undo_linked_s','误点了忽略')
+  expect(change('undo_linked_s',[{op:'suggestion.undo',suggestion_id:s.id,suggestion_version:1,original_event_id:'ignore_link',evidence:'误点了忽略'}]).status).toBe('applied')
+  expect(notes()).toEqual(['查询路线 · 待选建议'])
+  expect(inbox.acceptEvent(choose(auto.id,s.id,2,'accept_link'),who).status).toBe('accepted')
+  expect(notes()).toEqual(['查询路线 · 建议已接受'])
+  chat('undo_accept','误点了接受')
+  expect(change('undo_accept',[{op:'suggestion.undo',suggestion_id:s.id,suggestion_version:2,original_event_id:'accept_link',evidence:'误点了接受'}]).status).toBe('applied')
+  expect(notes()).toEqual(['查询路线 · 待选建议'])
+  vi.setSystemTime(Date.parse(s.expiresAt)+1)
+  expect(notes()).toEqual([])
+})
+
+it('retries a failed linked move and reapplies it after undo without overwriting a later independent edit',()=>{
+  const t=plan(),o=t.occurrence!,goal='g_training',inbox=createInbox(db)
+  db.insertGoal({...who,goalId:goal,domain:'custom'});db.appendGoalRevision({...who,goalId:goal,title:'训练',status:'active'})
+  db.ensureInputVersion(who.userId,goal)
+  const dest=db.insertTask({...who,goalId:goal,content:'训练复盘'})
+  db.occurrences.planOnce(who.userId,dest.id,arrangement,o.timezone)
+  const item=db.getTask(who.userId,dest.id)!.occurrence!,text='把周六徒步完成联动训练复盘，改到 2026-11-29 09:00'
+  expect(inbox.acceptEvent({schema_version:'1',goal_id:goal,event_id:'authorize_move',event_type:'along.user_message',occurred_at:new Date().toISOString(),
+    timezone:o.timezone,payload:{event_type:'along.user_message',text}},who).status).toBe('accepted')
+  const link={source_task_id:t.id,source:{kind:'occurrence' as const,id:o.id},move:{task_id:dest.id,occurrence_id:item.id,revision:1,scheduled_at:'2026-11-29T01:00:00.000Z'},evidence:text}
+  expect(db.links.authorize(db,who.userId,goal,'authorize_move',{...link,move:{...link.move,scheduled_at:'2026-11-30T01:00:00.000Z'}})).toBe(false)
+  expect(db.links.authorize(db,who.userId,goal,'authorize_move',link)).toBe(true)
+  vi.setSystemTime(new Date('2026-11-28T01:05Z'))
+  expect(inbox.acceptEvent(action(t.id,o.id,1,'one_done'),who).status).toBe('accepted')
+  const spy=vi.spyOn(db.occurrences,'reschedule').mockImplementationOnce(()=>{throw Error('transient')})
+  expect(db.goalDetail(who.userId,goal).linkedProgress).toEqual([])
+  spy.mockRestore()
+  const moved=()=>db.goalDetail(who.userId,goal).tasks[0]!.occurrence!
+  expect(moved().arrangement.scheduled_at).toBe(link.move.scheduled_at)
+  function undo(event:string,original:string) {
+    chat(event,'误点了完成')
+    const src=db.getTask(who.userId,t.id)!
+    expect(change(event,[{op:'task.occurrence_action',task_id:t.id,base_revision:src.currentRevision,occurrence_id:o.id,
+      expected_revision:src.occurrence!.revision,action:'undo',original_event_id:original,evidence:'误点了完成'}]).status).toBe('applied')
+  }
+  undo('undo_one','one_done')
+  expect(moved().arrangement.scheduled_at).toBe(item.arrangement.scheduled_at)
+  expect(inbox.acceptEvent(action(t.id,o.id,3,'two_done'),who).status).toBe('accepted')
+  const second=moved()
+  expect(second.arrangement.scheduled_at).toBe(link.move.scheduled_at)
+  db.occurrences.reschedule(second,{...second.arrangement,title:'后来独立修改'},o.timezone)
+  db.links.enqueue(who.userId,dest.id)
+  expect(db.goalDetail(who.userId,goal).linkedProgress).toEqual(['关联安排已变更，请通过聊天确认改期。'])
+  undo('undo_two','two_done')
+  expect(moved().arrangement.title).toBe('后来独立修改')
 })

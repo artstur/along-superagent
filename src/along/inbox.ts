@@ -159,7 +159,16 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           return { status: 'rejected', event_id: envelope.event_id, reason: externalReason(existing.rejectReason ?? 'invalid_envelope') }
         }
         const action=feedback?.kind==='task.completed'||feedback?.kind==='task.ignored'
+        if (action && feedbackTask && store.occurrences.steps.has(feedbackTask.id)) return reject('task_completion_requires_data',envelope.event_id)
         let redundantAction=false
+        if (feedback?.kind==='suggestion.accepted' || feedback?.kind==='suggestion.ignored') {
+          if (!feedbackTask || feedback.task_id!==envelope.task_id || feedbackTask.goalId!==envelope.goal_id) return reject('suggestion_changed',envelope.event_id)
+          store.refreshOccurrenceDeadlines(identity.userId,receivedAt)
+          const result=store.suggestions.decide(store,identity.userId,feedbackTask.goalId,feedbackTask.id,feedback.suggestion_id!,feedback.suggestion_version!,
+            feedback.kind==='suggestion.accepted'?'accepted':'ignored',feedback.option_id,envelope.event_id,receivedAt)
+          if (result && result!=='duplicate') return reject(result,envelope.event_id)
+          redundantAction=result==='duplicate'
+        }
         let occurrence=feedbackTask?.occurrence
         if (action && (feedback?.occurrence_id || occurrence)) {
           if (!feedbackTask || !feedback.occurrence_id || feedbackTask.goalId!==envelope.goal_id ||
@@ -224,7 +233,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           // `message_id` with the original never collides (§2.2.6). The text falls back server-side so the
           // non-empty constraint always has a source.
           const text = feedback.note !== undefined && feedback.note.trim() !== '' ? feedback.note
-            : feedback.kind==='task.ignored' ? `${occurrence?.weekly?'已跳过':'已忽略'}本次安排：${occurrence?.arrangement.title??feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
+            : feedback.suggestion_id ? (feedback.kind==='suggestion.accepted'?'已接受建议':'已忽略建议') : feedback.kind==='task.ignored' ? `${occurrence?.weekly?'已跳过':'已忽略'}本次安排：${occurrence?.arrangement.title??feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
           const message = store.appendMessage({ userId: identity.userId, eventId: envelope.event_id,
             role: 'user', direction: 'inbound', audience:'background', text, occurredAt: envelope.occurred_at, timezone: envelope.timezone,
             messageId: envelope.message_id, causationId: envelope.causation_id,

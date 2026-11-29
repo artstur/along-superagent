@@ -15,6 +15,11 @@ function resolveCivil(target:number, civil:(instant:number)=>number):number {
   return candidates[0]!
 }
 
+export function civilDayBounds(at:string,zone:string):[string,string] {
+  const clock=civilClock(zone),dayStart=Math.floor(clock(Date.parse(at))/day)*day
+  return [new Date(resolveCivil(dayStart,clock)).toISOString(),new Date(resolveCivil(dayStart+day,clock)).toISOString()]
+}
+
 /** Shift each window from its original local clock, including across gaps and overlaps. */
 export function shiftCivilWeeks(original:string,zone:string,weeks:number):string {
   const at=Date.parse(original)

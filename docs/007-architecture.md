@@ -375,6 +375,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
+| `src/along/task-step-day.ts` | Persist per-day walking targets, collection evidence and the result for each local day. |
+| `src/along/task-suggestion.ts` | Version verified options and commit a scoped user decision with its occurrence effect. |
+| `src/along/task-issue.ts` | Keep dispatch failure receipts and project them onto the bound decision. |
+| `src/along/goal-event-link.ts` | Reconcile source facts against the receiving goal’s explicitly authorized dependency. |
 | `src/along/task-occurrence.ts` | One-off and untimed weekly activity windows, civil-time slot generation, rescheduling and per-occurrence outcomes |
 | `src/along/task-trigger.ts` | Registered task trigger definitions, generations and durable execution/completion occurrences |
 | `src/along/source-goal-review.ts` | First-ready metadata-only legacy goal continuation, immutable human fields, bounded new Agent work and persisted trigger postconditions |
@@ -716,6 +720,12 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 Not every plugin configuration key is volatile; `src/deployment.ts` marks which are. `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` and `alongMaintenanceTime` are volatile, so dsh-superagent reads each when it uses it and a change applies without a restart. `stateDir` remounts the plugin, and the Along startup fields `alongStateDir`, `alongMemory` and `alongBridgeTokenFile` are not volatile: the Runtime reads them at startup, so changing them needs a restart. The panel's Deployment settings and DeepSeek Harness's Plugin Manager edit them through DeepSeek Harness's configuration form; the host writes `cordis.patch.yml` and updates the values in place.
 
 A settings save that changes a Source field setup reads, such as an account's CLI, and any save while setup waits, restarts dsh-superagent. DeepSeek Harness's settings service does not serve the entry during that restart, so after its own restart dsh-superagent asks it to read the entry again, and an open form becomes editable again.
+
+## Along dynamic tasks
+
+Daily step targets use the civil day in the task’s time zone. The Agent stores the matching health summary and result per day. A late reading changes its original day. Manual completion and dismissal require an actionable, user-confirmed occurrence.
+
+A research proposal identifies an occurrence or a proposed task slot. Choosing an option commits its version and effect in the Inbox transaction. Chat corrections reference the original decision. Cross-goal dependencies use the receiving goal’s mandate and retry each derived change in a separate savepoint. The phone reconciles reminders from the complete inventory returned on the final sync page.
 
 ## Reviewing a change against real data
 
