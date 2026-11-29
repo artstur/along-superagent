@@ -39,6 +39,25 @@ function candidate(id: string, quote: string, extra: Partial<MemoryCandidate> = 
 const effective = () => store.memory.effective(USER)
 
 describe('long-term memory evidence and scope (BC-04-01..07/13)', () => {
+  it('keeps settled preferences while a reset invalidates old context and a late extraction', async () => {
+    const preference = message('工作日晚上八点后不要提醒我', GOAL)
+    response = () => ({ backendIds: ['sdk-node'], candidates: [candidate(preference.id, preference.text)] })
+    await service.runBatch(USER)
+    const oldChat = message('这个旧目标改成每天提醒')
+    let settle!: (result: ExtractionResult) => void
+    response = () => new Promise(resolve => { settle = resolve })
+    const extraction = service.runBatch(USER)
+    expect(settle).toBeTypeOf('function')
+    const saved = effective()
+    expect(store.resetWorkspace(USER, 'memory-reset', 0)).toMatchObject({ version: 1 })
+    settle({ backendIds: ['sdk-node'], candidates: [candidate(oldChat.id, oldChat.text, { topic: '旧目标' })] })
+    expect(await extraction).toMatchObject({ saved: 0 })
+    expect(await service.runBatch(USER)).toMatchObject({ status: 'idle' })
+    expect(service.context({ userId: USER }, [preference, oldChat])).toMatchObject({ messages: [], memories: saved })
+    expect(saved).toMatchObject([{ content: preference.text, sourceMessageIds: [preference.id] }])
+    expect(await service.search({ userId: USER }, '几点提醒')).toMatchObject({ memories: saved })
+  })
+
   it('promotes an explicit preference with original evidence and stable revision; retries are idle', async () => {
     const source = message()
     expect(await service.runBatch(USER)).toMatchObject({ processed: 1, saved: 1, status: 'done' })

@@ -130,7 +130,7 @@ export interface RunRecordRow {
 }
 
 export interface SyncItemInput {
-  userId: string; kind: 'goal_updated' | 'task_updated' | 'changeset_note' | 'message' | 'delivery_failed'
+  userId: string; kind: 'goal_updated' | 'task_updated' | 'changeset_note' | 'message' | 'delivery_failed' | 'workspace_reset'
   goalId?: string; taskId?: string; messageId?: string; changesetId?: string; payload: unknown
 }
 export interface SyncItem {
@@ -591,7 +591,7 @@ export class AlongStore {
   /** Checks the original input even if a worker re-reads a newer version number before committing. */
   isCurrentChatInput(userId: string, eventId: string, goalId?: string): boolean {
     const source = this.getMessage(userId, `msg:${userId}:${eventId}`)
-    if (!source || source.audience !== 'conversation' || source.role !== 'user') return false
+    if (!source || source.audience !== 'conversation' || source.role !== 'user' || source.seq <= this.workspace(userId).messageSeq) return false
     if (goalId !== undefined) {
       this.assertGoalOwner(userId,goalId)
       return !this.one(`SELECT 1 FROM message m JOIN message_goal_link l ON l.message_id=m.id AND l.goal_id=?
@@ -599,6 +599,58 @@ export class AlongStore {
     }
     return !this.conversationMessages(userId,eventId).some(message => message.audience === 'conversation' && message.direction === 'inbound' && message.role === 'user' && message.seq > source.seq)
   }
+  /** The last reset's immutable cutoff, shared by the inbox, memory and workspace projection. */
+  workspace(userId: string): { version: number; afterSeq: number; messageSeq: number } {
+    const row = this.one('SELECT value FROM meta WHERE key=?', `workspace_reset:${userId}`)
+    return row ? JSON.parse(String(row.value)) : { version: 0, afterSeq: 0, messageSeq: 0 }
+  }
+
+  /** Current chat work is proved by its persisted message, and background work by its active goal. */
+  isWorkspaceWorkCurrent(userId: string, eventId?: string, goalId?: string): boolean {
+    const workspace = this.workspace(userId)
+    if (workspace.version === 0) return true
+    const message = eventId && this.getMessage(userId, `msg:${userId}:${eventId}`)
+    if (message) return message.seq > workspace.messageSeq
+    return goalId !== undefined && this.getGoal(userId, goalId)?.status === 'active'
+  }
+
+  /** Resets an authenticated user's workspace and persists the retry receipt in the same transaction. */
+  resetWorkspace(userId: string, requestId: string, expectedVersion: number) {
+    return this.atomic(() => {
+      this.assertUser(userId)
+      const key = `workspace_reset_receipt:${userId}:${requestId}`
+      const previous = this.one('SELECT value FROM meta WHERE key=?', key)
+      const current = this.workspace(userId)
+      if (previous) {
+        const receipt = JSON.parse(String(previous.value)) as { version: number; afterSeq: number }
+        return receipt.version === expectedVersion + 1 ? receipt : undefined
+      }
+      if (current.version !== expectedVersion) return undefined
+      const originEventId = requestId
+      for (const row of this.all("SELECT id FROM user_task WHERE user_id=? AND status='open'", userId)) {
+        this.appendTaskRevision({ userId, taskId: this.text(row.id), status: 'cancelled', scheduledAt: null, originEventId })
+      }
+      for (const row of this.all("SELECT id FROM goal WHERE user_id=? AND status='active'", userId)) {
+        const goalId = this.text(row.id)
+        const revision = this.currentGoalRevision(goalId)
+        this.appendGoalRevision({ userId, goalId, title: revision?.title ?? '', metric: revision?.metric,
+          context: revision?.context, status: 'archived', originEventId })
+        this.raiseInputVersion(userId, goalId, originEventId)
+      }
+      this.run("UPDATE delivery SET status='filtered',last_error='workspace_reset' WHERE user_id=? AND status IN ('pending','failed')", userId)
+      this.run('DELETE FROM health_review_schedule WHERE user_id=?', userId)
+      this.memory.retirePending(userId, new Date().toISOString())
+      const messageSeq = Number(this.scalar('SELECT COALESCE(MAX(seq),0) FROM message WHERE user_id=?', userId))
+      // Reserve a new sync sequence even for an empty workspace, including native reminder reconciliation.
+      const version = current.version + 1
+      const afterSeq = this.appendSync({ userId, kind: 'workspace_reset', payload: { version } })
+      this.run('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', `workspace_reset:${userId}`, JSON.stringify({ version, afterSeq, messageSeq }))
+      const receipt = { version, afterSeq }
+      this.run('INSERT INTO meta(key,value) VALUES(?,?)', key, JSON.stringify(receipt))
+      return receipt
+    })
+  }
+
   /** Rebuilds a phone cache from durable rows; payloads expose business data only, never execution credentials. */
   workspaceSync(userId: string, afterSeq: number, limit: number, conversationVersion = 1): Page<SyncItem> {
     const page = this.syncPage(userId, afterSeq, limit)

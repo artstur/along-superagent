@@ -137,7 +137,7 @@ export function createRunRecord(deps: RunRecordDeps) {
    * so a replayed end writes nothing twice. */
   const writeExecutionNote = (input: RunRecordInput, reason: string): void => {
     const userId = input.userId
-    if (userId === undefined) return
+    if (userId === undefined || !store.isWorkspaceWorkCurrent(userId, input.triggerEventId, input.goalId)) return
     const { ticketId, assignmentId, goalId } = input
     const via=repo.tickets.get(ticketId)?.mandate.basis.via
     // Automatic reports may contain private source/health context. RunRecord is the private audit;

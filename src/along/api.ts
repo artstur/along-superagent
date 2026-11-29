@@ -34,6 +34,8 @@ export interface AlongApiHost {
   readonly along?: AlongService
   /** Reports whether the Runtime is accepting work into the Engine through the registered Along Source. */
   ready(): boolean
+  /** Ask Runtime to stop retired workspace tickets after the business transaction commits. */
+  requestPass?(): void
   /** Expected bridge token (the hex content of the 0600 token file); unset → every call is 401. */
   readonly bridgeToken?: string
   /** Settings facade; the paired user lands in `policy.sources.along.allowed` through `save('policy', …)`. */
@@ -129,6 +131,9 @@ function requireQueryUser(query: URLSearchParams, identity: AlongIdentity): void
 
 const PairingSchema = z.object({ user_id: z.string().regex(USER_ID_SHAPE), device_id: z.string().regex(DEVICE_ID_SHAPE) }).strict()
 const SyncAckSchema = z.object({ seqs: z.array(z.number().int().min(1)).min(1).max(ACK_MAX_SEQS) }).strict()
+const WorkspaceResetSchema = z.object({
+  request_id: z.string().regex(EVENT_ID_SHAPE), workspace_version: z.number().int().min(0),
+}).strict()
 
 /** Receipt-shaped rejection body; echoes a legal `event_id` so the phone can match its queued item (§2.2.7). */
 function rejectedReceipt(body: unknown, reason: string): AlongSourceResponse {
@@ -184,13 +189,22 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   // Match readiness before the goal-ID route. The listener and store may be up before the Source can take work.
   if (method === 'GET' && path === 'goals/along-status-probe') {
     if (!host.along || !host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
-    return ok({ service: 'along-source', ready: true })
+    return ok({ service: 'along-source', ready: true, workspaceReset: 1,
+      workspaceVersion: host.along.alongStore.workspace(identity.userId).version })
   }
   if (method === 'POST' && path === 'pairing') return registerPairing(host, identity, await body())
   if (method === 'POST' && path === 'events') return acceptEvent(host.along, identity, await body())
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
+  if (method === 'POST' && path === 'workspace/reset') {
+    if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
+    const input = WorkspaceResetSchema.parse(await body())
+    const receipt = store.resetWorkspace(identity.userId, input.request_id, input.workspace_version)
+    if (!receipt) throw new AlongApiError(409, 'workspace_version_changed')
+    host.requestPass?.()
+    return ok({ request_id: input.request_id, workspace: receipt })
+  }
   if (method === 'GET' && path === 'workspace-handoff/status') {
     if (query.has('user_id')) requireQueryUser(query, identity)
     if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
@@ -227,6 +241,11 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
     // 目标内筛选：历史任务入口按需翻页读更早的已完成任务，不放大每次同步的目标快照。
     const goalId = query.get('goal_id')
     if (goalId !== null && goalId !== '' && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(goalId)) throw new AlongApiError(400, 'invalid_param')
+    if (query.has('workspace_version')) {
+      if (intParam(query, 'workspace_version', -1) !== store.workspace(identity.userId).version)
+        throw new AlongApiError(409, 'workspace_version_changed')
+      if (!goalId || store.getGoal(identity.userId, goalId)?.status !== 'active') throw new AlongApiError(404, 'not_found')
+    }
     const filter: { status?: 'open' | 'done' | 'cancelled'; goalId?: string } = status === null ? {} : { status: status as 'open' | 'done' | 'cancelled' }
     if (goalId !== null && goalId !== '') filter.goalId = goalId
     const page = store.listTasks(identity.userId, filter, keysetCursor(query))
@@ -239,7 +258,11 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
     if (afterSeq < 0) throw new AlongApiError(400, 'invalid_param')
     const conversationVersion = query.get('conversation_version')
     if (conversationVersion !== null && conversationVersion !== '1') throw new AlongApiError(400, 'invalid_param')
-    return ok(store.workspaceSync(identity.userId, afterSeq, pageLimit(query, MAX_PAGE_LIMIT), conversationVersion === '1' ? 1 : 0))
+    const supportsReset = query.get('workspace_protocol') === '1'
+    const { version, afterSeq: floor } = store.workspace(identity.userId)
+    if (version > 0 && !supportsReset) throw new AlongApiError(426, 'workspace_upgrade_required')
+    const page = store.workspaceSync(identity.userId, Math.max(afterSeq, floor), pageLimit(query, MAX_PAGE_LIMIT), conversationVersion === '1' ? 1 : 0)
+    return ok(supportsReset ? { ...page, workspace: { version, afterSeq: floor } } : page)
   }
   if (method === 'POST' && path === 'sync/ack') {
     const input = SyncAckSchema.parse(await body())

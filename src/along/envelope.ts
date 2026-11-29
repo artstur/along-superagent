@@ -138,6 +138,7 @@ const EventEnvelopeObject = z.object({
   message_id: EVENT_ID_SCHEMA.optional(), // 关联对话与展示；不参与 message 主键（§2.2.6）
   causation_id: EVENT_ID_SCHEMA.optional(), // 关联原消息/前置事件（防循环）
   base_revision: z.number().int().min(0).optional(), // 提交时看到的业务版本（可空）
+  workspace_version: z.number().int().min(0).optional(),
   payload: PayloadSchema,
 }).strict()
 
@@ -182,7 +183,7 @@ export type EventReceipt = { status: 'accepted' | 'duplicate' | 'conflict' | 're
 
 /** Client-declared fields — the fixed hash coverage; server-bound identity headers and `received_at` are out. */
 const HASH_FIELDS = ['event_id', 'schema_version', 'event_type', 'kind', 'goal_id', 'task_id', 'occurred_at',
-  'timezone', 'message_id', 'causation_id', 'base_revision', 'payload'] as const
+  'timezone', 'message_id', 'causation_id', 'base_revision', 'workspace_version', 'payload'] as const
 
 /** Key order-insensitive JSON so the same envelope always serializes to the same bytes (mirrors the changeset
  * module's helper and the web port byte-for-byte; both ends' static vectors pin it). */
