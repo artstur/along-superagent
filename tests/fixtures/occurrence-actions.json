@@ -1,0 +1,143 @@
+[
+  {
+    "valid": true,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.completed",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.completed",
+        "task_id": "t_hike",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 2
+      }
+    }
+  },
+  {
+    "valid": true,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.ignored",
+        "task_id": "t_hike",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 2
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.ignored",
+        "task_id": "t_hike",
+        "occurrence_id": null,
+        "expected_revision": 2
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.completed",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.completed",
+        "task_id": "t_hike",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 0
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.feedback",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.feedback",
+        "task_id": "t_hike",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 2
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.ignored",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.ignored",
+        "task_id": "t_hike",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 2,
+        "note": "改变安排"
+      }
+    }
+  },
+  {
+    "valid": false,
+    "event": {
+      "event_type": "along.message",
+      "event_id": "evt_occ",
+      "goal_id": "g_hike",
+      "task_id": "t_hike",
+      "schema_version": "1",
+      "kind": "task.completed",
+      "occurred_at": "2026-11-28T10:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "payload": {
+        "event_type": "along.message",
+        "kind": "task.completed",
+        "task_id": "t_other",
+        "occurrence_id": "occ_hike",
+        "expected_revision": 2
+      }
+    }
+  }
+]

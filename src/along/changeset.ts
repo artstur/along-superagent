@@ -17,6 +17,7 @@
  * from `numberLikeTarget` — all ported from `along/web/goal-agent-core.mjs:76,124,153` and pinned by static
  * test vectors in `tests/along-changeset.spec.ts`. Layout is not part of the ChangeSet protocol (SD-7).
  */
+import { ARRANGEMENT } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
 import { z } from 'zod'
 import { healthSnapshotSuperseded, healthFactTypes } from './health-facts.ts'
@@ -90,10 +91,10 @@ export const ALONG_OPS_SCHEMA = z.array(z.discriminatedUnion('op', [
   z.object({ op: z.literal('goal.update'), fields: z.object({
     title: ALONG_TITLE_SCHEMA.optional(), metric: ALONG_METRIC_SCHEMA.optional(), context: ALONG_CONTEXT_SCHEMA.optional() }).strict() }).strict(),
   z.object({ op: z.literal('goal.archive') }).strict(),
-  z.object({ op: z.literal('task.create'), trigger:TASK_TRIGGER_SCHEMA.optional(), reminder_plan: PLAN.optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA, scheduled_at: ALONG_ISO_SCHEMA.optional(),
+  z.object({ op: z.literal('task.create'), arrangement:ARRANGEMENT.optional().describe('Single manual activity in the current user chat. Supply its own preparation, real activity and confirmation times; scheduled_at outside this object is the reminder.'), trigger:TASK_TRIGGER_SCHEMA.optional(), reminder_plan: PLAN.optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA, scheduled_at: ALONG_ISO_SCHEMA.optional(),
     task_client_id: ALONG_ID_SCHEMA.optional() }).strict(),
   z.object({ op: z.literal('task.update'), task_id: ALONG_ID_SCHEMA, base_revision: ALONG_BASE_REVISION_SCHEMA,
-    fields: z.object({ trigger:z.union([TASK_TRIGGER_SCHEMA,z.literal('keep')]).optional(), reminder_plan: z.union([PLAN,z.literal('keep')]).optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA.optional(), scheduled_at: ALONG_ISO_SCHEMA.nullable().optional(),
+    fields: z.object({ arrangement:ARRANGEMENT.optional(), trigger:z.union([TASK_TRIGGER_SCHEMA,z.literal('keep')]).optional(), reminder_plan: z.union([PLAN,z.literal('keep')]).optional(), repeat: z.enum(['once','daily','weekly']).optional(), content: ALONG_CONTENT_SCHEMA.optional(), scheduled_at: ALONG_ISO_SCHEMA.nullable().optional(),
       status: z.enum(['open', 'done', 'cancelled']).optional() }).strict() }).strict(),
   z.object({ op: z.literal('task.cancel'), task_id: ALONG_ID_SCHEMA, base_revision: ALONG_BASE_REVISION_SCHEMA }).strict(),
 ])).min(1)
@@ -379,6 +380,21 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       return refuse('invalid','task_trigger_required')
     if(fields.trigger==='keep'&&(!priorTrigger||reopening||fields.content!==undefined&&fields.content!==existing?.content))return refuse('invalid','cannot_keep_task_trigger')
     const trigger=fields.trigger==='keep'?priorTrigger?.definition:fields.trigger??priorTrigger?.definition
+    if (fields.arrangement || existing?.occurrence) {
+      if (trigger?.actor!=='user' || (fields.repeat && fields.repeat!=='once') || (existing && store.health.daily(existing.id)))
+        return refuse('invalid','single_manual_arrangement_required')
+      if (op.op==='task.update' && op.fields.status!==undefined)
+        return refuse('invalid','occurrence_result_requires_feedback')
+      if (fields.arrangement && (!message?.timezone || message.audience!=='conversation' || message.role!=='user' ||
+          store.findInboxEvent(scope.userId,message.eventId)?.eventType!=='along.user_message' ||
+          (goalId && !store.messageLinkedToGoal(message.id,goalId)) ||
+          existing && (existing.status!=='open' || existing.occurrence && !['pending','unconfirmed'].includes(existing.occurrence.result))))
+        return refuse('invalid','arrangement_requires_current_chat')
+      if (fields.arrangement) {
+        try { new Intl.DateTimeFormat('en',{timeZone:message!.timezone}) }
+        catch { return refuse('invalid','invalid_timezone') }
+      }
+    }
     if(trigger) {
       if(trigger.kind==='waiting'&&trigger.resume==='capability_available'&&!trigger.conditions?.length&&available?.(trigger.capability)===true)
         return refuse('invalid','waiting_trigger_requires_condition')
@@ -621,6 +637,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       else if (op.repeat === 'daily' && message) store.health.setDaily(task.id, {
         eventId: message.eventId, zone: message.timezone!, wallTime: op.scheduled_at! })
       if(op.trigger)store.triggers.put(store.assertTaskOwner(scope.userId,task.id),op.trigger,input.input_version)
+      if (op.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.arrangement,message!.timezone!)
       touchedTasks.push({ task_id: task.id, revision, status: 'open',
         ...(op.task_client_id !== undefined ? { task_client_id: op.task_client_id } : {}) })
     } else if (op.op === 'task.update') {
@@ -650,6 +667,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         store.triggers.put(task,d.actor==='agent'&&d.kind==='time'&&d.notify_before===undefined&&preserveNotice?{...d,notify_before:true}:d,input.input_version)
       }
       if(plan&&plan!=='keep'&&plan.state==='off'&&plan.reason==='opt_out')store.triggers.cancel(scope.userId,task.id)
+      if (op.fields.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.fields.arrangement,message!.timezone!)
       touchedTasks.push({ task_id: op.task_id, revision, status })
     } else if (op.op === 'task.cancel') {
       const revision = store.appendTaskRevision({ taskId: op.task_id, userId: scope.userId, status: 'cancelled',

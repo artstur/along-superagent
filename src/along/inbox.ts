@@ -158,6 +158,29 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           }
           return { status: 'rejected', event_id: envelope.event_id, reason: externalReason(existing.rejectReason ?? 'invalid_envelope') }
         }
+        const action=feedback?.kind==='task.completed'||feedback?.kind==='task.ignored'
+        let redundantAction=false
+        let occurrence=feedbackTask?.occurrence
+        if (action && (feedback?.occurrence_id || occurrence)) {
+          if (!occurrence || !feedbackTask || feedbackTask.goalId!==envelope.goal_id ||
+              occurrence.id!==feedback?.occurrence_id || store.getGoal(identity.userId,feedbackTask.goalId)?.status!=='active')
+            return reject('occurrence_scope_changed',envelope.event_id)
+          store.refreshOccurrenceDeadlines(identity.userId,receivedAt)
+          occurrence=store.occurrences.once(identity.userId,feedbackTask.id)!
+          redundantAction=occurrence.revision===feedback.expected_revision!+1 && (
+            feedback.kind==='task.completed' && occurrence.result==='completed' && feedbackTask.status==='done' ||
+            feedback.kind==='task.ignored' && occurrence.result==='ignored' && feedbackTask.status==='cancelled')
+          if (!redundantAction && (feedbackTask.status!=='open' || occurrence.revision!==feedback.expected_revision ||
+              feedbackTask.trigger?.actor!=='user')) return reject('occurrence_changed',envelope.event_id)
+          const a=occurrence.arrangement
+          const historical=occurrence.result==='unconfirmed' && feedback.kind==='task.completed'
+          if (!redundantAction && !historical && (occurrence.result!=='pending' || receivedAt<a.prepare_at ||
+              feedback.kind==='task.completed' && (receivedAt<a.action_at || a.action_until && receivedAt>=a.action_until)))
+            return reject('occurrence_action_closed',envelope.event_id)
+        }
+        if (feedback?.kind==='task.completed' && feedbackTask?.trigger?.actor==='agent') {
+          return reject('task_completion_requires_executor',envelope.event_id)
+        }
         if(feedback?.kind==='task.completed'&&feedbackTask?.status==='cancelled')return reject('task_cancelled',envelope.event_id)
 
         // e — business writes for the accepted branch; the user row is asserted first (pairing usually created
@@ -195,18 +218,26 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
             payload: { message_id: message.id, event_id: envelope.event_id, role: 'user', text: message.text } })
         } else if (envelope.payload.event_type === 'along.health_summary_updated') {
           saveHealthSummaries(store, identity.userId, envelope)
-        } else if (feedback !== undefined && feedbackTask !== undefined) {
+        } else if (feedback !== undefined && feedbackTask !== undefined && !redundantAction) {
           // Completion/feedback facts land their own message row keyed by the event id — sharing the client
           // `message_id` with the original never collides (§2.2.6). The text falls back server-side so the
           // non-empty constraint always has a source.
           const text = feedback.note !== undefined && feedback.note.trim() !== '' ? feedback.note
-            : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
+            : feedback.kind==='task.ignored' ? `已忽略本次安排：${feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
           const message = store.appendMessage({ userId: identity.userId, eventId: envelope.event_id,
             role: 'user', direction: 'inbound', audience:'background', text, occurredAt: envelope.occurred_at, timezone: envelope.timezone,
             messageId: envelope.message_id, causationId: envelope.causation_id,
             replyToMessageId: feedback.reply_to_message_id })
           receivedSeq = message.seq
-          if (feedback.kind === 'task.completed'&&feedbackTask.status!=='cancelled') {
+          if (occurrence && action) {
+            const completed=feedback.kind==='task.completed'
+            store.occurrences.settle(occurrence,completed?'completed':'ignored',envelope.event_id)
+            const status=completed?'done':'cancelled'
+            const revision=store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,status,
+              originEventId:envelope.event_id,...(completed?{completedFeedbackEventId:envelope.event_id}:{})})
+            store.appendSync({userId:identity.userId,goalId:feedbackTask.goalId,taskId:feedbackTask.id,kind:'task_updated',
+              payload:{task_id:feedbackTask.id,goal_id:feedbackTask.goalId,status,revision}})
+          } else if (feedback.kind === 'task.completed'&&feedbackTask.status!=='cancelled') {
             const mandate=store.health.daily(feedbackTask.id)
             if(mandate&&feedbackTask.status==='open') {
               let trigger=store.triggers.get(identity.userId,feedbackTask.id)
@@ -241,7 +272,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
 
         // f — queue for delivery with the stable Trigger id (§4.6; DSH dedupes on it), except the D15 kind:
         // authorization.changed is never delivered, so its row carries no trigger id at all.
-        const deliver = envelope.kind !== 'authorization.changed' && envelope.event_type !== 'along.health_summary_updated'
+        const deliver = !redundantAction && envelope.kind !== 'authorization.changed' && envelope.event_type !== 'along.health_summary_updated'
         const triggerId = deliver ? `along:${identity.userId}:${envelope.event_id}` : undefined
         if (deliver) store.enqueueDelivery(identity.userId, envelope.event_id, triggerId!)
 
@@ -251,7 +282,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           taskId: envelope.task_id, occurredAt: envelope.occurred_at, receivedAt, timezone: envelope.timezone,
           messageId: envelope.message_id, causationId: envelope.causation_id, baseRevision: envelope.base_revision,
           payload: envelope.payload, payloadHash: payloadHash(envelope), status: 'accepted', triggerId })
-        return { status: 'accepted', event_id: envelope.event_id, ...(receivedSeq !== undefined ? { received_seq: receivedSeq } : {}) }
+        return { status: redundantAction?'duplicate':'accepted', event_id: envelope.event_id, ...(receivedSeq !== undefined ? { received_seq: receivedSeq } : {}) }
       })
     },
   }
