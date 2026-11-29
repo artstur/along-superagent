@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { HEALTH_SUMMARY_TYPES } from './envelope.ts'
+import type { HEALTH_SUMMARY_TYPES } from './envelope.ts'
 import { civilDayBounds } from './task-schedule.ts'
 
 const measures = {
@@ -11,11 +11,11 @@ const measures = {
   resting_heart_rate: { name:'静息心率', unit:'bpm', display:'次/分', pattern:/静息心率|resting heart rate/i },
   wrist_temperature: { name:'手腕温度', unit:'degC', display:'°C', pattern:/手腕温度|腕温|wrist temperature/i },
   sleep: { name:'睡眠', unit:'min', display:'分钟', pattern:/睡眠|睡够|睡满|睡\d|sleep/i },
-} as const
+} as const satisfies Record<(typeof HEALTH_SUMMARY_TYPES)[number],{name:string;unit:string;display:string;pattern:RegExp}>
 export type HealthMetric = keyof typeof measures
 const isPoint = (metric: HealthMetric) => ['weight','resting_heart_rate','wrist_temperature'].includes(metric)
 export const HEALTH_RULE = z.object({
-  metric:z.enum(HEALTH_SUMMARY_TYPES), repeat:z.enum(['once','daily']),
+  metric:z.enum(Object.keys(measures) as HealthMetric[]), repeat:z.enum(['once','daily']),
   comparison:z.enum(['recorded','at_least','at_most']),
   target:z.number().finite().nonnegative().max(200000).optional(),
   evidence:z.string().trim().min(2).max(300),
