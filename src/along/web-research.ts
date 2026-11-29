@@ -1,7 +1,7 @@
 /** Public web research over the Harness seam. No credentials or raw transport errors enter model output. */
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, FiberState, Volatile } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { alongTool } from './tool.ts'
 import type { ResearchStore, ResearchScope } from './research-store.ts'
@@ -22,14 +22,14 @@ export function researchCapability(web:ResearchWeb|undefined):{configured:boolea
 }
 const PURPOSE=z.enum(['weather','alerts','access','route','general'])
 const messages:Record<string,string>={
- WEB_PROVIDER_CREDENTIAL_MISSING:'联网授权不可用，请在 Mac 上恢复已授权的搜索账户后重试。',
- WEB_PROVIDER_UNAVAILABLE:'联网服务暂不可用，请恢复 Mac 上的联网服务后重试。',
- WEB_PROVIDER_CONFIGURED_MISSING:'联网服务暂不可用，请恢复 Mac 上的联网服务后重试。',
- WEB_PROVIDER_MISCONFIGURED:'联网服务配置不可用，请在 Mac 上恢复已授权的 provider。',
+ WEB_PROVIDER_CREDENTIAL_MISSING:'联网授权不可用，请在 Along 服务上恢复已授权的搜索账户后重试。',
+ WEB_PROVIDER_UNAVAILABLE:'联网服务暂不可用，请恢复 Along 服务的联网设置后重试。',
+ WEB_PROVIDER_CONFIGURED_MISSING:'联网服务暂不可用，请恢复 Along 服务的联网设置后重试。',
+ WEB_PROVIDER_MISCONFIGURED:'联网服务配置不可用，请在 Along 服务上恢复已授权的检索服务。',
  RESEARCH_PUBLIC_URL_REQUIRED:'只可读取不含凭据的公共 HTTPS 来源。',
  RESEARCH_PUBLIC_DNS_REQUIRED:'该来源未解析为可访问的公共地址，请换一个官方来源。',
- RESEARCH_REMOTE_PROVIDER_REQUIRED:'当前未选择已授权的远端检索服务，请恢复 Mac 上的联网设置后重试。',
- RESEARCH_QUERY_PRIVACY_REQUIRED:'请先在 Mac 上关闭搜索附带原始对话后重试。',
+ RESEARCH_REMOTE_PROVIDER_REQUIRED:'当前未选择已授权的远端检索服务，请恢复 Along 服务的联网设置后重试。',
+ RESEARCH_QUERY_PRIVACY_REQUIRED:'请先在 Along 服务上关闭搜索附带原始对话后重试。',
  RESEARCH_LIMIT:'本次研究已达到请求上限，可在原目标发消息重新检索。',
  RESEARCH_TIMEOUT:'检索超时，可稍后在原目标继续。',
  WEB_ABORTED:'本次检索已取消，可在原目标继续。',
@@ -61,6 +61,22 @@ export async function assertPublicUrl(value:string,resolver=lookup):Promise<URL>
  if(!rows.length||rows.some(row=>!publicAddress(row.address)))throw new ResearchError('RESEARCH_PUBLIC_DNS_REQUIRED')
  return url
 }
+interface ResearchConfigEntry {
+ options:{id?:string;name?:string}
+ fiber?:{state:FiberState;effectiveConfig:unknown}
+}
+interface ResearchConfigLoader {entries():Iterable<ResearchConfigEntry>}
+
+// Cordis exposes the lifecycle enum as a compile-time declaration.
+const ACTIVE_FIBER: FiberState.ACTIVE = 2
+function activeWebSetting(entries:readonly ResearchConfigEntry[],id:'web'|'web-deepseek-api',key:string):unknown {
+ const entry=entries.find(row=>row.options.id===id&&row.options.name==='@deepseek-ai/dsh-'+id&&row.fiber?.state===ACTIVE_FIBER)
+ const config=entry?.fiber?.effectiveConfig as Record<string,unknown>|undefined
+ const field=config?.[key]
+ if(field&&typeof field==='object'&&typeof (field as Volatile<unknown>).get==='function')return (field as Volatile<unknown>).get()
+ return field
+}
+
 /** Public Host APIs only; 0.2.1 profiles without web continue to load with explicit unavailable results. */
 export function researchWeb(ctx:Context):ResearchWeb|undefined {
  const host=ctx as unknown as {get(name:string):unknown}
@@ -69,11 +85,15 @@ export function researchWeb(ctx:Context):ResearchWeb|undefined {
  return {search:(request,signal)=>web.search(request,signal),fetch:(request,signal)=>web.fetch(request,signal),
   assertProvider:kind=>{
    const settings=host.get('settings') as {describe(options:{redactSecrets:boolean}):{ns:string;value?:Record<string,unknown>}[]}|undefined
-   const expected=kind==='search'?'deepseek-search-api':'deepseek-fetch-api'
    const descriptors=settings?.describe({redactSecrets:true})
-   const value=descriptors?.find(d=>d.ns==='web')?.value
-   if(kind==='search'&&descriptors?.find(d=>d.ns==='web-deepseek-api')?.value?.sendOriginalQuestion!==false)throw new ResearchError('RESEARCH_QUERY_PRIVACY_REQUIRED')
-   if(value?.[kind+'Provider']!==expected)throw new ResearchError('RESEARCH_REMOTE_PROVIDER_REQUIRED')
+   const loader=descriptors?undefined:host.get('loader') as ResearchConfigLoader|undefined
+   const entries=typeof loader?.entries==='function'?[...loader.entries()]:undefined
+   const setting=(id:'web'|'web-deepseek-api',key:string)=>entries
+    ? activeWebSetting(entries,id,key)
+    : descriptors?.find(row=>row.ns===id)?.value?.[key]
+   if(kind==='search'&&setting('web-deepseek-api','sendOriginalQuestion')!==false)throw new ResearchError('RESEARCH_QUERY_PRIVACY_REQUIRED')
+   const expected=kind==='search'?'deepseek-search-api':'deepseek-fetch-api'
+   if(setting('web',kind+'Provider')!==expected)throw new ResearchError('RESEARCH_REMOTE_PROVIDER_REQUIRED')
   }}
 }
 /** A page’s explicit absolute publication date takes precedence over search-index date hints. */
@@ -93,7 +113,7 @@ function failure(error:unknown,aborted=false):{code:string;retryable:boolean;act
  const retryable=!aborted&&(code==='WEB_FETCH_TIMEOUT'||code==='RESEARCH_TIMEOUT'||status==='429'||status==='408'||status&&+status>=500)||aborted
  if(status==='401'||status==='403')code='WEB_PROVIDER_CREDENTIAL_MISSING'
  if(status==='402')code='RESEARCH_BALANCE_UNAVAILABLE'
- return {code,retryable:!!retryable,action:messages[code]??(status==='429'?'搜索服务限流，请稍后重试。':status==='402'?'当前联网额度不可用，请在 Mac 上检查原账户。':'来源暂时无法读取，请尝试其他官方来源或稍后重试。')}
+ return {code,retryable:!!retryable,action:messages[code]??(status==='429'?'搜索服务限流，请稍后重试。':status==='402'?'当前联网额度不可用，请检查 Along 服务的联网账户。':'来源暂时无法读取，请尝试其他官方来源或稍后重试。')}
 }
 async function bounded<T>(work:(signal:AbortSignal)=>Promise<T>,parent:AbortSignal):Promise<T>{
  if(parent.aborted)throw new ResearchError('WEB_ABORTED')
