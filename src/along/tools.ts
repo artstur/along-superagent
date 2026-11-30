@@ -152,12 +152,18 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     alongTool({name:'along_execution_capabilities',description:'Read currently installed execution capabilities and safe public-research configuration status before planning external recommendations. This is a local configuration check, not a network/authentication success or proof a source is connected. No user data or secrets are sent.',
       schema:z.object({}).strict(),execute:async()=>{scope();return {reminder:{installed:true},calculation:{installed:true},public_research:{installed:!!host.web?.(),...researchCapability(host.web?.())}}}}),
     ...(dueWork?[
-    alongTool({name:'along_source_read',description:'Request the authorized current summary for this host-dispatched Agent task. A pending/stale/unavailable result is a durable request: report state:progress with the concrete waiting reason and end this attempt for Host retry. There is no report state named waiting; do not invent data, finish the task or repeatedly poll. Host retries on the same occurrence; credentials never reach this tool. Only ready returns private scoped data; never send private values into public search.',
+    alongTool({name:'along_source_read',description:'Request the authorized current summary for this host-dispatched Agent task. A pending/stale/unavailable result is a durable request: report state:progress with the concrete waiting reason and end this turn while Host obtains the data. There is no report state named waiting; do not invent data, finish the task or repeatedly poll. Host resumes the same occurrence when ready; credentials never reach this tool. Only ready returns private scoped data; never send private values into public search.',
       schema:SourceReadInputSchema,execute:async(args)=>{
         scope()
         if(!host.healthFollowup)throw new Error('task execution unavailable')
         const bound=host.healthFollowup.sourceScope(ticketId)
-        const result=store.sources.createRead(bound,args)
+        const result=store.atomic(()=>{
+          const first=!store.sources.hasRead(bound,args.capability)
+          const read=store.sources.createRead(bound,args)
+          if(first&&read.state==='pending')store.appendSync({userId:bound.userId,goalId:bound.goalId,taskId:bound.taskId,
+            kind:'task_updated',payload:{task_id:bound.taskId}})
+          return read
+        })
         const observation=result.state==='ready'?host.memory?.sourceObservation(bound,result.request_id):undefined
         return observation?{...result,memory_observation:host.memory!.present(bound,[observation],ticketId,bound)[0]}:result
       }}),

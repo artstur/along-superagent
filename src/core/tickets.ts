@@ -399,6 +399,15 @@ export class Tickets extends EnginePart {
     this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
     return this.require(ticketId)
   }
+  /** Deliver an internal continuation once through the same persistent input queue as a note. */
+  noteOnce(ticketId:string, continuationKey:string, text:string):boolean {
+    const ticket=this.require(ticketId)
+    if(!liveTicket(ticket))return false
+    const id=key('input',ticketId,'continuation',continuationKey)
+    if(ticket.inputs.some(input=>input.id===id))return false
+    this.addInput(ticket,{id,kind:'note',text,at:this.now()})
+    return true
+  }
   /**
    * Subscribe an open ticket to a Thread its Executor found related, for context: see `Thread.context`.
    * @returns false when the ticket follows the Thread already.

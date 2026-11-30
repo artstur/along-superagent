@@ -830,8 +830,29 @@ export class AlongStore {
     })}
   }
 
+  private readonly refreshedExecutionHistoryUsers=new Set<string>()
+
+  /** Reproject old cached private-task histories through the ordinary sync stream, once per task. */
+  private refreshPrivateExecutionHistory(userId:string):void {
+    if(this.refreshedExecutionHistoryUsers.has(userId))return
+    this.atomic(()=>{
+      const tasks=this.all(`SELECT DISTINCT o.goal_id,o.task_id FROM sync_outbox o
+        JOIN user_task t ON t.id=o.task_id AND t.user_id=o.user_id AND t.goal_id=o.goal_id
+        WHERE o.user_id=? AND o.kind='task_updated' AND json_type(o.payload,'$.execution_failure')='object'
+        AND EXISTS(SELECT 1 FROM source_state_read r
+          WHERE r.user_id=o.user_id AND r.goal_id=o.goal_id AND r.task_id=o.task_id)
+        AND NOT EXISTS(SELECT 1 FROM sync_outbox previous
+          WHERE previous.user_id=o.user_id AND previous.goal_id=o.goal_id AND previous.task_id=o.task_id
+          AND previous.kind='task_updated' AND json_extract(previous.payload,'$.execution_history_refresh')=1)`,userId)
+      for(const row of tasks)this.appendSync({userId,goalId:String(row.goal_id),taskId:String(row.task_id),
+        kind:'task_updated',payload:{task_id:row.task_id,execution_history_refresh:1}})
+    })
+    this.refreshedExecutionHistoryUsers.add(userId)
+  }
+
   /** Rebuilds a phone cache from durable rows; payloads expose business data only, never execution credentials. */
   workspaceSync(userId: string, afterSeq: number, limit: number, conversationVersion = 1): Page<SyncItem> {
+    this.refreshPrivateExecutionHistory(userId)
     this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
     const page = this.syncPage(userId, afterSeq, limit)
     const goals=new Map<string,GoalDetail>()
@@ -861,6 +882,10 @@ export class AlongStore {
       }
       const snapshot=item.goalId ? {snapshot:goals.get(item.goalId)!} : {}
       const payload = { ...item.payload as Record<string,unknown> }
+      delete payload.execution_history_refresh
+      const failure=payload.execution_failure as {reason?:unknown;at?:unknown}|undefined
+      if(failure&&typeof failure.reason==='string'&&typeof failure.at==='string')
+        payload.execution_failure={reason:failure.reason,at:failure.at}
       if (item.kind==='task_updated' && item.taskId && typeof payload.occurrence_id==='string') {
         const occurrence=this.occurrences.byId(userId,item.taskId,payload.occurrence_id)
         const task=this.getTask(userId,item.taskId)
@@ -1023,7 +1048,7 @@ export class AlongStore {
           OR EXISTS (SELECT 1 FROM task_health_day h WHERE h.task_id=t.id AND h.end_at>?))`,userId,goalId,new Date().toISOString(),new Date().toISOString(),new Date().toISOString())
       for(const row of actionable) if(!seen.has(String(row.id))) recent.push(this.taskRow(row))
     }
-    return recent.map(task=>({...task,execution:taskExecution(this.db,userId,task)}))
+    return recent.map(task=>({...task,execution:taskExecution(this.db,this.sources,userId,task)}))
   }
   private readGoalDetail(userId:string,goalId:string):GoalDetail {
     return this.atomic(() => {
@@ -1078,7 +1103,7 @@ export class AlongStore {
   /** Product execution evidence, separate from worker assignment/run audit. */
   taskExecution(userId: string, taskId: string): TaskExecutionSummary {
     const task = this.assertTaskOwner(userId, taskId)
-    return taskExecution(this.db, userId, task)
+    return taskExecution(this.db, this.sources, userId, task)
   }
   /** Tasks newest first, optionally filtered by goal (ownership-checked) and status. */
   listTasks(userId: string, filter: TaskFilter = {}, cursor: PageCursor = { limit: 50 }): Page<TaskRow> {
