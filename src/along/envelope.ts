@@ -19,8 +19,11 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { isoTime, type Trigger } from '../core/index.ts'
+import { EVENT_ID_SCHEMA } from './event-contract.ts'
 import { ALONG_SOURCE } from './worklink.ts'
 import { HealthContextSchema } from './health-context.ts'
+
+export { EVENT_ID_SCHEMA, EVENT_ID_SHAPE } from './event-contract.ts'
 
 export const EVENT_SCHEMA_VERSION = '1'
 /** `along.goal.updated`/`along.goal.archived` are refused before parsing (client_goal_mutation, §2.2.1a0) —
@@ -35,10 +38,6 @@ export const MESSAGE_KINDS = ['task.completed', 'task.ignored', 'suggestion.acce
  */
 export const HEALTH_SUMMARY_TYPES = ['steps', 'workout', 'active_energy', 'weight', 'resting_heart_rate', 'wrist_temperature', 'sleep'] as const
 
-/** Client stable ids (`event_id`/`goal_id`/… §4.1); the inbox also tests raw bodies against this before a
- * rejected row can be anchored to an event id (§2.2.1a). */
-export const EVENT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/
-export const EVENT_ID_SCHEMA = z.string().regex(EVENT_ID_SHAPE)
 export const EVENT_ISO_SCHEMA = z.string().refine(value => Number.isFinite(Date.parse(value)))
 
 /** One health summary on the wire (001 §4.4): typed aggregate — never a raw HealthKit sample. `value` is the

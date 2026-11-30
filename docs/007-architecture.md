@@ -455,6 +455,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/changeset.ts` | Validated, versioned and idempotent automatic goal/task changes |
 | `src/along/delivery.ts` | Persistent inbox delivery pump and restart-safe retry |
 | `src/along/envelope.ts` | Strict Along event schemas and canonical payload hashing |
+| `src/along/event-contract.ts` | Shared event ID validation and the location event discriminator |
 | `src/along/inbox.ts` | Transactional acceptance, ownership, receipts and duplicate/conflict handling |
 | `src/along/runrecord.ts` | Deterministic registration of worker execution records and outbound notes |
 | `src/along/task-execution.ts` | Read-only product task execution projection from scoped research results and actual completion feedback, excluding development sources and worker retry counts |
