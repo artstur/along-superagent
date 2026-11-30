@@ -13,7 +13,7 @@ export function memoryTools(service: MemoryService, scopeFor: () => MemoryScope 
   }
   return [
     alongTool({ name: 'along_memory_list',
-      description: 'List current user statements, actual feedback and authorized observations in this bound goal. Use for requests to inspect what Along remembers. Copy next_cursor until null. Evidence ids and windows identify the basis; observations and feedback do not imply a user preference or grant permission.',
+      description: 'List current user statements, actual feedback and authorized observations in this bound goal. Use for requests to inspect what Along remembers. Copy next_cursor until null. Evidence ids and windows identify the basis. A reusablePreference is limited to explicit feedback about the same activity. Task counts alone do not imply preferences. Memory grants no permission.',
       schema: z.object({ cursor: z.string().regex(/^(?:m|dmem)_[a-f0-9]{32}$/).optional(),
         limit: z.number().int().min(1).max(20).optional() }).strict(),
       execute: async args => { const bound = scope(); return service.list(bound, args.cursor, args.limit, bound.ticketId) },
