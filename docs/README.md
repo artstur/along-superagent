@@ -9,6 +9,7 @@
 | 启动独立的本地开发环境 | [本地运行](../README.md#本地运行) |
 | 核对目标聊天与后台编排的可见性边界 | [聊天边界、兼容迁移与验收](along/011-conversation-boundary.md) |
 | 理解进程、Router / Worker 和长期记忆 | [长期记忆接线](along/006-memory-implementation.md)；进程与派工的运行快照见下方阶段记录 |
+| 修复存量的错误记忆 | [存量记忆修复](along/governed-memory-repair.md) |
 | 部署云端或迁移已有个人工作区 | [Along 部署手册](https://github.com/artstur/Along/blob/main/deploy/README.md)、[个人工作区冷交接契约](along/019-personal-cloud-handoff.md) |
 | 核对按目标推荐的数据源及健康变化的跟进 | [数据源推荐](along/011-goal-data-sources.md)、[健康数据汇总](along/022-health-context.md)、[主动健康编排与任务结果](along/024-proactive-health-and-results.md) |
 | 核对已实现范围和待验项 | [实施与验收](along/003-implementation.md) 第 1 节 |

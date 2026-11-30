@@ -409,6 +409,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
 | `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
+| `src/along/memory/repair.ts` | Read-only preparation and transactional revalidation of a selected legacy memory repair plan |
 | `src/along/memory/hy-client.ts` | Private persistent Python JSONL owner with explicit environment allow-list, timeout termination and restart |
 | `src/along/memory/tools.ts` | Runtime-registered host-bound memory list, search and forget tools |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
@@ -515,6 +516,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-store.spec.ts` | The Along business store: schema migration and durability guards, message causality by the server's order (BC-08-07), multi-goal links without copied bodies (BC-08-08), restart persistence and version primitives (BC-08-11), ownership answers without existence leaks, the directory isolation guard (BC-07-02), the delivery queue's lease, backoff and failure syncs, and the idempotent legacy import (BC-09-02) |
 | `tests/along-store-acceptance.spec.ts` | Independent acceptance re-verification of the Along store: cross-user seq isolation, tampered resends, cursor negatives and delayed links (BC-08-07), link authorization and no partial rows (BC-08-08), counter continuity and rejected rows across a real reopen (BC-08-11), isolation-guard boundary traps (BC-07-02), import numbering, reordered keys, changed and appended re-imports, and the global fixed-id boundary (BC-09-02), plus schema completeness and migration rollback |
 | `tests/along-memory.spec.ts` | Stage-D evidence, correction/conflict, scope, withdrawal/reopen, context filtering, failure recovery and schema-1 migration against real SQLite |
+| `tests/along-memory-repair.spec.ts` | Legacy question and topic-conflict repair, scoped evidence, startup safety and persisted replay receipts |
 | `tests/along-memory-transport.spec.ts` | Persistent private Python transport, process reuse, credential filtering, deadlines, restart and isolation |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |

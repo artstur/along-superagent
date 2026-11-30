@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { GOAL_DELETED_PREFIX } from '../schema.ts'
 import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus } from './model.ts'
+import { validateMemoryRepair } from './repair.ts'
 
 const hash = (value: string): string => createHash('sha256').update(value.normalize('NFKC').trim()).digest('hex')
 type Row = Record<string, SQLInputValue>
@@ -212,6 +213,21 @@ export class MemoryStore {
     const now = stamp()
     this.run('INSERT INTO memory_revision(memory_id,revision,content,status,created_at) VALUES(?,?,?,?,?)', id, memory.revision + 1, memory.content, status, now)
     this.run('UPDATE memory SET status=?,current_revision=current_revision+1,updated_at=? WHERE id=? AND user_id=?', status, now, id, userId)
+  }
+  /** Administrative repair shares this store's writer and records the exact reviewed plan once. */
+  applyRepair(input: unknown) {
+    return this.atomic(() => {
+      const { plan, receiptKey, appliedAt } = validateMemoryRepair(this.db, input)
+      if (appliedAt !== undefined) return { status: 'already_applied' as const, digest: plan.digest, changed: 0, appliedAt }
+      for (const change of plan.changes) {
+        this.setStatus(plan.request.userId, change.id, change.after)
+        if (change.fromTopic !== change.toTopic)
+          this.run('UPDATE memory_detail SET topic=? WHERE memory_id=?', change.toTopic, change.id)
+      }
+      const at = stamp()
+      this.run('INSERT INTO meta(key,value) VALUES(?,?)', receiptKey, at)
+      return { status: 'applied' as const, digest: plan.digest, changed: plan.changes.length, appliedAt: at }
+    })
   }
   /** A replay of retained evidence may refresh its index references only. */
   indexRetained(memory: GovernedMemory, backendIds: string[]): void {
