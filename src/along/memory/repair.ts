@@ -31,6 +31,7 @@ const planSchema = z.strictObject({
 type RepairRequest = z.infer<typeof requestSchema>
 type RepairChange = z.infer<typeof changeSchema>
 export type MemoryRepairPlan = z.infer<typeof planSchema>
+/** Fixed repair failure code suitable for operator output and startup logs. */
 export class MemoryRepairError extends Error {}
 
 function fail(code: string): never { throw new MemoryRepairError(code) }
