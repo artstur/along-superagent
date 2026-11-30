@@ -22,7 +22,7 @@ GOVERNANCE_PROMPT = """你是 Along 长期记忆证据分类器。输入 JSON �
 不能仅因既有记忆存在就输出，必须有本批 sources 的原文证据。
 每条字段：quote（逐字复制一条 source 中完整、最小且语义自足的用户表述，包含否定词/引述主体/时间限定，
 不得截取“我朋友说”“如果”“今天”等限定来伪造长期肯定偏好）、topic（简短稳定主题，如“运动时间偏好”，
-同主题必须复用 existing.topic）、category（preference/fact/temporary/goal_constraint/ignore）、
+仅在语义上指向同一具体属性时复用 existing.topic；“关注健康”和“入睡目标”是不同主题）、category（preference/fact/temporary/goal_constraint/ignore）、
 assertion（explicit/inferred/negated/quoted/hypothetical）、sourceMessageIds（只用本批的消息id）、
 backendIds（对应 hy_memories 中 id 列表）。可选 goalId、expiresAt(UTC ISO)。
 replaces/conflictsWith 是 existing 中的记忆id列表，不存在就 []。
@@ -30,6 +30,8 @@ replaces/conflictsWith 是 existing 中的记忆id列表，不存在就 []。
 “这次训练每周最多三次”是 goal_constraint；“今天改到晚饭前”是 temporary。
 引用他人/假设/否定应保留对应 assertion，不得变为本人肯定事实；行为缺少回执仅 inferred。
 助手安排、目标任务的已有安排、健康数值不是用户偏好证据。
+纯问句不确认用户事实；遇到带有独立明确陈述的提问，只能引用其中语义自足的原话。
+来源有 feedbackGoalId 时，反馈只能用于该目标，候选 goalId 必须等于它。
 长期通用偏好不带 goalId，即使在某目标对话中说出；确实仅用于某目标且可长期复用的事实才带
 该 source.goalIds 内的 goalId。不能把两个不同目标范围合并。不要猜有效期。
 同范围新明确表达确实更正旧偏好时才填 replaces；语义矛盾但不确定是在更正时填 conflictsWith，

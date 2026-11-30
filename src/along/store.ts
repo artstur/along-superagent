@@ -1295,6 +1295,31 @@ export class AlongStore {
     return latest
   }
 
+  /** A later authorization denial invalidates even a still-current observation window. */
+  healthMemorySourceAvailable(summary: HealthSummaryRow): boolean {
+    const latest = this.one(`SELECT availability FROM health_summary h WHERE h.user_id=? AND h.type=?
+      AND h.adapter='known' AND h.summarizer_version='along-health-v1'
+      ORDER BY h.received_at DESC, h.rowid DESC LIMIT 1`, summary.userId, summary.type)
+    return latest?.availability === 'ok' && !this.one(`SELECT 1 FROM health_summary
+      WHERE user_id=? AND type=? AND adapter='known' AND summarizer_version='along-health-v1'
+        AND availability='no_permission' AND julianday(metric_version)>=julianday(?) LIMIT 1`,
+    summary.userId, summary.type, summary.metricVersion)
+  }
+
+  /** Rank revisions within each actual night before checking availability. */
+  healthMemoryNights(userId: string, zone: string, start: string, end: string): HealthSummaryRow[] {
+    return this.all(`SELECT * FROM (
+      SELECT h.*, ROW_NUMBER() OVER (PARTITION BY julianday(h.window_start),julianday(h.window_end)
+        ORDER BY julianday(h.metric_version) DESC, h.received_at DESC, h.rowid DESC) AS rank
+      FROM health_summary h WHERE h.user_id=? AND h.type='sleep' AND h.timezone=?
+        AND h.adapter='known' AND h.summarizer_version='along-health-v1'
+        AND julianday(h.window_start)>=julianday(?) AND julianday(h.window_end)<=julianday(?)
+        AND NOT EXISTS(SELECT 1 FROM health_summary denied WHERE denied.user_id=h.user_id AND denied.type=h.type
+          AND denied.adapter='known' AND denied.summarizer_version='along-health-v1' AND denied.availability='no_permission'
+          AND julianday(denied.metric_version)>=julianday(h.metric_version))
+    ) WHERE rank=1 ORDER BY julianday(window_start) DESC LIMIT 14`, userId, zone, start, end).map(row => this.healthRow(row))
+  }
+
   // ---- event inbox (rows written by the inbox module's receive state machine) ---------------------------------------------
 
   /** Finds the stored Inbox row for `(user_id, event_id)` — the dedup/conflict/rejected-retry source (BC-08-02/03). */

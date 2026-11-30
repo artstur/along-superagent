@@ -65,17 +65,22 @@ function projectSleep(row:Row):ManualOccurrence {
     result:row.result==='missed'?'unconfirmed':row.result as ManualOccurrence['result'],
     sleep:{before,endAt,...(row.value===null?{}:{observedAt:new Date(Number(row.value)).toISOString()})}}
 }
-function sleepObservation(sample:Row, start:string, end:string, zone:string) {
-  if (!sample.context) return null
-  const context=JSON.parse(String(sample.context))
-  const onset=Date.parse(context.latestSleepStartAt),wake=Date.parse(context.latestWakeAt)
+export function verifiedSleepOnset(context: {
+  latestSleepStartAt?: string | null; latestWakeAt?: string | null
+  latestAsleepSegmentCount?: number; latestNightMinutes?: number | null
+}, value: unknown, version: string, start: string, end: string, zone: string) {
+  const onset=Date.parse(context.latestSleepStartAt ?? ''),wake=Date.parse(context.latestWakeAt ?? '')
   const midnight=Date.parse(civilMinutesAfter(start,zone,360))
   const morning=Date.parse(civilMinutesAfter(start,zone,720))
   const duration=(wake-onset)/60_000
-  return context.latestAsleepSegmentCount===1 && context.latestNightMinutes===JSON.parse(String(sample.value)) &&
+  return context.latestAsleepSegmentCount===1 && typeof context.latestNightMinutes==='number' && context.latestNightMinutes===value &&
     onset>=Date.parse(start) && onset<morning && wake>midnight && duration>=minimumOvernightMinutes &&
     Math.abs(duration-context.latestNightMinutes)<=1 &&
-    wake<=Math.min(Date.parse(end),Date.parse(String(sample.metric_version))) ? onset : null
+    wake<=Math.min(Date.parse(end),Date.parse(version)) ? onset : null
+}
+function sleepObservation(sample:Row, start:string, end:string, zone:string) {
+  if (!sample.context) return null
+  return verifiedSleepOnset(JSON.parse(String(sample.context)), JSON.parse(String(sample.value)), String(sample.metric_version), start, end, zone)
 }
 export function stepMandate(text:string,quote:string,target:number,cadence:'daily'|'once',content:string) {
   if (!text.includes(quote) || /徒步|登山|瑜伽|游泳|hiking|climbing/i.test(content) || /不超过|最多|上限|至多|less than|at most|不要|不用|不再|别|取消|如果|假设|例如|don't|do not|cancel|what if/i.test(text)) return false

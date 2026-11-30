@@ -31,6 +31,7 @@ import { TASK_TRIGGER_SCHEMA, type TaskCapability } from './task-trigger.ts'
 import { hasDailyMandate } from './task-schedule.ts'
 import { containsReportedProgress, ProgressText, type GoalProgressEvidence } from './goal-progress.ts'
 import { randomToken, type AlongStore, type ChangeSetRow, type ChangeSetSave, type GoalRevisionRow, type TaskRow } from './store.ts'
+import type { UsedMemoryEvidence } from './memory/model.ts'
 
 export type GoalDomain = 'health' | 'finance' | 'custom'
 
@@ -44,6 +45,7 @@ export interface CommitScope {
   triggerEventId?: string
   requireReminderPlan?: boolean
   requireTaskTrigger?: boolean
+  memoryEvidence?: UsedMemoryEvidence[]
 }
 
 /** Only applied / conflicted / invalid exist — no pending adoption (D3). Worker-facing fields per design §4.4. */
@@ -890,7 +892,8 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
   }
 
   store.updateChangeSet(changesetId, { goalId, appliedRevision: goalRevision,
-    result: { basis, goal_revision: goalRevision, tasks: touchedTasks } })
+    result: { basis, goal_revision: goalRevision, tasks: touchedTasks,
+      ...(scope.memoryEvidence?.length ? { memory_evidence: scope.memoryEvidence } : {}) } })
   return { status: 'applied', changeset_id: changesetId, goal_revision: goalRevision, reused: false }
 }
 

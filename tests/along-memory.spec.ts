@@ -9,6 +9,8 @@ import { MemoryService } from '../src/along/memory/service.ts'
 import { memoryTools } from '../src/along/memory/tools.ts'
 import type { ExtractionInput, ExtractionResult, MemoryBackend, MemoryCandidate } from '../src/along/memory/model.ts'
 import { MemoryBackendError } from '../src/along/memory/model.ts'
+import { createInbox } from '../src/along/inbox.ts'
+import { civilDayBounds } from '../src/along/task-schedule.ts'
 
 const USER = 'u_memory', OTHER = 'u_other', GOAL = 'g_memory', SECOND = 'g_second'
 let dir: string, path: string, store: AlongStore, service: MemoryService, backend: MemoryBackend
@@ -121,8 +123,10 @@ describe('long-term memory evidence and scope (BC-04-01..07/13)', () => {
     await service.runBatch(USER)
     expect(effective().map(item => item.content)).toEqual([newer.text])
     expect(store.memory.memories(USER).find(item => item.id === older.id)?.status).toBe('superseded')
-    message('以后也安排夜跑')
-    response = input => ({ backendIds: ['sdk-node'], candidates: input.sources.map(source => candidate(source.id, source.text)) })
+    message('以后只安排夜跑')
+    const morning = effective()[0]!
+    response = input => ({ backendIds: ['sdk-node'], candidates: input.sources.map(source =>
+      candidate(source.id, source.text, { conflictsWith: [morning.id] })) })
     await service.runBatch(USER)
     expect(effective()).toHaveLength(0)
     expect((await service.search({ userId: USER }, '运动')).needsClarification).toBe(true)
@@ -172,7 +176,10 @@ describe('long-term memory evidence and scope (BC-04-01..07/13)', () => {
     try {
       response = input => ({ backendIds: ['sdk-node'], candidates: input.sources.map(source => candidate(source.id, source.text, { expiresAt })) })
       message('以后安排早上运动'); await service.runBatch(USER)
-      message('以后也想晚上运动'); await service.runBatch(USER)
+      const older = effective()[0]!
+      response = input => ({ backendIds: ['sdk-node'], candidates: input.sources.map(source =>
+        candidate(source.id, source.text, { expiresAt, conflictsWith: [older.id] })) })
+      message('以后只想晚上运动'); await service.runBatch(USER)
       expect((await service.search({ userId: USER }, '运动时间')).needsClarification).toBe(true)
       let release!: (ids: string[]) => void
       vi.mocked(backend.search).mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
@@ -189,6 +196,99 @@ describe('long-term memory evidence and scope (BC-04-01..07/13)', () => {
       expect(store.memory.memories(USER).filter(item => item.status === 'conflict')).toHaveLength(2)
     } finally { clock.mockRestore() }
   })
+})
+
+it('keeps a broad-topic collision from invalidating a supported memory and rejects a question as a fact', async () => {
+  const first = message('我很关注我的健康')
+  response = () => ({ backendIds: ['sdk-node'], candidates: [candidate(first.id, first.text, { topic: '健康关注' })] })
+  await service.runBatch(USER)
+  const bedtime = message('以后想在晚上 11 点前睡')
+  const question = message('我最近睡得还好？')
+  response = () => ({ backendIds: ['sdk-node'], candidates: [
+    candidate(bedtime.id, bedtime.text, { topic: '健康关注' }),
+    candidate(question.id, question.text, { category: 'fact', topic: '睡眠状况' }),
+  ] })
+  await service.runBatch(USER)
+  expect(effective().map(item => item.content)).toEqual([first.text])
+  expect(store.memory.memories(USER)).toMatchObject([{ status: 'active' }, { status: 'candidate', content: bedtime.text }])
+})
+
+it('extracts only the accepted human note and keeps actions and withdrawal scoped to the original task', async () => {
+  const inbox = createInbox(store), task = store.insertTask({ userId: USER, goalId: GOAL, content: '完成训练' })
+  const identity = { userId: USER, deviceId: 'd_memory' }
+  const send = (eventId: string, kind: string, note?: string) => inbox.acceptEvent({
+    event_id: eventId, schema_version: '1', event_type: 'along.message', kind, task_id: task.id,
+    occurred_at: new Date().toISOString(), timezone: 'Asia/Shanghai',
+    payload: { event_type: 'along.message', kind, task_id: task.id, ...(note ? { note } : {}) },
+  }, identity)
+  const note = '以后这项训练不要太早提醒我'
+  expect(send('feedback_note', 'task.feedback', note)).toMatchObject({ status: 'accepted' })
+  expect(send('feedback_done', 'task.completed')).toMatchObject({ status: 'accepted' })
+  send('feedback_duplicate', 'task.completed')
+  response = input => {
+    expect(input.sources).toMatchObject([{ text: note, feedbackGoalId: GOAL }])
+    return { backendIds: ['sdk-node'], candidates: [candidate(input.sources[0]!.id, note, { goalId: GOAL })] }
+  }
+  expect(await service.runBatch(USER)).toMatchObject({ processed: 1, saved: 1 })
+  expect(service.list({ userId: USER }).items).toEqual([])
+  expect(service.list({ userId: USER, goalId: SECOND }).items).toEqual([])
+  const scope = { userId: USER, goalId: GOAL }
+  const view = service.list(scope, undefined, 1, 'current_ticket')
+  const entry = view.items[0]!
+  expect(entry).toMatchObject({ kind: 'feedback', sampleCount: 2, data: { counts: { 'task.feedback': 1, 'task.completed': 1 } } })
+  expect(service.list(scope, view.next_cursor!).items).toMatchObject([{ kind: 'statement', content: note }])
+  expect(service.verifyEvidence(scope, 'foreign_ticket', [entry.evidence_id!])).toBeUndefined()
+  expect(service.verifyEvidence(scope, 'current_ticket', [entry.evidence_id!])).toMatchObject([{ kind: 'feedback' }])
+  expect(service.forget(scope, entry.id)).toMatchObject({ withdrawnIds: [entry.id] })
+  expect(service.list(scope).items.map(item => item.kind)).toEqual(['statement'])
+  expect(service.verifyEvidence(scope, 'current_ticket', [entry.evidence_id!])).toBeUndefined()
+  expect(() => service.forget({ userId: USER, goalId: SECOND }, entry.id)).toThrow('not found')
+})
+
+it('derives movement and cross-midnight sleep through one reader with window deduplication and source denial', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z'), zone = 'Asia/Shanghai'
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  try {
+    const inbox = createInbox(store), identity = { userId: USER, deviceId: 'd_memory' }
+    function push(id: string, row: Record<string, unknown>) {
+      expect(inbox.acceptEvent({ event_id: id, schema_version: '1', event_type: 'along.health_summary_updated',
+        occurred_at: String(row.metric_version), timezone: zone,
+        payload: { event_type: 'along.health_summary_updated', summaries: [row] },
+      }, identity)).toMatchObject({ status: 'accepted' })
+    }
+    for (const [i, time] of ['15:40', '15:50', '16:10', '16:20', '16:30'].entries()) {
+      const from = new Date(Date.UTC(2026, 10, 25 + i, 12)).toISOString()
+      const [start, end] = civilDayBounds(from, zone, 18)
+      const onset = Date.parse(`2026-11-${25 + i}T${time}:00Z`)
+      const wake = new Date(onset + 7 * 3_600_000).toISOString()
+      const row = { type: 'sleep', metric_version: wake, availability: 'ok', summarizer_version: 'along-health-v1',
+        timezone: zone, unit: 'min', statistic: 'night_sum', value: 420, window: { start, end },
+        context: { windowDays: 7, daysWithData: 1, averageThroughAt: wake, latestWindowOpen: true,
+          latestNightMinutes: 420, latestSleepStartAt: new Date(onset).toISOString(), latestWakeAt: wake, latestAsleepSegmentCount: 1 } }
+      push(`sleep_${i}`, row)
+      if (i === 1) push('sleep_duplicate_window', row)
+    }
+    const [start, end] = civilDayBounds(new Date(now).toISOString(), zone)
+    const version = new Date(now).toISOString()
+    push('workout_record', { type: 'workout', metric_version: version, availability: 'ok', summarizer_version: 'along-health-v1',
+      timezone: zone, unit: 'min', statistic: 'sum', value: 42, window: { start, end },
+      context: { windowDays: 28, weekStartAt: start, todayMinutes: 42, todayCount: 1, yesterdayMinutes: 0,
+        latestWorkoutAt: version, patterns: [{ activity: 'cycling', weekday: 1, hour: 18, count: 3, recentCount: 2,
+          averageMinutes: 42, lastObservedAt: start }] } })
+    const scope = { userId: USER, goalId: GOAL }
+    expect(service.list(scope).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ attributeKey: 'health.sleep.onset', sampleCount: 5, data: expect.objectContaining({ localTime: '00:10' }) }),
+      expect.objectContaining({ attributeKey: 'health.workout.time', sampleCount: 3, data: expect.objectContaining({
+        groups: [expect.objectContaining({ activity: 'cycling', hour: 18 })],
+      }) }),
+    ]))
+    expect(service.list({ userId: OTHER }).items).toEqual([])
+    const evidence = service.list(scope, undefined, 10, 'health_ticket').items.find(item => item.attributeKey === 'health.sleep.onset')!
+    push('sleep_denied', { type: 'sleep', metric_version: version, availability: 'no_permission', summarizer_version: 'along-health-v1',
+      timezone: zone, unit: 'min', statistic: 'night_sum', window: { start, end } })
+    expect(service.list(scope).items.map(item => item.attributeKey)).toEqual(['health.workout.time'])
+    expect(service.verifyEvidence(scope, 'health_ticket', [evidence.evidence_id!])).toBeUndefined()
+  } finally { clock.mockRestore() }
 })
 
 describe('withdrawal and context (BC-04-08..11/14)', () => {
