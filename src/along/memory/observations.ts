@@ -6,6 +6,7 @@ import type { SourceReadView } from '../source-state.ts'
 import type { AlongStore, HealthSummaryRow } from '../store.ts'
 import { verifiedSleepOnset } from '../task-health-day.ts'
 import { civilDayBounds, civilMinutesAfter } from '../task-schedule.ts'
+import { activityFeedback, feedbackEvent } from './feedback-activity.ts'
 
 export interface DerivedMemory {
   id: string
@@ -76,17 +77,21 @@ function workout(goalId: string, summary: HealthSummaryRow, now: number): Derive
 
 function feedback(store: AlongStore, userId: string, goalId: string, now: number): DerivedMemory[] {
   const rows = store.memory.recentFeedback(userId, goalId, now)
+  const partial = rows.length > 100
+  const window = { start: new Date(now - 30 * day).toISOString(), end: new Date(now).toISOString() }
   const byTask = new Map<string, typeof rows>()
+  const eligible: typeof rows = []
   const seen = new Set<string>()
   for (const row of rows.slice(0, 100)) {
     const event = String(row.event_id), task = String(row.task_id)
-    if (seen.has(event)) continue
+    if (seen.has(event) || store.memory.derivedWithdrawn(userId, feedbackMemoryId(goalId, task), goalId)) continue
     seen.add(event)
+    eligible.push(row)
     const items = byTask.get(task) ?? []
     items.push(row)
     byTask.set(task, items)
   }
-  return [...byTask].map(([taskId, items]) => {
+  const tasks: DerivedMemory[] = [...byTask].map(([taskId, items]) => {
     const attributeKey = feedbackAttribute(taskId)
     const counts: Record<string, number> = {}
     for (const row of items) {
@@ -94,14 +99,10 @@ function feedback(store: AlongStore, userId: string, goalId: string, now: number
       counts[kind] = (counts[kind] ?? 0) + 1
     }
     return { id: feedbackMemoryId(goalId, taskId), kind: 'feedback', attributeKey, goalId, status: 'active',
-      sourceIds: items.map(row => String(row.event_id)), window: { start: new Date(now - 30 * day).toISOString(), end: new Date(now).toISOString() },
-      sampleCount: items.length, data: { taskId, counts, partial: rows.length > 100, recent: items.slice(0, 5).map(row => ({
-        eventId: row.event_id, kind: row.kind, at: row.occurred_at ?? row.received_at, revision: row.revision,
-        occurrenceId: row.occurrence_id, scheduledAt: row.scheduled_at, timezone: row.timezone,
-        suggestionId: row.suggestion_id, suggestionVersion: row.suggestion_version, optionId: row.option_id,
-        ...(typeof row.note === 'string' ? { note: row.note.slice(0, 500) } : {}),
-      })) } }
+      sourceIds: items.map(row => String(row.event_id)), window, sampleCount: items.length,
+      data: { taskId, counts, partial, recent: items.slice(0, 5).map(feedbackEvent) } }
   })
+  return [...activityFeedback(goalId, eligible, window, partial, id), ...tasks]
 }
 
 export function derivedMemories(store: AlongStore, userId: string, goalId: string, now: number): DerivedMemory[] {

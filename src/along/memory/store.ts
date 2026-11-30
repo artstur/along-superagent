@@ -64,7 +64,8 @@ export class MemoryStore {
     const rebuilding = workspaceCutoff > 0 && this.projectionPending(userId)
     const rows = this.rows(`SELECT m.*, CASE WHEN e.event_type='along.message' THEN ft.goal_id END AS feedback_goal
       FROM message m LEFT JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
-      LEFT JOIN user_task ft ON ft.id=e.task_id AND ft.user_id=m.user_id AND (e.goal_id IS NULL OR ft.goal_id=e.goal_id)
+      LEFT JOIN user_task ft ON ft.id=json_extract(e.payload,'$.task_id') AND ft.user_id=m.user_id
+        AND (e.task_id IS NULL OR ft.id=e.task_id) AND (e.goal_id IS NULL OR ft.goal_id=e.goal_id)
       WHERE m.user_id=? AND m.seq<=? AND m.role='user' AND m.direction='inbound'
       AND (m.seq > ? OR (? = 1 AND EXISTS(SELECT 1 FROM memory kept JOIN memory_detail d ON d.memory_id=kept.id, json_each(d.source_ids) evidence
         WHERE kept.user_id=m.user_id AND d.goal_id IS NULL AND kept.status='active' AND evidence.value=m.id
@@ -99,19 +100,32 @@ export class MemoryStore {
   }
   /** Feedback is read from accepted events joined to effective actions, not fabricated chat text. */
   recentFeedback(userId: string, goalId: string, now: number) {
-    return this.rows(`SELECT m.event_id, m.occurred_at, m.received_at, m.timezone, e.kind, e.task_id,
+    return this.rows(`SELECT m.event_id, m.occurred_at, m.received_at, COALESCE(o.timezone,m.timezone) AS timezone, e.kind, t.id AS task_id,
       COALESCE(o.id,legacy.id) AS occurrence_id,
       COALESCE(o.revision,legacy.task_revision,r.revision,e.base_revision) AS revision,
-      COALESCE(json_extract(o.arrangement,'$.scheduled_at'),legacy.due_at,r.scheduled_at) AS scheduled_at,
+      COALESCE(json_extract(o.arrangement,'$.scheduled_at'),legacy.due_at,r.scheduled_at,prior.scheduled_at,
+        CASE WHEN t.current_revision=0 THEN t.scheduled_at END) AS scheduled_at,
       s.id AS suggestion_id,s.version AS suggestion_version,s.option_id,
-      json_extract(e.payload,'$.note') AS note
+      CASE WHEN json_type(e.payload,'$.note')='text' AND json_extract(e.payload,'$.note')=m.text
+        AND length(trim(m.text))>0 THEN m.text END AS note,
+      COALESCE(r.content,trigger_revision.content,prior.content,CASE WHEN t.current_revision=0 THEN t.content END) AS activity_content,
+      (SELECT tr.origin_event_id FROM task_revision tr WHERE tr.task_id=t.id AND tr.user_id=m.user_id AND tr.goal_id=t.goal_id
+        ORDER BY tr.revision LIMIT 1) AS task_origin_event
       FROM message m JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
-      JOIN user_task t ON t.id=e.task_id AND t.user_id=m.user_id AND (e.goal_id IS NULL OR t.goal_id=e.goal_id)
+      JOIN user_task t ON t.id=json_extract(e.payload,'$.task_id') AND t.user_id=m.user_id
+        AND (e.task_id IS NULL OR t.id=e.task_id) AND (e.goal_id IS NULL OR t.goal_id=e.goal_id)
       LEFT JOIN task_occurrence o ON o.task_id=t.id AND o.evidence_event_id=m.event_id
       LEFT JOIN task_trigger_occurrence legacy ON legacy.task_id=t.id AND legacy.user_id=m.user_id AND legacy.completion_event_id=m.event_id
       LEFT JOIN task_suggestion s ON s.user_id=m.user_id AND s.task_id=t.id AND s.decision_event=m.event_id
         AND s.state IN ('accepted','ignored') AND s.corrected_by IS NULL
       LEFT JOIN task_revision r ON r.user_id=m.user_id AND r.task_id=t.id AND r.origin_event_id=m.event_id AND r.status IN ('done','cancelled')
+      LEFT JOIN task_revision trigger_revision ON trigger_revision.user_id=m.user_id AND trigger_revision.task_id=t.id
+        AND trigger_revision.goal_id=t.goal_id AND trigger_revision.revision=legacy.task_revision
+      LEFT JOIN task_revision prior ON prior.user_id=m.user_id AND prior.task_id=t.id AND prior.goal_id=t.goal_id
+        AND prior.revision=(SELECT MAX(tr.revision) FROM task_revision tr WHERE tr.task_id=t.id AND tr.user_id=m.user_id
+          AND tr.goal_id=t.goal_id AND tr.created_at<e.received_at)
+        AND NOT EXISTS(SELECT 1 FROM task_revision tr WHERE tr.task_id=t.id AND tr.user_id=m.user_id AND tr.goal_id=t.goal_id
+          AND tr.created_at=e.received_at AND tr.content<>prior.content)
       WHERE m.user_id=? AND t.goal_id=? AND m.seq>? AND m.role='user' AND m.direction='inbound'
         AND m.audience='background' AND e.status='accepted' AND e.event_type='along.message' AND m.received_at>=?
         AND NOT EXISTS(${deletedSource})
