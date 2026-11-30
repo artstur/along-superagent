@@ -54,6 +54,7 @@ import { createInbox } from '../along/inbox.ts'
 import { createRunRecord, type RunRecordModule } from '../along/runrecord.ts'
 import { AlongService } from '../along/service.ts'
 import { createAlongMemory, MemoryService } from '../along/memory/index.ts'
+import { MEMORY_REPAIR_PLAN_FILE, MemoryRepairError, readMemoryRepairFile } from '../along/memory/repair.ts'
 import { packagePath } from '../infra/paths.ts'
 import { AlongStore, assertAlongDataIsolation } from '../along/store.ts'
 import { assertHandoffStartupAllowed } from '../along/handoff.ts'
@@ -413,6 +414,15 @@ export class Runtime extends Service implements SourceHost {
     this.alongRelease = lockSync(alongStateDir, { stale: 30_000, onCompromised: alongCompromised })
     assertHandoffStartupAllowed(alongStateDir)
     const alongStore = this.alongStore = new AlongStore(join(alongStateDir, 'along.sqlite'))
+    try {
+      const plan = readMemoryRepairFile(join(alongStateDir, MEMORY_REPAIR_PLAN_FILE), true)
+      if (plan !== undefined) {
+        const receipt = alongStore.memory.applyRepair(plan)
+        this.ctx.logger.info('along-memory-repair: %s digest=%s changed=%d', receipt.status, receipt.digest, receipt.changed)
+      }
+    } catch (error) {
+      this.ctx.logger.warn('along-memory-repair: %s', error instanceof MemoryRepairError ? error.message : 'memory_repair_operation_failed')
+    }
     const memory = this.machine.alongMemory ? createAlongMemory(alongStore, { ...this.machine.alongMemory,
       script: packagePath('scripts', 'along-memory-service.py'), workerRoot: executionRoot(settings, this.machine.stateDir) })
       : new MemoryService(alongStore, {

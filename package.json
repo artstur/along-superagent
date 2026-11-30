@@ -29,6 +29,7 @@
     "prompts",
     "skills",
     "scripts/along-memory-service.py",
+    "scripts/along-memory-repair.mjs",
     "scripts/along-handoff.mjs"
   ],
   "dsh": {
