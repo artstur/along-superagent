@@ -31,7 +31,7 @@ pnpm check    # 类型检查、全部测试、构建
 
 依赖版本以 `package.json` 和锁文件为准；DSH 实际运行版本与兼容性验证见 [技术验证记录](docs/along/004-phase0-validation.md)。
 
-云端部署从 Along 的 [部署手册](https://github.com/artstur/Along/blob/main/deploy/README.md) 选拓扑；已有个人工作区迁云按[冷交接契约](docs/along/019-personal-cloud-handoff.md)执行，不用普通重新配对替代。
+云端部署与版本核验见 [Along 部署手册](https://github.com/artstur/along/blob/main/deploy/README.md)。iPhone 日常连接走[云端配对](https://github.com/artstur/along/blob/main/ios/README.md#在-iphone-上运行)。早期迁云的单写入者约束和离线工具保留在[冷交接归档](docs/along/019-personal-cloud-handoff.md)。
 
 ## 文档与代码导航
 

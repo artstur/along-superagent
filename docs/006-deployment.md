@@ -125,6 +125,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `alongMaintenanceTime` | no | Set `hourly` for each hour (Shanghai time on the cloud profile) or local `HH:mm` for daily checks (default `03:00`). Updates live and preserves overdue and running work. |
+| `alongMemory.backfillUsers` | no | Explicit list of paired account IDs for historical memory review. Defaults to an empty list. |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 

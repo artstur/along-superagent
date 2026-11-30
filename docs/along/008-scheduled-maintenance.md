@@ -16,6 +16,12 @@
 
 验收覆盖云端 profile 和配置校验、旧日程重排、跨小时和跨日边界、空批次、连续两个小时的积累及在途恢复。部署后回读 `maintenance_schedule`，并核对有新输入的到期批次及其 `processed`、`saved`。
 
+### 个人记忆文档与历史补录
+
+增量维护提交最后一页后记录文档待生成版本，整点没有增量时也会检查摘要变化。后台摘要失败后按独立退避续跑。文档调度沿用已配对账号和维护暂停边界。
+
+`alongMemory.backfillUsers` 默认空。启用指定账号后，后台按当前工作区从独立游标补录。移除配置中的账号会暂停补录，重新启用从原游标继续。核对 `along-memory-backfill` 的 `cursor`、`processed`、`saved`、`conflicts` 和 `along-memory-document` 的结果，在同账号读取文档确认生效。[状态与读取契约](006-memory-implementation.md#我的记忆文档)
+
 ### 可配置执行时间（2026-11-16）
 
 目标：在 DSH 的 `dsh-superagent` 插件配置里设置 `alongMaintenanceTime`，使用 Mac 本地时区的 24 小时 `HH:mm`，默认 `03:00`。复用 Settings → Deployment 与 Plugin Manager 共用的现有配置表单，在 Along 部署中增加一个执行时间字段；GitHub 部署不显示。复用现有 volatile 配置机制，保存后下一次周期检查生效，不新增手机入口或模式。
