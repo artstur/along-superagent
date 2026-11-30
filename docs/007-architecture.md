@@ -411,6 +411,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
 | `src/along/memory/hy-client.ts` | Private persistent Python JSONL owner with explicit environment allow-list, timeout termination and restart |
 | `src/along/memory/tools.ts` | Runtime-registered host-bound memory list, search and forget tools |
+| `src/along/memory/feedback-activity.ts` | Scoped activity comparison, receipt deduplication and reusable preferences corroborated by explicit feedback |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
@@ -548,6 +549,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-phaseA-verify.spec.ts` | Along phase-A contract and integration verification: phaseA-verify |
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
+| `tests/along-cross-task-feedback.spec.ts` | Feedback aggregation, source validation, withdrawal and actual Worker change evidence across comparable task IDs |
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
 | `tests/along-task-schedule.spec.ts` | Calendar gaps, overlaps, catch-up and one-off intent |
 | `tests/along-health-context.spec.ts` | Strict aggregate context, scalar compatibility, observation semantics and schema15 preservation |
