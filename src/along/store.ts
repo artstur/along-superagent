@@ -716,7 +716,7 @@ export class AlongStore {
         const task=this.assertTaskOwner(userId,String(row.task_id))
         this.appendSync({userId,goalId:task.goalId,taskId:task.id,kind:'task_updated',
           payload:{task_id:task.id,goal_id:task.goalId,status:task.status,revision:task.currentRevision,
-            ...(row.id?{occurrence_id:row.id}:{})}})
+            ...(row.id?{occurrence_id:row.id}:{}),...(row.legacy_event_id?{legacy_completion_event_id:row.legacy_event_id}:{})}})
       }
       this.links.reconcile(this,userId)
     })
@@ -728,7 +728,7 @@ export class AlongStore {
     const row=this.one(`WITH active AS (SELECT t.id FROM user_task t JOIN goal g ON g.id=t.goal_id
       WHERE t.user_id=? AND t.status='open' AND g.status='active'), boundaries(at) AS (
       SELECT j.value FROM task_occurrence o JOIN active ON active.id=o.task_id, json_each(o.arrangement) j
-        WHERE o.result='pending' AND j.key IN ('prepare_at','action_at','action_until','confirm_until')
+        WHERE o.result='pending' AND o.slot NOT LIKE 'retired:%' AND j.key IN ('prepare_at','action_at','action_until','confirm_until')
       UNION ALL SELECT d.end_at FROM task_step_day d JOIN active ON active.id=d.task_id
       UNION ALL SELECT n.end_at FROM task_sleep_night n JOIN active ON active.id=n.task_id
       UNION ALL SELECT n.start_at FROM task_sleep_night n JOIN active ON active.id=n.task_id
@@ -925,7 +925,7 @@ export class AlongStore {
     if (recent.length===MAX_PAGE) {
       const seen=new Set(recent.map(task=>task.id))
       const actionable=this.all(`SELECT t.* FROM user_task t WHERE t.user_id=? AND t.goal_id=? AND t.status='open'
-        AND (EXISTS (SELECT 1 FROM task_occurrence o WHERE o.task_id=t.id AND o.result='pending')
+        AND (EXISTS (SELECT 1 FROM task_occurrence o WHERE o.task_id=t.id AND o.result='pending' AND o.slot NOT LIKE 'retired:%')
           OR EXISTS (SELECT 1 FROM task_step_day d WHERE d.task_id=t.id AND d.end_at>?)
           OR EXISTS (SELECT 1 FROM task_sleep_night n WHERE n.task_id=t.id AND n.end_at>?)
           OR EXISTS (SELECT 1 FROM task_health_day h WHERE h.task_id=t.id AND h.end_at>?))`,userId,goalId,new Date().toISOString(),new Date().toISOString(),new Date().toISOString())

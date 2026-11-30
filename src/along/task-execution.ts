@@ -95,7 +95,12 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
   for(const row of all(`SELECT x.id,x.completion_event_id,x.completed_at,e.payload FROM task_trigger_occurrence x
     JOIN event_inbox e ON e.user_id=x.user_id AND e.event_id=x.completion_event_id
     WHERE x.user_id=? AND x.goal_id=? AND x.task_id=? AND e.status='accepted'
-      AND e.event_type='along.message' AND e.kind='task.completed' ORDER BY x.completed_at`,userId,task.goalId,task.id)) {
+      AND e.event_type='along.message' AND e.kind='task.completed'
+      AND NOT EXISTS (SELECT 1 FROM changeset c,json_each(c.ops) o
+        WHERE c.user_id=x.user_id AND c.goal_id=x.goal_id AND c.status='applied'
+        AND json_extract(o.value,'$.op')='task.occurrence_action' AND json_extract(o.value,'$.action')='undo'
+        AND json_extract(o.value,'$.task_id')=x.task_id AND json_extract(o.value,'$.original_event_id')=x.completion_event_id)
+    ORDER BY x.completed_at`,userId,task.goalId,task.id)) {
     const eventId=String(row.completion_event_id)
     if(development(eventId)||parsed(row.payload)?.task_id!==task.id)continue
     add('event:'+eventId,{kind:'completed',outcome:'completed',executedAt:String(row.completed_at),summary:'已收到本次任务完成反馈'})

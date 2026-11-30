@@ -42,6 +42,101 @@ function action(taskId:string,id:string,revision:number,eventId:string,kind='tas
     occurred_at:'2026-11-28T10:00:00+08:00',timezone:'Asia/Shanghai',
     payload:{event_type:'along.message',kind,task_id:taskId,occurrence_id:id,expected_revision:revision}}
 }
+function dailyReminder() {
+  const task=db.insertTask({...who,goalId,content:'拉伸\n保持十分钟',scheduledAt:'2026-11-27T09:45:00+08:00'})
+  db.health.savePlan(task.id,{state:'scheduled',source:'user',repeat:'daily',explanation:'每天九点四十五提醒'})
+  db.health.setDaily(task.id,{eventId:'reminder_mandate',zone:'Asia/Shanghai',wallTime:task.scheduledAt!})
+  db.triggers.put(task,{kind:'time',actor:'user',capability:'reminder'},db.inputVersion(goalId))
+  return task
+}
+it('archives the current manual reminder when completed and opens a different one at the next local midnight',()=>{
+  vi.setSystemTime(new Date('2026-11-27T01:00:00Z'))
+  const task=dailyReminder()
+  const current=()=>db.goalDetail(who.userId,goalId).tasks.find(t=>t.id===task.id)!
+  const today=current().occurrence
+  expect(today).toMatchObject({result:'pending',arrangement:{prepare_at:'2026-11-26T16:00:00.000Z',
+    remind_at:'2026-11-27T01:45:00.000Z'}})
+  const inbox=createInbox(db)
+  const complete=action(task.id,today!.id,today!.revision,'complete_today')
+  expect(inbox.acceptEvent(complete,who).status).toBe('accepted')
+  expect(inbox.acceptEvent({...complete,event_id:'second_device'},who).status).toBe('duplicate')
+  expect(db.taskExecution(who.userId,task.id).count).toBe(1)
+  expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:today!.id,result:'completed'})
+  expect(current()).toMatchObject({status:'open',occurrence:{result:'pending',arrangement:{prepare_at:'2026-11-27T16:00:00.000Z',
+    remind_at:'2026-11-28T01:45:00.000Z'}}})
+  expect(db.occurrences.dueReminders('2026-11-27T01:45:00.000Z')).toHaveLength(0)
+  const tomorrow=current().occurrence!
+  expect(tomorrow.id).not.toBe(today!.id)
+  expect(inbox.acceptEvent(action(task.id,tomorrow.id,tomorrow.revision,'too_early'),who).reason).toBe('occurrence_action_closed')
+  vi.setSystemTime(new Date('2026-11-27T16:00:00Z'))
+  expect(inbox.acceptEvent(action(task.id,tomorrow.id,tomorrow.revision,'complete_tomorrow'),who).status).toBe('accepted')
+  expect(db.taskExecution(who.userId,task.id).count).toBe(2)
+})
+it('recovers the exact legacy scheduled date, rejects a task-level tap and leaves tomorrow uncompleted',()=>{
+  vi.setSystemTime(new Date('2026-11-26T12:00:00Z'))
+  const task=dailyReminder(),plan=db.health.reminderPlan(task.id)!
+  db.health.savePlan(task.id,undefined)
+  const inbox=createInbox(db)
+  const legacy={schema_version:'1',event_id:'legacy_completed',event_type:'along.message',kind:'task.completed',goal_id:goalId,
+    task_id:task.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.message',kind:'task.completed',task_id:task.id}}
+  expect(inbox.acceptEvent(legacy,who).status).toBe('accepted')
+  db.health.savePlan(task.id,plan)
+  vi.setSystemTime(new Date('2026-11-27T06:00:00Z'))
+  expect(inbox.acceptEvent({...legacy,event_id:'stale_bare_event'},who)).toMatchObject({status:'rejected',reason:'occurrence_scope_changed'})
+  const history=db.listTasks(who.userId,{goalId,history:true}).items
+  expect(history).toHaveLength(1)
+  expect(history[0]?.occurrence).toMatchObject({actionEventId:'legacy_completed',result:'completed',
+    arrangement:{remind_at:'2026-11-27T01:45:00.000Z'}})
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'pending',arrangement:{remind_at:'2026-11-28T01:45:00.000Z'}})
+  expect(db.taskExecution(who.userId,task.id).count).toBe(1)
+  const mandate={eventId:'reminder_mandate',zone:'Asia/Shanghai',wallTime:task.scheduledAt!}
+  db.health.savePlan(task.id,{state:'scheduled',source:'user',repeat:'weekly',weekday:5,explanation:'改为每周五提醒'})
+  db.health.setDaily(task.id,{...mandate,weekday:5})
+  expect(db.listTasks(who.userId,{goalId,history:true}).items.map(t=>t.occurrence!.id)).toEqual([history[0]!.occurrence!.id])
+  db.health.savePlan(task.id,plan)
+  db.health.setDaily(task.id,mandate)
+  chat('undo_legacy','误点了完成，请撤销')
+  expect(change('undo_legacy',[{op:'task.occurrence_action',action:'undo',task_id:task.id,
+    base_revision:db.getTask(who.userId,task.id)!.currentRevision,occurrence_id:history[0]!.occurrence!.id,
+    expected_revision:history[0]!.occurrence!.revision,original_event_id:'legacy_completed',evidence:'误点了完成，请撤销'}]).status).toBe('applied')
+  expect(db.goalDetail(who.userId,goalId).tasks[0]!.occurrence).toMatchObject({id:history[0]!.occurrence!.id,result:'pending'})
+  expect(db.taskExecution(who.userId,task.id).count).toBe(0)
+})
+it('checks the recurring reminder prerequisite before accepting a completion, even before the first worker tick',()=>{
+  const prerequisite=db.insertTask({...who,goalId,content:'拿到拉伸训练计划'})
+  const task=dailyReminder()
+  db.triggers.put(task,{kind:'time',actor:'user',capability:'reminder',conditions:[{kind:'task_completed',task_id:prerequisite.id}]},db.inputVersion(goalId))
+  const occurrence=db.goalDetail(who.userId,goalId).tasks.find(t=>t.id===task.id)!.occurrence!,inbox=createInbox(db)
+  expect(inbox.acceptEvent(action(task.id,occurrence.id,occurrence.revision,'before_plan'),who)).toMatchObject({status:'rejected',reason:'occurrence_action_closed'})
+  const event={schema_version:'1',event_id:'got_plan',event_type:'along.message',kind:'task.completed',goal_id:goalId,
+    task_id:prerequisite.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.message',kind:'task.completed',task_id:prerequisite.id}}
+  expect(inbox.acceptEvent(event,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(action(task.id,occurrence.id,occurrence.revision,'after_plan'),who).status).toBe('accepted')
+})
+it('keeps a missed reminder in history and permits backfill without affecting the new day',()=>{
+  const task=dailyReminder()
+  const first=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  vi.setSystemTime(new Date('2026-11-27T16:00:00Z'))
+  const old=db.listTasks(who.userId,{goalId,history:true}).items[0]!.occurrence!
+  expect(old).toMatchObject({id:first.id,revision:first.revision+1,result:'unconfirmed'})
+  const current=db.getTask(who.userId,task.id)!.occurrence!
+  expect(createInbox(db).acceptEvent(action(task.id,old.id,old.revision,'backfill_reminder'),who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:current.id,revision:current.revision,result:'pending'})
+  expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:first.id,result:'completed'})
+})
+it('restores the same reminder after an undo even though the task-level clock has advanced',()=>{
+  const task=dailyReminder()
+  const first=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  expect(createInbox(db).acceptEvent(action(task.id,first.id,first.revision,'complete_in_error'),who).status).toBe('accepted')
+  chat('undo_reminder','误点了完成，请撤销')
+  const current=db.getTask(who.userId,task.id)!
+  expect(change('undo_reminder',[{op:'task.occurrence_action',action:'undo',task_id:task.id,base_revision:current.currentRevision,
+    occurrence_id:first.id,expected_revision:first.revision+1,original_event_id:'complete_in_error',evidence:'误点了完成，请撤销'}]).status).toBe('applied')
+  expect(db.goalDetail(who.userId,goalId).tasks[0]!.occurrence).toMatchObject({id:first.id,result:'pending'})
+  expect(db.taskExecution(who.userId,task.id).count).toBe(0)
+})
 it('binds rescheduling and completion to the displayed version, persists the receipt and writes one delivery',()=>{
   const t=plan(),o=t.occurrence!,inbox=createInbox(db)
   expect(inbox.acceptEvent(action(t.id,o.id,1,'early'),who).reason).toBe('occurrence_action_closed')

@@ -342,6 +342,7 @@ export class HealthFollowup {
     const now = new Date().toISOString()
     store.atomic(()=>{
       for (const user of new Set([...store.links.users(),...store.occurrences.dueUsers(now)])) store.refreshOccurrenceDeadlines(user,now)
+      this.activation.prepare(now);reconcileSourceGoalReviews(store)
       for (const row of store.occurrences.dueReminders(now)) {
         const userId=String(row.user_id),goalId=String(row.goal_id),taskId=String(row.task_id)
         if (!this.allowed(userId)) continue
@@ -349,12 +350,11 @@ export class HealthFollowup {
         store.appendSync({userId,goalId,taskId,kind:'task_updated',payload:{task_id:taskId,goal_id:goalId,occurrence_id:row.id,
           notification:{event_id:eventId,kind:'reminder_due',revision:row.revision,scheduled_at:row.due_at,occurrence_id:row.id}}})
       }
-      this.activation.prepare(now);reconcileSourceGoalReviews(store)
     })
     for (const { userId, goalId, due } of store.health.recentUnnotifiedTasks(now)) {
       if (!this.allowed(userId)) continue
       const task=store.getTask(userId,due.taskId)
-      if(!task||!this.activation.allowDue(task)||!this.activation.notifyBefore(task))continue
+      if(!task||task.occurrence?.reminderRepeat||!this.activation.allowDue(task)||!this.activation.notifyBefore(task))continue
       if(task.occurrence && (task.occurrence.result!=='pending' ||
           task.occurrence.arrangement.confirm_until && task.occurrence.arrangement.confirm_until<=now))continue
       store.atomic(() => {
