@@ -156,6 +156,19 @@ describe('personal schema-24 data continuity', () => {
     } finally { source.close() }
   })
 
+  it('moves a deleted goal with its receipt and keeps old snapshots hidden', () => {
+    const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
+    try {
+      const receipt = source.deleteGoal(USER, GOAL, 'delete-before-handoff', 0, () => [])
+      expect(receipt?.goal_id).toBe(GOAL)
+      target.importPersonalHandoff(source.exportPersonalHandoff(INPUT))
+      expect(target.listGoals(USER).items).toEqual([])
+      expect(target.workspaceSync(USER, 0, 100).items.filter(item => item.goalId === GOAL))
+        .toEqual(expect.arrayContaining([expect.objectContaining({ payload: expect.objectContaining({ deleted: true }) })]))
+      expect(target.deleteGoal(USER, GOAL, 'delete-before-handoff', 0, () => { throw Error('duplicate cleanup') })).toEqual(receipt)
+    } finally { source.close(); target.close() }
+  })
+
   it('refuses an unrelated user or an unexpected goal instead of exporting the whole database', () => {
     const source = fixture()
     try {

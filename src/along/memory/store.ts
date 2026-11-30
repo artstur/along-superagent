@@ -1,12 +1,14 @@
 /** Storage component owned by AlongStore: same handle, transaction owner and database lifetime. */
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import { GOAL_DELETED_PREFIX } from '../schema.ts'
 import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus } from './model.ts'
 
 const hash = (value: string): string => createHash('sha256').update(value.normalize('NFKC').trim()).digest('hex')
 type Row = Record<string, SQLInputValue>
 const list = (value: SQLInputValue | undefined): string[] => JSON.parse(String(value)) as string[]
 const stamp = (): string => new Date().toISOString()
+const deletedSource = `SELECT 1 FROM message_goal_link l JOIN meta d ON d.key='${GOAL_DELETED_PREFIX}'||l.goal_id WHERE l.user_id=m.user_id AND l.message_id=m.id`
 
 /** AlongStore-owned persistence for governed memories, source suppression and recoverable batch attempts. */
 export class MemoryStore {
@@ -34,14 +36,15 @@ export class MemoryStore {
       && !memory.sourceMessageIds.some(id => this.blocked(userId, id)))
   }
   assertGoal(userId: string, goalId: string): void {
-    if (this.rows('SELECT id FROM goal WHERE user_id=? AND id=?', userId, goalId).length !== 1) throw new Error('memory resource not found')
+    if (this.rows('SELECT id FROM goal WHERE user_id=? AND id=? AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?||goal.id)',
+      userId, goalId, GOAL_DELETED_PREFIX).length !== 1) throw new Error('memory resource not found')
   }
   blocked(userId: string, messageId: string): boolean {
     return this.rows("SELECT 1 FROM memory_blocked_source WHERE user_id=? AND message_id=? UNION ALL SELECT 1 FROM message_audience_audit WHERE user_id=? AND message_id=? LIMIT 1", userId, messageId, userId, messageId).length > 0
   }
   /** Only current-workspace messages with eligible evidence can enter the planner's chat context. */
   contextAllowed(userId: string, messageId: string, text: string): boolean {
-    const row = this.rows('SELECT seq,text FROM message WHERE user_id=? AND id=?', userId, messageId)[0]
+    const row = this.rows(`SELECT seq,text FROM message m WHERE user_id=? AND id=? AND NOT EXISTS(${deletedSource})`, userId, messageId)[0]
     if (!row || row.text !== text || Number(row.seq) <= this.workspaceCutoff(userId) || this.blocked(userId, messageId)) return false
     return true
   }
@@ -65,6 +68,7 @@ export class MemoryStore {
         WHERE kept.user_id=m.user_id AND d.goal_id IS NULL AND kept.status='active' AND evidence.value=m.id
         AND (kept.expires_at IS NULL OR kept.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')))))
       AND NOT EXISTS(SELECT 1 FROM message_audience_audit a WHERE a.user_id=m.user_id AND a.message_id=m.id)
+      AND NOT EXISTS(${deletedSource})
       AND (e.event_id IS NULL OR (e.event_type='along.user_message' AND e.status='accepted'))
       AND NOT EXISTS(SELECT 1 FROM memory_blocked_source b WHERE b.user_id=m.user_id AND b.message_id=m.id)
       AND (m.seq > COALESCE((SELECT MAX(s.through_seq) FROM memory_suppression s WHERE s.user_id=m.user_id),0)
