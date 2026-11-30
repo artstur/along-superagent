@@ -4,6 +4,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { lockSync } from 'proper-lockfile'
+import { memoryRepairReceiptPrefix } from './memory/repair.ts'
 import { migrateAlongSchema, alongSchemaVersion } from './migrate.ts'
 import { ALONG_SCHEMA_VERSION, GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { SourceStateStore } from './source-state.ts'
@@ -221,11 +222,15 @@ function scopeData(data: HandoffData, userId: string, deviceId: string, goalIds:
   const removed = new Set(data.meta.filter(row => row.value === userId && String(row.key).startsWith(GOAL_DELETED_PREFIX))
     .map(row => String(row.key).slice(GOAL_DELETED_PREFIX.length)).filter(goalId => archived.has(goalId)))
   const receiptPrefix = goalDeleteReceiptPrefix(userId)
+  const repairPrefix = memoryRepairReceiptPrefix(userId)
   for (const row of data.meta) {
     const key = String(row.key)
     if (metaKeys.has(key)) continue
     if (key.startsWith(GOAL_DELETED_PREFIX) && row.value === userId && removed.has(key.slice(GOAL_DELETED_PREFIX.length))) continue
     if (key.startsWith(receiptPrefix) && id(key.slice(receiptPrefix.length)) && removed.has(String(row.value))) continue
+    if (key.startsWith(repairPrefix) && hex(key.slice(repairPrefix.length)) &&
+      typeof row.value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(row.value) &&
+      Number.isFinite(Date.parse(row.value))) continue
     return fail('handoff_unknown_meta_key')
   }
 }
