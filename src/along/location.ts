@@ -1,8 +1,8 @@
 import { z } from 'zod'
-import { EVENT_ID_SCHEMA, payloadHash, type BoundIdentity, type EventReceipt } from './envelope.ts'
+import { EVENT_ID_SCHEMA, LOCATION_EVENT_TYPE } from './event-contract.ts'
+import { payloadHash, type BoundIdentity, type EventReceipt } from './envelope.ts'
 import type { AlongStore } from './store.ts'
 
-export const LOCATION_EVENT_TYPE = 'along.location_observed'
 const instant = z.iso.datetime({ offset: true })
 const utc = (value: string) => new Date(value).toISOString()
 const point = {
