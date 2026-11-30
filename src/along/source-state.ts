@@ -140,21 +140,25 @@ export class SourceStateStore {
       AND task_revision=? AND input_version=? AND ticket_id=? AND execution_key=? AND (? IS NULL OR capability=?) LIMIT 1`)
       .get(scope.userId,scope.goalId,scope.taskId,scope.taskRevision,scope.inputVersion,scope.ticketId,scope.executionKey,capability??null,capability??null)
   }
-  /** Host retry gate: metadata only, no normalization/write, private payload or model-context read. */
-  awaitingData(scope:SourceReadScope):boolean {
-    if(!this.scopeValid(scope))return false
-    const row=this.db.prepare(`SELECT state,capability,generation,expected_revision,actual_result_revision,actual_result_reference,
-      observed_at,max_age_seconds FROM source_state_read WHERE user_id=? AND goal_id=? AND task_id=?
+  /** Scheduler metadata only. The Worker still reads and validates the result through its scoped tool. */
+  readContinuation(scope:SourceReadScope): 'waiting' | { receiptKey:string } | undefined {
+    if(!this.scopeValid(scope))return undefined
+    const row=this.db.prepare(`SELECT id,state,capability,generation,expected_revision,actual_result_revision,actual_result_reference,
+      observed_at,max_age_seconds,last_result_hash FROM source_state_read WHERE user_id=? AND goal_id=? AND task_id=?
       AND task_revision=? AND input_version=? AND ticket_id=? AND execution_key=? ORDER BY created_at DESC,rowid DESC LIMIT 1`)
       .get(scope.userId,scope.goalId,scope.taskId,scope.taskRevision,scope.inputVersion,scope.ticketId,scope.executionKey)
-    if(!row||!['pending','stale','unavailable','ready'].includes(String(row.state)))return false
+    if(!row||!['pending','stale','unavailable','ready'].includes(String(row.state)))return undefined
     const source=this.queryCurrent(scope.userId,scope.goalId,'okx')
     if(!source||source.generation!==Number(row.generation)||['revoked','disconnected'].includes(source.state)
-      ||source.revision!==Math.max(Number(row.expected_revision),Number(row.actual_result_revision??0)))return false
+      ||source.revision!==Math.max(Number(row.expected_revision),Number(row.actual_result_revision??0)))return undefined
     const observed=Date.parse(String(row.observed_at)),now=this.clock().ms
-    return !(row.state==='ready'&&source.state==='ready'&&source.capabilities.includes(String(row.capability) as SourceCapability)
+    if(row.state==='ready'&&source.state==='ready'&&source.capabilities.includes(String(row.capability) as SourceCapability)
       &&Number(row.actual_result_revision)===source.revision&&row.actual_result_reference===source.reference
-      &&Number.isFinite(observed)&&observed<=now+30000&&now-observed<Number(row.max_age_seconds)*1000)
+      &&Number.isFinite(observed)&&observed<=now+30000&&now-observed<Number(row.max_age_seconds)*1000
+      &&typeof row.last_result_hash==='string') {
+      return {receiptKey:hash([row.id,row.last_result_hash])}
+    }
+    return 'waiting'
   }
   private serial = 0
   private readonly prefix = 'source_state_' + randomUUID().replaceAll('-', '')

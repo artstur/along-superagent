@@ -219,6 +219,9 @@ export class Engine {
    * @throws UserError when the ticket is unknown or has ended.
    */
   note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
+  noteOnce(ticketId:string, continuationKey:string, text:string):boolean {
+    return this.repo.atomic(() => this.tickets.noteOnce(ticketId,continuationKey,text))
+  }
   /**
    * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
    * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
