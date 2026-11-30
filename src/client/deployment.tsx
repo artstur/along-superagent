@@ -77,7 +77,7 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
           <span className="dt-mono">{setup.machine.stateDir}</span>
         </div>
         {showMaintenance && <Field label={t('deploymentMaintenanceTime')} hint={t('deploymentMaintenanceTimeHint')}>
-          <Input type="time" step={60} required value={draft.value.alongMaintenanceTime} disabled={!editable}
+          <Input type="text" required value={draft.value.alongMaintenanceTime} disabled={!editable}
             onChange={event => draft.edit({ ...draft.value, alongMaintenanceTime: event.target.value })} />
         </Field>}
       </Section>

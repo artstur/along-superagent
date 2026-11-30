@@ -12,10 +12,14 @@ import { KV } from '../kv.ts'
 
 export const MAINTENANCE_SOURCE = 'along-maintenance'
 const RETRY_MS = 60_000, MAX_RETRY_MS = 30 * 60_000, PAGES_PER_CALL = 5
-/** Next local configured time, computed as calendar time so DST and wake-up do not replay missed days. */
+/** Next hour boundary or local daily time. Shanghai hour boundaries also fall on UTC hour boundaries. */
 export function nextMaintenanceAt(now: Date, time = '03:00'): string {
-  const [hour, minute] = time.split(':').map(Number)
   const next = new Date(now)
+  if (time === 'hourly') {
+    next.setUTCMinutes(60, 0, 0)
+    return next.toISOString()
+  }
+  const [hour, minute] = time.split(':').map(Number)
   next.setHours(hour!, minute!, 0, 0)
   if (next <= now) { next.setDate(next.getDate() + 1); next.setHours(hour!, minute!, 0, 0) }
   return next.toISOString()

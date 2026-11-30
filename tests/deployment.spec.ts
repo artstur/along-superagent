@@ -54,8 +54,8 @@ describe('configuration schema', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })
     expect(() => machineOf(Config(raw))).toThrow('keys it does not use: repository (now on the GitHub Source), repositoryPath (now in the prepare command of the Execution settings), blockedCommands (now in the Execution settings), author (now prompt text), extra;')
   })
-  it('accepts a local HH:mm maintenance time including midnight and the last minute of a day', () => {
-    for (const time of ['00:00', '02:15', '23:59']) expect(machineOf(Config(minimal({ alongMaintenanceTime: time }))).alongMaintenanceTime!.get()).toBe(time)
+  it('accepts hourly and local HH:mm maintenance schedules', () => {
+    for (const time of ['hourly', '00:00', '02:15', '23:59']) expect(machineOf(Config(minimal({ alongMaintenanceTime: time }))).alongMaintenanceTime!.get()).toBe(time)
   })
   it.each(['3:00', '24:00', '03:60', '03:00:00', ' 03:00', '03:00\n', '', 300])('rejects invalid maintenance time %j', time => {
     expect(() => Config(minimal({ alongMaintenanceTime: time }))).toThrow()

@@ -21,6 +21,7 @@ let host: Host | undefined
 const directories: string[] = []
 afterEach(async () => {
   await host?.stop(); host = undefined
+  vi.useRealTimers()
   vi.restoreAllMocks()
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
@@ -49,7 +50,7 @@ function due(store: AlongStore, userId = USER) {
 }
 async function dispatch(h: Host, userId = USER) {
   await h.runtime.pump(); await h.runtime.idle()
-  const ticket = h.runtime.store.tickets.list().find(ticket => ticket.mandate.basis.via === 'scheduled' && ticket.mandate.actor.id === userId)!
+  const ticket = h.runtime.store.tickets.open().find(ticket => ticket.mandate.basis.via === 'scheduled' && ticket.mandate.actor.id === userId)!
   expect(ticket).toBeDefined()
   await vi.waitFor(() => expect(h.tools.has(`worker-${ticket.id}`)).toBe(true), { timeout: 10_000 })
   return { ticket, worker: `worker-${ticket.id}` }
@@ -196,6 +197,38 @@ it('computes the next night using local calendar days', () => {
   expect(new Date(nextMaintenanceAt(new Date(2026, 11, 31, 23, 59), '00:00')).getFullYear()).toBe(2027)
 })
 
+it('replans a daily schedule to hourly and processes new input at consecutive Shanghai hour boundaries', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-11-30T23:20:00+08:00'))
+  const extract = sdk(), time = reference('03:00'), { h, store } = await configured({ time })
+  store.maintenance.nextDue(USER, '2026-11-30T19:00:00.000Z') // December 1, 03:00 Shanghai time.
+  message(store, 'before-midnight')
+  time.set('hourly')
+  await h.runtime.pump()
+  expect(store.maintenance.nextDue(USER, PAST)).toBe('2026-11-30T16:00:00.000Z')
+  expect(store.maintenance.outstanding(USER)).toBeUndefined()
+
+  vi.setSystemTime(new Date('2026-12-01T00:00:00+08:00'))
+  const first = await dispatch(h)
+  expect(await h.runTool(first.worker, 'along_maintenance_run', {})).toMatchObject({ status: 'done', processed: 1, saved: 1 })
+  await h.runTool(first.worker, 'orchestrator_report', { state: 'ready', summary: '维护完成' })
+  expect(store.maintenance.nextDue(USER, PAST)).toBe('2026-11-30T17:00:00.000Z')
+
+  message(store, 'after-midnight')
+  vi.setSystemTime(new Date('2026-12-01T01:00:00+08:00'))
+  const second = await dispatch(h)
+  expect(second.ticket.id).not.toBe(first.ticket.id)
+  expect(await h.runTool(second.worker, 'along_maintenance_run', {})).toMatchObject({ status: 'done', processed: 1, saved: 1 })
+  await h.runTool(second.worker, 'orchestrator_report', { state: 'ready', summary: '维护完成' })
+
+  vi.setSystemTime(new Date('2026-12-01T02:00:00+08:00'))
+  await h.runtime.pump()
+  expect(store.maintenance.nextDue(USER, PAST)).toBe('2026-11-30T19:00:00.000Z')
+  expect(h.runtime.store.tickets.list().filter(ticket => ticket.mandate.basis.via === 'scheduled')).toHaveLength(2)
+  expect(store.memory.effective(USER)).toHaveLength(2)
+  expect(extract).toHaveBeenCalledTimes(2)
+}, 25_000)
+
 it('replans future schedules from live configuration and preserves the configured time across restart', async () => {
   sdk(); const time = reference('03:00'), first = await configured({ time })
   first.store.maintenance.nextDue(USER, '2099-01-01T00:00:00.000Z')
@@ -214,16 +247,17 @@ it('replans future schedules from live configuration and preserves the configure
 }, 30_000)
 
 it('does not skip an overdue batch on time changes and uses the latest time after in-flight work', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-11-30T20:10:00+08:00'))
   sdk(); const time = reference('03:00'), { h, store } = await configured({ time })
   message(store); due(store); time.set('22:10')
   const { ticket, worker } = await dispatch(h), batch = store.maintenance.outstanding(USER)!
   expect(batch.dueAt).toBe(PAST)
-  time.set('01:25'); await h.runtime.pump()
+  time.set('hourly'); await h.runtime.pump()
   expect(store.maintenance.outstanding(USER)?.id).toBe(batch.id)
   expect(h.runtime.store.tickets.list().filter(ticket => ticket.mandate.basis.via === 'scheduled')).toHaveLength(1)
   expect(await h.runTool(worker, 'along_maintenance_run', {})).toMatchObject({ status: 'done' })
-  const next = new Date(store.maintenance.nextDue(USER, PAST))
-  expect([next.getHours(), next.getMinutes()]).toEqual([1, 25])
+  expect(store.maintenance.nextDue(USER, PAST)).toBe('2026-11-30T13:00:00.000Z')
   await h.runTool(worker, 'orchestrator_report', { state: 'ready', summary: '维护完成' })
   expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeDefined()
 }, 25_000)
