@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 import { healthSummaryIsCurrent } from '../health-facts.ts'
 import { SleepContextSchema, WorkoutContextSchema } from '../health-context.ts'
-import { OKXHistoryReportSchema } from '../okx-history.ts'
-import type { SourceReadView } from '../source-state.ts'
+import type { SourceReadScope } from '../source-state.ts'
 import type { AlongStore, HealthSummaryRow } from '../store.ts'
 import { verifiedSleepOnset } from '../task-health-day.ts'
 import { civilDayBounds, civilMinutesAfter } from '../task-schedule.ts'
@@ -75,6 +74,45 @@ function workout(goalId: string, summary: HealthSummaryRow, now: number): Derive
     data: { statistic: 'observed_activity_by_local_weekday_and_hour', groups, groupsBounded: true } }
 }
 
+const dailyMetrics = new Map<string, { statistic: 'sum' | 'latest'; unit: string }>([
+  ['steps', { statistic: 'sum', unit: 'count' }],
+  ['active_energy', { statistic: 'sum', unit: 'kcal' }],
+  ['weight', { statistic: 'latest', unit: 'kg' }],
+  ['resting_heart_rate', { statistic: 'latest', unit: 'bpm' }],
+  ['wrist_temperature', { statistic: 'latest', unit: 'degC' }],
+])
+
+function dailyTrend(store: AlongStore, goalId: string, latest: HealthSummaryRow, now: number,
+  metric: NonNullable<ReturnType<typeof dailyMetrics.get>>): DerivedMemory | undefined {
+  if (latest.statistic !== metric.statistic || latest.unit !== metric.unit) return undefined
+  const zone = latest.timezone!, [end] = civilDayBounds(new Date(now).toISOString(), zone)
+  const boundaries = Array.from({ length: 15 }, (_, index) => civilMinutesAfter(end, zone, (index - 14) * 1440)) // local midnight across DST
+  const days: [string, string][] = boundaries.slice(0, -1).map((start, index) => [start, boundaries[index + 1]!])
+  const records = store.healthMemoryLocalDays(latest.userId, latest.type, zone, metric.statistic, metric.unit, days,
+    new Date(now + 30_000).toISOString()).flatMap(({ dayIndex, summary }) =>
+    summary.availability === 'ok' && typeof summary.value === 'number' && Number.isFinite(summary.value)
+      && (metric.statistic === 'sum' ? summary.value >= 0 : summary.value > 0)
+      ? [{ dayIndex, eventId: summary.eventId, value: summary.value }] : [])
+  const digits = metric.unit === 'count' || metric.unit === 'kcal' ? 0 : 1
+  const period = (slice: typeof records, from: number) => ({
+    start: boundaries[from]!, end: boundaries[from + 7]!, daysWithData: slice.length,
+    sourceIds: slice.map(record => record.eventId),
+    ...(slice.length ? { mean: Number((slice.reduce((sum, item) => sum + item.value / slice.length, 0)).toFixed(digits)) } : {}),
+  })
+  const previous = period(records.filter(record => record.dayIndex < 7), 0)
+  const recent = period(records.filter(record => record.dayIndex >= 7), 7)
+  const comparable = previous.daysWithData >= 2 && recent.daysWithData >= 2
+  const attributeKey = `health.${latest.type}.daily`
+  return {
+    id: id(goalId, attributeKey), kind: 'observation', attributeKey, goalId,
+    status: comparable ? 'active' : 'insufficient', sourceIds: records.map(record => record.eventId),
+    window: { start: boundaries[0]!, end, timezone: zone }, sampleCount: records.length,
+    data: { statistic: metric.statistic === 'sum' ? 'mean_observed_daily_totals' : 'mean_latest_observation_per_day',
+      unit: metric.unit, minimumDaysPerWindow: 2, previous, recent,
+      ...(comparable ? { delta: Number((recent.mean! - previous.mean!).toFixed(digits)) } : {}) },
+  }
+}
+
 function feedback(store: AlongStore, userId: string, goalId: string, now: number): DerivedMemory[] {
   const rows = store.memory.recentFeedback(userId, goalId, now)
   const partial = rows.length > 100
@@ -110,12 +148,14 @@ export function derivedMemories(store: AlongStore, userId: string, goalId: strin
   const results: DerivedMemory[] = []
   if (store.goalDataSources(userId, goalId).some(source => source.provider === 'apple-health')) {
     for (const summary of store.latestHealthSummaries(userId)) {
-      if (summary.type !== 'sleep' && summary.type !== 'workout') continue
+      const metric = dailyMetrics.get(summary.type)
+      if (!metric && summary.type !== 'sleep' && summary.type !== 'workout') continue
       if (summary.adapter !== 'known' || summary.summarizerVersion !== 'along-health-v1' || summary.availability !== 'ok'
-        || !summary.timezone || !healthSummaryIsCurrent(summary, now) || !store.healthMemorySourceAvailable(summary)
+        || !summary.timezone || (!metric && !healthSummaryIsCurrent(summary, now)) || !store.healthMemorySourceAvailable(summary)
         || !(Date.parse(summary.metricVersion) <= now + 30_000)) continue
       try { new Intl.DateTimeFormat('en-GB', { timeZone: summary.timezone }) } catch { continue }
-      const result = summary.type === 'sleep' ? sleep(store, goalId, summary, now) : workout(goalId, summary, now)
+      const result = metric ? dailyTrend(store, goalId, summary, now, metric)
+        : summary.type === 'sleep' ? sleep(store, goalId, summary, now) : workout(goalId, summary, now)
       if (result) results.push(result)
     }
   }
@@ -123,18 +163,19 @@ export function derivedMemories(store: AlongStore, userId: string, goalId: strin
     .filter(item => !store.memory.derivedWithdrawn(userId, item.id, goalId))
 }
 
-/** The caller must obtain this receipt through the existing current, occurrence-bound source read. */
-export function tradingMemory(store: AlongStore, userId: string, goalId: string, read: SourceReadView): DerivedMemory | undefined {
+/** Resolve only an existing, current, occurrence-bound source receipt. */
+export function tradingMemory(store: AlongStore, scope: SourceReadScope, requestId: string): DerivedMemory | undefined {
+  const { userId, goalId } = scope
   const memoryId = tradingMemoryId(goalId)
-  if (read.provider !== 'okx' || read.capability !== 'trading_history' || read.state !== 'ready'
-    || store.memory.derivedWithdrawn(userId, memoryId, goalId)) return undefined
-  const parsed = OKXHistoryReportSchema.safeParse(read.data)
-  if (!parsed.success) return undefined
-  const report = parsed.data
-  return { id: memoryId, kind: 'observation', attributeKey: tradingAttribute, goalId, status: 'active', sourceIds: [read.request_id],
+  if (store.memory.derivedWithdrawn(userId, memoryId, goalId)) return undefined
+  const observation = store.sources.tradingObservation(scope, requestId)
+  if (!observation) return undefined
+  const { read, report, trend } = observation
+  return { id: memoryId, kind: 'observation', attributeKey: tradingAttribute, goalId, status: 'active',
+    sourceIds: trend.status === 'active' ? [...new Set([read.request_id, trend.previous.requestId])] : [read.request_id],
     window: { start: report.windowStart, end: report.windowEnd }, sampleCount: report.totals.fills,
     data: { statistic: 'observed_trading_history', complete: report.coverage.complete, fillCount: report.totals.fills,
-      billCount: report.totals.bills, generation: read.generation, revision: read.revision,
+      billCount: report.totals.bills, generation: read.generation, revision: read.revision, trend,
       fees: report.groups.fills.filter(group => group.feeCcy && group.feeCashflow !== null).slice(0, 10).map(group => ({
         instrument: group.instId, currency: group.feeCcy, feeCashflow: group.feeCashflow, missingValues: group.missingValues,
       })), feeGroupsPartial: report.coverage.groupsTruncated || report.groups.fills.length > 10 } }

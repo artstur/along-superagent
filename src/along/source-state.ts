@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { z } from 'zod'
-import { OKXHistoryReportSchema } from './okx-history.ts'
+import { OKXHistoryReportSchema, type OKXHistoryReport } from './okx-history.ts'
+import { compareTradingWindow, recordTradingWindow } from './okx-memory.ts'
 
 const Id = z.string().min(1).max(128)
 const Version = z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
@@ -241,6 +242,10 @@ export class SourceStateStore {
           next_attempt_at=?,updated_at=? WHERE user_id=? AND goal_id=? AND provider=? AND generation<>?
           AND state NOT IN ('denied','invalidated')`)
           .run(now.iso, now.iso, identity.userId, event.goal_id, event.provider, event.generation)
+        this.db.prepare('DELETE FROM okx_memory_window WHERE user_id=? AND goal_id=? AND generation<>?')
+          .run(identity.userId, event.goal_id, event.generation)
+        if (event.state === 'disconnected' || event.state === 'revoked'
+          || event.state === 'ready' && !event.capabilities.includes('trading_history')) this.clearTradingWindows(identity.userId, event.goal_id)
         if (event.state === 'disconnected' || event.state === 'revoked') {
           this.db.prepare(`UPDATE source_state_read SET state='invalidated',reason='source_not_authorized',data=NULL,
             next_attempt_at=?,updated_at=? WHERE user_id=? AND goal_id=? AND provider=? AND generation=?
@@ -346,6 +351,20 @@ export class SourceStateStore {
       return this.view(this.normalize(row, now), now)
     })
   }
+  clearTradingWindows(userId: string, goalId: string): void {
+    this.db.prepare('DELETE FROM okx_memory_window WHERE user_id=? AND goal_id=?').run(userId, goalId)
+  }
+  /** Only the current authorized occurrence can attach old aggregate windows to its verified read. */
+  tradingObservation(scope: SourceReadScope, requestId: string) {
+    return this.atomic(() => {
+      const read = this.getRead(scope, requestId)
+      if (read?.state !== 'ready' || read.capability !== 'trading_history') return undefined
+      const report = OKXHistoryReportSchema.safeParse(read.data)
+      if (!report.success || Date.parse(report.data.windowEnd) !== Date.parse(read.observed_at ?? '')) return undefined
+      const trend = compareTradingWindow(this.db, { ...scope, generation: read.generation }, report.data, this.clock().ms)
+      return { read, report: report.data, trend }
+    })
+  }
   pendingReads(userId: string, limit = 20): PendingSourceRead[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new SourceStateError('source_read_limit')
     return this.atomic(() => {
@@ -382,9 +401,11 @@ export class SourceStateStore {
       this.identity(identity)
       let row = this.row(identity.userId, input.request_id)
       if (!row) return { request_id: input.request_id, status: 'rejected', reason: 'source_read_not_found' }
+      let acceptedHistory: OKXHistoryReport | undefined
       if(input.state==='ready'&&row.capability==='trading_history') {
         const report=OKXHistoryReportSchema.safeParse(input.data)
         if(!report.success||Date.parse(report.data.windowEnd)!==Date.parse(input.observed_at))throw new SourceStateError('source_read_invalid_history')
+        acceptedHistory = report.data
       }
       const now = this.clock()
       const resultHash = hash(input.state === 'ready' ? input : { ...input, observed_at: undefined })
@@ -413,6 +434,10 @@ export class SourceStateStore {
         data=?,last_result_hash=?,attempts=CASE WHEN ?='ready' THEN 0 ELSE attempts END,next_attempt_at=?,updated_at=? WHERE id=? AND user_id=?`)
         .run(state, reason, input.observed_at, input.revision, input.reference, input.state === 'ready' ? JSON.stringify(input.data) : null,
           resultHash, state, state === 'ready' || state === 'denied' ? now.iso : row.next_attempt_at!, now.iso, input.request_id, identity.userId)
+      if (state === 'ready' && acceptedHistory) {
+        recordTradingWindow(this.db, { userId: identity.userId, goalId: String(row.goal_id), generation: input.generation,
+          revision: input.revision, requestId: input.request_id }, acceptedHistory, now.ms)
+      }
       return { request_id: input.request_id, status: 'accepted', state }
     })
   }

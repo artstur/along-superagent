@@ -190,8 +190,7 @@ export class MemoryService {
   /** Returns a projection only after the existing private read rechecks the bound scope and source. */
   sourceObservation(scope: SourceReadScope, requestId: string): DerivedMemory | undefined {
     if (this.closed) throw new Error('memory service closed')
-    const read = this.store.sources.getRead(scope, requestId)
-    return read ? tradingMemory(this.store, scope.userId, scope.goalId, read) : undefined
+    return tradingMemory(this.store, scope, requestId)
   }
   present<T extends MemoryEntry>(scope: Scope, items: T[], ticketId?: string, source?: SourceReadScope): (T & { evidence_id?: string })[] {
     if (!ticketId || !items.length) return items

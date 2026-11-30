@@ -93,6 +93,11 @@ function fixture(path = join(dir, 'source', 'along.sqlite')): AlongStore {
   seed('source_state_event', { user_id: USER, goal_id: GOAL, event_id: 'source_event', provider: 'okx', payload_hash: sha('{}'), state: 'disconnected', capabilities: '[]', status: 'accepted' })
   seed('source_state_current', { user_id: USER, goal_id: GOAL, provider: 'okx', event_id: 'source_event', state: 'disconnected', capabilities: '[]', fact_hash: sha('{}') })
   seed('source_state_read', { ...common, id: 'read_old', ticket_id: 'ticket_old', execution_key: 'exec_old', provider: 'okx', capability: 'trading_account_summary', state: 'unavailable', data: null })
+  seed('source_state_read', { ...common, id: 'read_history_old', ticket_id: 'ticket_history_old', execution_key: 'exec_history_old',
+    provider: 'okx', capability: 'trading_history', state: 'stale', generation: 1, actual_result_revision: 1, data: null })
+  seed('okx_memory_window', { user_id: USER, goal_id: GOAL, generation: 1, revision: 1, request_id: 'read_history_old',
+    window_start: '2026-11-10T12:00:00.000Z', window_end: NOW, complete: 1, fills: 2, orders: 2, bills: 4,
+    fees: '{"amounts":{"USDT":"-0.01"},"complete":true}' })
   seed('task_calculation', { ...common, id: 'calc_old', ticket_id: 'ticket_old', execution_key: 'exec_old', input_digest: sha('{}'), calculation: '{}' })
   seed('task_calculation_source', { receipt_id: 'calc_old', request_id: 'read_old', bindings: '[]' })
   seed('memory', { user_id: USER, id: 'memory_old', status: 'active', scope: GOAL, evidence_message_id: direct.id })
@@ -122,13 +127,13 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-24 data continuity', () => {
+describe('personal schema-25 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       source.setUserNickname({ userId: USER, deviceId: DEVICE }, '当前昵称', 0)
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(60)
+      expect(packet.manifest.tables).toHaveLength(61)
       expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
@@ -245,7 +250,7 @@ describe('personal schema-24 data continuity', () => {
         }
       })
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.data.source_state_read.map(row => row.id)).toEqual(['read_old', 'z_first', 'a_second'])
+      expect(packet.data.source_state_read.map(row => row.id)).toEqual(['read_old', 'read_history_old', 'z_first', 'a_second'])
       target.importPersonalHandoff(packet)
       expect(withRaw(join(dir, 'target', 'along.sqlite'), db => db.prepare('SELECT id FROM source_state_read ORDER BY created_at DESC,rowid DESC LIMIT 1').get()?.id)).toBe('a_second')
     } finally { source.close(); target.close() }
@@ -311,11 +316,12 @@ describe('personal schema-24 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
-  it.each([18,19,20,21,22,23])('imports schema %i and verifies its original receipt digest',version=>{
+  it.each([18,19,20,21,22,23,24])('imports schema %i and verifies its original receipt digest',version=>{
     const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
     try {
       const packet=source.exportPersonalHandoff(INPUT)
-      const excluded = ['task_health_day']
+      const excluded = ['okx_memory_window']
+      if (version < 24) excluded.push('task_health_day')
       if (version < 23) excluded.push('task_sleep_night')
       if (version < 22) excluded.push('goal_progress')
       if (version < 21) excluded.push('task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context')
@@ -342,7 +348,7 @@ describe('personal schema-24 data continuity', () => {
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
       expect(header.schemaVersion).toBe(18)
-      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['okx_memory_window','task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())
