@@ -11,10 +11,11 @@ import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
-const AlongMemoryConfig: s<{ python: string; dataDir: string; envFile: string } | null> = s.union([s.const(null), s.object({
+const AlongMemoryConfig: s<{ python: string; dataDir: string; envFile: string; backfillUsers?: string[] } | null> = s.union([s.const(null), s.object({
     python: absolute('Python executable with hy-memory 2.0.16 installed.').required(),
     dataDir: absolute('Private Hy-Memory projection directory, outside the worker root.').required(),
     envFile: absolute('Private 0600 memory provider env file; credential values are never plugin configuration.').required(),
+    backfillUsers: s.array(s.string().pattern(/^u_[0-9a-f]{8}$/)).default([]).description('Paired accounts enabled for historical memory review.'),
   })]).default(null).description('Optional host-only memory backend. Without it, Along still governs memory locally and reports SQLite fallback.')
 
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
@@ -43,7 +44,7 @@ export interface Machine {
   /** File of the Host↔Along Agent bridge token; set only for the Along local deployment. */
   alongBridgeTokenFile?: string
   /** Host-only Python backend paths; absent means explicit SQLite-only degradation. */
-  alongMemory?: { python: string; dataDir: string; envFile: string }
+  alongMemory?: { python: string; dataDir: string; envFile: string; backfillUsers?: string[] }
   /** Hourly or local daily HH:mm; read at each pass so the DSH plugin configuration can update it live. */
   alongMaintenanceTime?: Volatile<string>
 }

@@ -215,3 +215,13 @@ node scripts/along-memory-verify.mjs /Users/zwh/.along/verification/phase0-memor
 - `along_changes_commit` 可提交当前工单的 `memory_evidence`。Along Agent 在变更事务内核对读取归属、工作区版本及证据当前状态，并将采用的来源引用写入 ChangeSet 结果。已有变更幂等键仍可安全回读。记忆证据不会替代原来的变更或提醒授权。
 
 验收覆盖从正式事件入口注入合成摘要与反馈、真实 Worker 工具查询和变更落库。合成规划器的上午/下午对照用于验证非睡眠链路上的证据读取及使用，真实模型表现、既有冲突条目的回查和真机采集另行验证。
+
+## 我的记忆文档
+
+`memory_document` 保存经逐句核验的展示正文、纠错记录及待生成版本。配对只读入口
+`POST /along-source/api/memory/document` 在同一事务过滤失效引用并以当前原话补充证据。
+定时维护提交后才生成摘要，失败只重试摘要，读取始终可用底层记忆。
+
+历史补录使用独立的 `memory_backfill` 游标，沿用增量提取的来源筛选和记忆写入校验。
+配置 `alongMemory.backfillUsers` 指定已配对的账号，默认空。移除账号可暂停，下次恢复从原游标继续。
+仅发送本页合格原话，模型返回的无向量记忆可通过 SQLite 补充召回。

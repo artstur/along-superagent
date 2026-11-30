@@ -19,6 +19,7 @@ import { EVENT_ID_SHAPE, LOCATION_EVENT_TYPE } from './event-contract.ts'
 import type { LocationObservation } from './location.ts'
 import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
+import { MemoryDocument } from './memory/document.ts'
 import { MemoryStore } from './memory/store.ts'
 import { activateHandoffCheckpoint, applyHandoffSourceHolds, assertHandoffImportable, exportHandoffData, importHandoffData,
   sourceHandoffStatus as readSourceHandoffStatus, type SourceHandoffStatus, type HandoffExportInput, type HandoffManifest, type HandoffTargetReceipt, type PersonalHandoff } from './handoff.ts'
@@ -215,6 +216,7 @@ export class AlongStore {
   private readonly dataDirectory: string
   /** Memory persistence shares this store's handle, savepoints and lifetime. */
   readonly memory: MemoryStore
+  readonly memoryDocument: MemoryDocument
   readonly maintenance: MaintenanceStore
   readonly health: HealthStore
   readonly research: ResearchStore
@@ -240,6 +242,7 @@ export class AlongStore {
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
       migrateAlongSchema(this.db)
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
+      this.memoryDocument = new MemoryDocument(this, this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
       this.health = new HealthStore(this.db)
       this.research = new ResearchStore(this.db)

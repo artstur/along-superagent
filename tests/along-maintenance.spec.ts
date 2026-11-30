@@ -386,3 +386,30 @@ it('backfills a committed completed assignment whose business execution record w
   expect(next.store.getRunRecord(ticket.id, assignmentId)).toMatchObject({ userId: USER, reportState: 'ready', endedAt: expect.any(String) })
   expect(next.h.runtime.store.tickets.list().filter(ticket => ticket.mandate.basis.via === 'scheduled')).toHaveLength(1)
 }, 30_000)
+
+it('generates once after maintenance commits all pages and skips an unchanged summary-only round', async () => {
+  const extract = sdk()
+  const summarize = vi.spyOn(HyMemoryBackend.prototype, 'summarize').mockImplementation(async ({facts}) => [{
+    theme:'preferences',paragraphs:[[{
+      text:facts[0]!.quote,evidence:[{memory_id:facts[0]!.memory_id,revision:facts[0]!.revision}],
+    }]],
+  }])
+  const verify = vi.spyOn(HyMemoryBackend.prototype, 'verify').mockResolvedValue([true])
+  const { h, store, maintenance } = await configured()
+  for(let i=0;i<21;i++)message(store,`summary-source-${i}`)
+  due(store)
+  const { worker } = await dispatch(h)
+  expect(summarize).not.toHaveBeenCalled()
+  expect(await h.runTool(worker,'along_maintenance_run',{})).toMatchObject({status:'done',processed:21,saved:21})
+  expect(extract).toHaveBeenCalledTimes(2)
+  await h.runtime.pump()
+  await maintenance.idle()
+  expect(summarize).toHaveBeenCalledOnce()
+  expect(summarize.mock.calls[0]![0].facts).toHaveLength(21)
+  expect(verify).toHaveBeenCalledOnce()
+  expect(store.memoryDocument.read(USER).updated_at).toBeTypeOf('string')
+  due(store)
+  await h.runtime.pump()
+  await maintenance.idle()
+  expect(summarize).toHaveBeenCalledOnce()
+}, 25_000)

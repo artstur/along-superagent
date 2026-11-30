@@ -395,3 +395,24 @@ it('accepts native location facts, retains revisions, and reads them through the
     expect(visits).toMatchObject({visits:[{observation:closed.observation}],truncated:false})
   } finally { reopened.close() }
 })
+
+it('serves only the authenticated current device a plain memory document', async () => {
+  const { host, store } = seededHost()
+  try {
+    const row=store.appendMessage({userId:USER_A,eventId:'memory-view-fact',text:'我偏好轻徒步',role:'user',direction:'inbound'})
+    store.memory.save(USER_A,{quote:row.text,topic:'徒步偏好',sourceMessageIds:[row.id],category:'preference',
+      assertion:'explicit',replaces:[],conflictsWith:[],backendIds:[]},row.seq,[],'active')
+    const request={body:{}}
+    const response=await asA(host,'POST','memory/document',request)
+    expect(response).toMatchObject({status:200,body:{updated_at:null,workspace_version:0,
+      sections:[{title:'活动偏好',paragraphs:[row.text]}]}})
+    expect(JSON.stringify(response.body)).not.toMatch(/memory_id|revision|evidence/)
+    expect((await asA(host,'POST','memory/document',{body:{user_id:USER_B}})).status).toBe(400)
+    expect((await call(host,'POST','memory/document',{...request,user:USER_A,device:DEVICE_A,token:null})).status).toBe(401)
+    store.assertUser(USER_B,DEVICE_B)
+    expect(await call(host,'POST','memory/document',{...request,user:USER_B,device:DEVICE_B}))
+      .toMatchObject({status:200,body:{sections:[]}})
+    store.assertUser(USER_A,'d_12345678')
+    expect((await asA(host,'POST','memory/document',request)).status).toBe(404)
+  } finally { store.close() }
+})

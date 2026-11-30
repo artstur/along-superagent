@@ -242,6 +242,15 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
           goal_id:goal.id,status:goal.status,title:detail.revision?.title,context:detail.revision?.context,tasks:detail.tasks.map(taskView),...(detail.suggestions?.length?{suggestions:detail.suggestions}:{})}}),next_cursor:page.nextCursor}
       }}),
     ...automatic,
+    alongTool({
+      name: 'along_memory_document_correct',
+      description: 'Only when the user says a sentence in 我的记忆 misstates its evidence, suppress that specific sentence and show its underlying original statements. Pass a distinctive phrase the user actually quoted in the current chat. When needs_sentence, ask the user to identify the sentence. For changed preferences use existing memory governance. For requests to forget use along_memory_forget.',
+      schema: z.strictObject({ phrase: z.string().trim().min(4).max(800) }),
+      execute: async ({ phrase }) => {
+        const bound = scope()
+        return { status: bound.triggerEventId ? store.memoryDocument.correct(bound.userId, bound.triggerEventId, phrase) : 'needs_sentence' }
+      },
+    }),
     ...(host.memory ? memoryTools(host.memory, () => {
       const bound = scope()
       return { userId: bound.userId, goalId: bound.allowedGoalId, ticketId }

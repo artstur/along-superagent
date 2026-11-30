@@ -82,6 +82,54 @@ export class MemoryService {
     }
   }
 
+  async runDocument(userId: string, now: Date, canPublish: () => boolean, clock: () => Date) {
+    const { backend } = this
+    if (this.closed || !backend.summarize || !backend.verify) return
+    return this.store.memoryDocument.run(userId, now, {
+      summarize: input => backend.summarize!(input),
+      verify: input => backend.verify!(input),
+    }, () => !this.closed && canPublish(), clock)
+  }
+
+  async runBackfill(userId: string, canCommit: () => boolean, clock: () => Date) {
+    const { memory } = this.store, workspace = this.store.workspace(userId).version
+    if (this.closed || !this.backend.backfill) return
+    const state = this.store.atomic(() => memory.startBackfill(userId, workspace))
+    if (state.cursor >= state.through || (state.retryAt && state.retryAt > clock().toISOString())) return
+    const sources = memory.sources(userId, undefined, false, state.through, state.cursor)
+    const ids = sources.map(item => item.id)
+    try {
+      const existing = memory.documentFacts(userId, clock().getTime())
+      const proposals = ids.length ? await this.backend.backfill({ userId, sources, existing }) : []
+      const candidates = MemoryCandidateSchema.array().max(100).parse(proposals)
+      if (candidates.some(candidate => candidate.backendIds.length)) throw new Error('backfill cannot claim SDK nodes')
+      return this.store.atomic(() => {
+        if (this.closed || !canCommit() || this.store.workspace(userId).version !== workspace ||
+            memory.backfill(userId, workspace)?.cursor !== state.cursor) return
+        const current = memory.sources(userId, ids, false, state.through, state.cursor)
+        const next = sources.at(-1)?.seq ?? state.through
+        const order = new Map(current.map(item => [item.id, item.seq]))
+        const sourceSeq = (candidate: MemoryCandidate) => Math.max(...candidate.sourceMessageIds.map(id => order.get(id) ?? 0))
+        let saved = 0, conflicts = 0
+        for (const candidate of candidates.sort((a, b) => sourceSeq(a) - sourceSeq(b))) {
+          if (this.apply(userId, candidate, current, [])) {
+            saved++
+            if (candidate.conflictsWith.length) conflicts++
+          }
+        }
+        memory.advanceBackfill(userId, workspace, state.cursor, next, null)
+        if (saved) this.store.memoryDocument.queue(userId, clock())
+        return { workspace, cursor: next, processed: sources.length, saved, conflicts, pending: next < state.through }
+      })
+    } catch {
+      if (!this.closed && canCommit() && this.store.workspace(userId).version === workspace) {
+        const retryAt = new Date(clock().getTime() + Math.min(30, 2 ** state.failures) * 60_000).toISOString()
+        this.store.atomic(() => memory.advanceBackfill(userId, workspace, state.cursor, state.cursor, retryAt))
+        return { workspace, cursor: state.cursor, processed: 0, saved: 0, conflicts: 0, pending: true, reason: 'memory_backfill_unavailable', retryAt }
+      }
+    }
+  }
+
   /** Consecutive failed attempts of this user's pending operations; a completed page resets the streak. */
   failureStreak(userId: string): number { return this.store.memory.failureStreak(userId) }
 
@@ -92,12 +140,13 @@ export class MemoryService {
     if (evidence.some(source => source === undefined)) return false
     const verified = evidence as MemorySource[]
     // Return the user's actual words as content: an LLM cannot smuggle invented facts into an otherwise valid quote.
-    if (!verified.some(source => source.text.includes(candidate.quote))) return false
+    const matching = verified.filter(source => source.text.includes(candidate.quote))
+    if (!matching.length) return false
     if (candidate.assertion === 'explicit' && /[?？]\s*$/.test(candidate.quote)) return false
     if (verified.some(source => source.feedbackGoalId !== undefined && source.feedbackGoalId !== candidate.goalId)) return false
     if (candidate.goalId !== undefined && !verified.every(source => source.goalIds.includes(candidate.goalId!))) return false
     if (candidate.backendIds.some(id => !backendIds.includes(id))) throw new Error('unknown SDK reference')
-    const sourceSeq = Math.max(...verified.map(source => source.seq))
+    const sourceSeq = Math.max(...matching.map(source => source.seq))
     if (memory.suppressed(userId, candidate, sourceSeq)) return false
     const previous = memory.memories(userId)
     const cutoff = this.store.workspace(userId).messageSeq
@@ -123,6 +172,8 @@ export class MemoryService {
     const same = current.find(item => item.content === candidate.quote)
     let status: GovernedMemory['status'] = candidate.assertion === 'explicit' ? 'active' : 'candidate'
     if (candidate.expiresAt && Date.parse(candidate.expiresAt) <= now) status = 'candidate'
+    if (!relationshipIds.length && same?.status === status && same.sourceSeq === sourceSeq && candidate.sourceMessageIds.every(id => same.sourceMessageIds.includes(id))
+      && candidate.backendIds.every(id => same.backendIds.includes(id))) return false
     if (status === 'active') {
       const unresolved = current.filter(item => item.id !== same?.id && !candidate.replaces.includes(item.id))
       const conflicts = current.filter(item => candidate.conflictsWith.includes(item.id))
@@ -149,20 +200,22 @@ export class MemoryService {
     const size = Math.max(1, Math.min(50, Math.floor(limit)))
     if (!Number.isFinite(size)) throw new Error('invalid memory limit')
     const initial = this.store.memory.effective(scope.userId, scope.goalId) // validate ownership before calling a remote model
-    // A cold handoff carries governed facts, never the Mac SDK's private index IDs. Keep these facts available while unindexed.
-    let ids: string[] = [], degraded = this.store.memory.projectionPending(scope.userId) || initial.some(item => item.backendIds.length === 0)
-    if (!degraded) try { ids = await this.backend.search({ userId: scope.userId, query, limit: size }) }
-    catch { degraded = true }
+    const workspace = this.store.workspace(scope.userId).version
+    let ids: string[] = [], degraded = this.store.memory.projectionPending(scope.userId)
+    if (!degraded && (!initial.length || initial.some(item => item.backendIds.length > 0))) {
+      try { ids = await this.backend.search({ userId: scope.userId, query, limit: size }) }
+      catch { degraded = true }
+    }
     if (this.closed) throw new Error('memory service closed')
-    degraded ||= this.store.memory.projectionPending(scope.userId)
+    degraded ||= this.store.memory.projectionPending(scope.userId) || this.store.workspace(scope.userId).version !== workspace
     if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) degraded = true
     const effective = this.store.memory.effective(scope.userId, scope.goalId)
-    degraded ||= effective.some(item => item.backendIds.length === 0)
-    const matched = degraded ? [] : effective.filter(item => item.backendIds.some(id => ids.includes(id)))
-      .sort((a, b) => Math.min(...a.backendIds.filter(id => ids.includes(id)).map(id => ids.indexOf(id)))
-        - Math.min(...b.backendIds.filter(id => ids.includes(id)).map(id => ids.indexOf(id))))
-    if (this.store.workspace(scope.userId).version > 0 && effective.length > 0 && matched.length === 0) degraded = true
-    const ranked = degraded ? effective : matched
+    const ranks = new Map(degraded ? [] : ids.map((id, index) => [id, index]))
+    const rank = (item: GovernedMemory) => Math.min(...item.backendIds.map(id => ranks.get(id) ?? Infinity))
+    const matched = degraded ? [] : effective.filter(item => Number.isFinite(rank(item))).sort((a, b) => rank(a) - rank(b))
+    const unindexed = effective.filter(item => item.backendIds.length === 0)
+    degraded ||= matched.length === 0 && (unindexed.length > 0 || workspace > 0 && effective.length > 0)
+    const ranked = degraded ? effective : [...matched, ...unindexed]
     const now = Date.now()
     const needsClarification = this.store.memory.memories(scope.userId).some(item => item.status === 'conflict'
       && (item.goalId === undefined || item.goalId === scope.goalId)
