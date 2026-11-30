@@ -1,11 +1,27 @@
 /** Memory governance. SDK writes/recall are untrusted proposals; only SQLite facts leave this service. */
+import { createHash } from 'node:crypto'
 import type { AlongStore, MessageRow } from '../store.ts'
-import { MemoryBackendError, MemoryCandidateSchema, type GovernedMemory, type MemoryBackend, type MemoryCandidate, type MemorySource } from './model.ts'
+import { MemoryBackendError, MemoryCandidateSchema, type GovernedMemory, type MemoryBackend, type MemoryCandidate, type MemorySource, type UsedMemoryEvidence } from './model.ts'
+import { derivedMemories, feedbackMemoryId, tradingMemory, tradingMemoryId, type DerivedMemory } from './observations.ts'
+import type { SourceReadScope } from '../source-state.ts'
+
+type Scope = { userId: string; goalId?: string }
+const statement = (item: GovernedMemory) => ({
+  id: item.id, kind: 'statement' as const, attributeKey: item.topic, goalId: item.goalId, status: item.status,
+  content: item.content, category: item.category, expiresAt: item.expiresAt, revision: item.revision, sourceIds: item.sourceMessageIds,
+})
+type MemoryEntry = ReturnType<typeof statement> | DerivedMemory
+type MemoryRead = { ticketId: string; scope: Scope; workspaceVersion: number; evidence: UsedMemoryEvidence; source?: SourceReadScope }
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const fingerprint = (item: MemoryEntry) => digest(item.kind === 'feedback'
+  ? { ...item, window: undefined } // The cutoff's clock advances even when the persisted sample set is identical.
+  : item)
 
 /** Governs SDK proposals and serves only current, owned, applicable SQLite memories to planning callers. */
 export class MemoryService {
   private busy: Promise<unknown> | undefined
   private closed = false
+  private readonly reads = new Map<string, MemoryRead>()
   constructor(private readonly store: AlongStore, private readonly backend: MemoryBackend) {}
 
   /** One batch per call. The stage-E scheduler repeats while processed>0, without overlapping work. */
@@ -77,6 +93,8 @@ export class MemoryService {
     const verified = evidence as MemorySource[]
     // Return the user's actual words as content: an LLM cannot smuggle invented facts into an otherwise valid quote.
     if (!verified.some(source => source.text.includes(candidate.quote))) return false
+    if (candidate.assertion === 'explicit' && /[?？]\s*$/.test(candidate.quote)) return false
+    if (verified.some(source => source.feedbackGoalId !== undefined && source.feedbackGoalId !== candidate.goalId)) return false
     if (candidate.goalId !== undefined && !verified.every(source => source.goalIds.includes(candidate.goalId!))) return false
     if (candidate.backendIds.some(id => !backendIds.includes(id))) throw new Error('unknown SDK reference')
     const sourceSeq = Math.max(...verified.map(source => source.seq))
@@ -107,9 +125,13 @@ export class MemoryService {
     if (candidate.expiresAt && Date.parse(candidate.expiresAt) <= now) status = 'candidate'
     if (status === 'active') {
       const unresolved = current.filter(item => item.id !== same?.id && !candidate.replaces.includes(item.id))
-      if (current.some(item => candidate.conflictsWith.includes(item.id)) || unresolved.length) {
+      const conflicts = current.filter(item => candidate.conflictsWith.includes(item.id))
+      if (conflicts.length) {
         status = 'conflict'
-        for (const item of current) memory.setStatus(userId, item.id, 'conflict')
+        for (const item of conflicts) memory.setStatus(userId, item.id, 'conflict')
+      } else if (unresolved.length) {
+        // A classifier topic alone cannot invalidate an existing statement.
+        status = 'candidate'
       } else {
         for (const id of candidate.replaces) memory.setStatus(userId, id, 'superseded')
       }
@@ -153,24 +175,86 @@ export class MemoryService {
       && (item.goalId === undefined || item.goalId === scope.goalId))
       .sort((a, b) => b.sourceSeq - a.sourceSeq || b.revision - a.revision)
   }
+  private derived(scope: { userId: string; goalId?: string }): DerivedMemory[] {
+    return scope.goalId === undefined ? [] : derivedMemories(this.store, scope.userId, scope.goalId, Date.now())
+  }
+  /** Deterministic keyset pagination, independent of the embedding index. */
+  list(scope: Scope, cursor?: string, limit = 10, ticketId?: string) {
+    if (this.closed) throw new Error('memory service closed')
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('invalid memory list limit')
+    const statements = this.store.memory.effective(scope.userId, scope.goalId).map(statement)
+    const rows = [...statements, ...this.derived(scope)].sort((a, b) => a.id.localeCompare(b.id, 'en'))
+    const page = rows.filter(item => cursor === undefined || item.id > cursor).slice(0, limit + 1)
+    return { items: this.present(scope, page.slice(0, limit), ticketId), next_cursor: page.length > limit ? page[limit - 1]!.id : null }
+  }
+  /** Returns a projection only after the existing private read rechecks the bound scope and source. */
+  sourceObservation(scope: SourceReadScope, requestId: string): DerivedMemory | undefined {
+    if (this.closed) throw new Error('memory service closed')
+    const read = this.store.sources.getRead(scope, requestId)
+    return read ? tradingMemory(this.store, scope.userId, scope.goalId, read) : undefined
+  }
+  present<T extends MemoryEntry>(scope: Scope, items: T[], ticketId?: string, source?: SourceReadScope): (T & { evidence_id?: string })[] {
+    if (!ticketId || !items.length) return items
+    const workspaceVersion = this.store.workspace(scope.userId).version
+    return items.map(item => {
+      if (item.status !== 'active') return item
+      const evidence = { id: item.id, kind: item.kind, sourceIds: item.sourceIds, fingerprint: fingerprint(item) }
+      const evidenceId = 'me_' + digest([ticketId, scope.userId, scope.goalId, workspaceVersion, item.id, evidence.fingerprint]).slice(0, 40)
+      this.reads.delete(evidenceId)
+      this.reads.set(evidenceId, { ticketId, scope, workspaceVersion, evidence, source })
+      if (this.reads.size > 2048) this.reads.delete(this.reads.keys().next().value!)
+      return { ...item, evidence_id: evidenceId }
+    })
+  }
+  verifyEvidence(scope: Scope, ticketId: string, ids: string[]): UsedMemoryEvidence[] | undefined {
+    const version = this.store.workspace(scope.userId).version
+    const statements = this.store.memory.effective(scope.userId, scope.goalId).map(statement)
+    const derived = this.derived(scope)
+    const used: UsedMemoryEvidence[] = []
+    for (const id of new Set(ids)) {
+      const read = this.reads.get(id)
+      if (!read || read.ticketId !== ticketId || read.workspaceVersion !== version
+        || read.scope.userId !== scope.userId || read.scope.goalId !== scope.goalId) return undefined
+      const current = read.source ? this.sourceObservation(read.source, read.evidence.sourceIds[0]!)
+        : [...statements, ...derived].find(item => item.id === read.evidence.id)
+      if (!current || current.status !== 'active' || fingerprint(current) !== read.evidence.fingerprint) return undefined
+      used.push(read.evidence)
+    }
+    return used
+  }
+  feedbackVisible(userId: string, goalId: string | undefined, taskId: string | undefined, messageId: string): boolean {
+    return !this.store.memory.blocked(userId, messageId) &&
+      !(goalId && taskId && this.store.memory.derivedWithdrawn(userId, feedbackMemoryId(goalId, taskId), goalId))
+  }
   /** Synchronous and local. Chat history and goals/tasks are deliberately untouched (D13/D16). */
-  forget(scope: { userId: string; goalId?: string }, memoryId: string): { withdrawnIds: string[] } {
+  forget(scope: Scope & { ticketId?: string }, memoryId: string): { withdrawnIds: string[] } {
     if (this.closed) throw new Error('memory service closed')
     if (scope.goalId !== undefined) this.store.memory.assertGoal(scope.userId, scope.goalId)
+    const receivedPrivate = scope.goalId !== undefined && scope.ticketId !== undefined && memoryId === tradingMemoryId(scope.goalId)
+      && [...this.reads.values()].some(read => read.ticketId === scope.ticketId && read.scope.userId === scope.userId
+        && read.scope.goalId === scope.goalId && read.evidence.id === memoryId && read.workspaceVersion === this.store.workspace(scope.userId).version)
+    if (scope.goalId !== undefined && memoryId.startsWith('dmem_') && (receivedPrivate
+      || this.derived(scope).some(item => item.id === memoryId)
+      || this.store.memory.derivedWithdrawn(scope.userId, memoryId, scope.goalId))) {
+      this.store.memory.forgetDerived(scope.userId, memoryId, scope.goalId)
+      return { withdrawnIds: [memoryId] }
+    }
     const item = this.store.memory.memories(scope.userId).find(memory => memory.id === memoryId)
     if (!item || (item.goalId !== undefined && item.goalId !== scope.goalId)) throw new Error('memory resource not found')
     return { withdrawnIds: this.store.memory.forget(scope.userId, memoryId) }
   }
   /** Host context builder: current facts and labelled history stay distinct; unrelated old conversation remains readable. */
   context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope: { userId: string; goalId?: string }, messages: T[]): {
-    messages: T[]; memories: GovernedMemory[]; history: GovernedMemory[]
+    messages: T[]; memories: GovernedMemory[]; history: GovernedMemory[]; derived: DerivedMemory[]
   } {
     return { messages: messages.filter(message => message.userId === scope.userId && this.store.memory.contextAllowed(scope.userId, message.id, message.text)),
-      memories: this.store.memory.effective(scope.userId, scope.goalId), history: this.history(scope).slice(0, 20) }
+      memories: this.store.memory.effective(scope.userId, scope.goalId), history: this.history(scope).slice(0, 20),
+      derived: this.derived(scope).slice(0, 8) }
   }
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.reads.clear()
     await this.backend.close()
     await this.busy?.catch(() => {})
   }

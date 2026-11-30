@@ -10,6 +10,7 @@ import type { AlongStore } from './store.ts'
 import { ensureSourceGoalReview,sourceReviewChangeRefusal,assertSourceReviewWrite } from './source-goal-review.ts'
 import { SourceEventSchema } from './source-state.ts'
 import { taskReviewChangeRefusal,assertTaskReviewWrite } from './task-repair.ts'
+import type { UsedMemoryEvidence } from './memory/model.ts'
 
 /** Server-bound identity from the Host's pairing session; never taken from a request body. */
 export interface AlongIdentity { userId: string; deviceId: string }
@@ -30,6 +31,7 @@ export interface AlongInboxModule { acceptEvent(envelope: AlongEventEnvelope, id
 export interface AlongCommitScope {
   userId: string; allowedGoalId?: string
   ticketId?: string; assignmentId?: string; workId?: string; triggerEventId?: string; requireReminderPlan?: boolean; requireTaskTrigger?:boolean
+  memoryEvidence?: UsedMemoryEvidence[]
 }
 /** Structural shape of a ChangeSet submission (design §4.4); the validated original arrives from the changeset module. */
 export interface AlongChangeSetInput {
