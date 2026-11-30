@@ -21,7 +21,7 @@ import { LINK } from './goal-event-link.ts'
 import { routeInstruction, recurringChoice } from './task-suggestion.ts'
 import { sleepMandate, sleepTarget, stepMandate } from './task-health-day.ts'
 import { HEALTH_RULE, healthRuleMandate } from './task-health-rule.ts'
-import { ARRANGEMENT } from './task-occurrence.ts'
+import { ARRANGEMENT, recurringOccurrence, weeklyActivity } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
 import { z } from 'zod'
 import { healthSnapshotSuperseded, healthFactTypes } from './health-facts.ts'
@@ -381,12 +381,12 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         return refuse('invalid','occurrence_requires_current_chat')
       if (!item || item.steps || item.sleep || item.health || item.revision!==op.expected_revision || task.trigger?.actor!=='user') return refuse('conflicted','occurrence_changed')
       if (op.action==='skip') {
-        if (!item.weekly || task.status!=='open' || item.result!=='pending' || op.original_event_id ||
+        if (!recurringOccurrence(item) || task.status!=='open' || item.result!=='pending' || op.original_event_id ||
             Date.parse(item.arrangement.prepare_at)>Date.now() || Date.parse(item.arrangement.confirm_until??'')<=Date.now() ||
             !/跳过|不去|取消本次|skip|sit .* out/i.test(op.evidence))
           return refuse('invalid','invalid_occurrence_skip')
       } else if (!op.original_event_id || item.actionEventId!==op.original_event_id ||
-          !(item.weekly?task.status==='open':task.status===(item.result==='completed'?'done':'cancelled') && store.taskRevisionOrigin(task.id,task.currentRevision)===op.original_event_id) ||
+          !(recurringOccurrence(item)?task.status==='open':task.status===(item.result==='completed'?'done':'cancelled') && store.taskRevisionOrigin(task.id,task.currentRevision)===op.original_event_id) ||
           !/误|点错|弄错|撤销|撤回|恢复|undo|mistake|accident/i.test(op.evidence))
         return refuse('invalid','invalid_occurrence_correction')
     }
@@ -465,7 +465,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         const id=op.fields.route_choice!.occurrence_id
         const occurrence=id?store.occurrences.byId(scope.userId,op.task_id,id):existing?.occurrence
         if(!occurrence || occurrence.steps || occurrence.sleep || occurrence.health || existing?.status!=='open' || (id?occurrence.result!=='pending':
-          !occurrence.weekly || !recurringChoice(message.text,choice))) return refuse('invalid','invalid_route_scope')
+          !weeklyActivity(occurrence) || !recurringChoice(message.text,choice))) return refuse('invalid','invalid_route_scope')
       }
     }
     const reminder=fields.arrangement?.remind_at
@@ -473,9 +473,9 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       if (weekly) {
         if (weekly.reminder?.state!=='scheduled' || !reminder || !weekly.reminder.evidence || !/提醒|通知|remind|notify/i.test(weekly.reminder.evidence) ||
             planError(weekly.reminder,reminder,'weekly',fields.content??'',userMessage)) return refuse('invalid','weekly_reminder_requires_mandate')
-      } else if (!target?.weekly || !target.arrangement.remind_at) return refuse('invalid','weekly_reminder_requires_mandate')
+      } else if (!target || !weeklyActivity(target) || !target.arrangement.remind_at) return refuse('invalid','weekly_reminder_requires_mandate')
     }
-    if (weekly || existing?.occurrence?.weekly) {
+    if (weekly || weeklyActivity(existing?.occurrence)) {
       if (trigger?.actor!=='user'||trigger.kind!=='waiting'||trigger.resume!=='user_input'||trigger.conditions?.length||
           fields.scheduled_at||fields.repeat||plan&&plan!=='keep'&&plan.state!=='off')
         return refuse('invalid','weekly_activity_requires_untimed_user_task')
@@ -483,11 +483,11 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
           !supportsWeeklyActivity(userMessage.text,weekly.evidence,weekly.action,fields.content??'',fields.arrangement.scheduled_at,userMessage.timezone) ||
           Date.parse(fields.arrangement.scheduled_at)<Date.now()-7*86400000))
         return refuse('invalid','weekly_activity_requires_current_mandate')
-      if (op.op==='task.update' && fields.arrangement && (!target?.weekly || target.revision!==reference?.revision ||
+      if (op.op==='task.update' && fields.arrangement && (!target || !weeklyActivity(target) || target.revision!==reference?.revision ||
           !['pending','unconfirmed'].includes(target.result))) return refuse('conflicted','occurrence_changed')
     }
-    if (reference && (!target?.weekly || !fields.arrangement)) return refuse('invalid','invalid_occurrence_reference')
-    if (fields.arrangement || existing?.occurrence) {
+    if (reference && (!weeklyActivity(target) || !fields.arrangement)) return refuse('invalid','invalid_occurrence_reference')
+    if (fields.arrangement || existing?.occurrence && !existing.occurrence.reminderRepeat) {
       if (trigger?.actor!=='user' || (fields.repeat && fields.repeat!=='once') || (existing && store.health.daily(existing.id)))
         return refuse('invalid','single_manual_arrangement_required')
       if (op.op==='task.update' && op.fields.status!==undefined)
@@ -838,9 +838,10 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       const item=store.occurrences.byId(scope.userId,task.id,op.occurrence_id)!
       if (op.action==='skip') store.occurrences.settle(item,'ignored',message!.eventId)
       else store.occurrences.undo(item,op.original_event_id!)
-      const revision=item.weekly?task.currentRevision:store.appendTaskRevision({userId:scope.userId,taskId:task.id,
+      const recurring=recurringOccurrence(item)
+      const revision=recurring?task.currentRevision:store.appendTaskRevision({userId:scope.userId,taskId:task.id,
         status:'open',basisChangeset:changesetId,originEventId,completedFeedbackEventId:null})
-      if (!item.weekly) {
+      if (!recurring) {
         const trigger=store.triggers.get(scope.userId,task.id)
         if (trigger) store.triggers.put(store.assertTaskOwner(scope.userId,task.id),trigger.definition,input.input_version)
       }
