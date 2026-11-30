@@ -96,7 +96,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           return { status: 'rejected', event_id: eventId ?? '', reason: externalReason(reason) }
         }
 
-        // a0 — explicit refusals before parsing (§2.2.1a0): goal mutation is chat-only (D4/BC-01-06) and a body
+        // a0 — explicit refusals before parsing (§2.2.1a0): the inbox rejects client goal mutations and a body
         // claiming identity must never reach the schema (BC-07-04; the interface layer refuses first, this
         // keeps the same check for direct callers).
         if (typeof raw?.event_type === 'string' && CLIENT_FORBIDDEN_EVENT_TYPES.has(raw.event_type)) {
@@ -139,9 +139,12 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           if (!(error instanceof OwnershipError)) throw error
           return reject('ownership', envelope.event_id)
         }
+        const taskId = envelope.task_id ?? feedback?.task_id
+        const taskGoal = taskId ? store.getTask(identity.userId, taskId)?.goalId : undefined
+        if (store.isGoalDeleted(envelope.goal_id) || store.isGoalDeleted(taskGoal))
+          return reject('ownership', envelope.event_id)
         if (workspaceWrite && workspace.version > 0) {
-          const taskId = envelope.task_id ?? feedback?.task_id
-          const goalId = envelope.goal_id ?? (taskId ? store.getTask(identity.userId, taskId)?.goalId : undefined)
+          const goalId = envelope.goal_id ?? taskGoal
           const parent = envelope.causation_id && store.getMessage(identity.userId, `msg:${identity.userId}:${envelope.causation_id}`)
           if ((goalId && store.getGoal(identity.userId, goalId)?.status !== 'active') ||
               (parent && parent.seq <= workspace.messageSeq)) {
@@ -210,6 +213,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           try {
             conversationRoot = store.conversationRoot(identity.userId, envelope.causation_id)
             const associated = store.conversationGoal(identity.userId, conversationRoot)
+            if (store.isGoalDeleted(associated)) return reject('ownership', envelope.event_id)
             if (associated !== undefined && goalId !== undefined && associated !== goalId) return reject('ownership', envelope.event_id)
             goalId ??= associated
           } catch (error) {
