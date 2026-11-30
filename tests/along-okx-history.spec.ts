@@ -71,6 +71,12 @@ it('validates the real Host fixture and does not permit incomplete or raw payloa
 it('new history after a completed summary review dispatches once, reads actual scoped data and saves private research without a fake web source',async()=>{
  const f=await readyHistory();expect(await f.deliver()).toMatchObject({status:200,body:{status:'accepted',state:'ready'}})
  const ready=await f.h.runTool(f.due.session,'along_source_read',{provider:'okx',capability:'trading_history',max_age_seconds:1800});expect(ready).toMatchObject({state:'ready',data:{totals:f.data.totals}})
+ expect(ready.memory_observation).toMatchObject({kind:'observation',attributeKey:'okx.trading_history',
+  goalId:f.goal.id,sourceIds:[f.read.request_id],evidence_id:expect.stringMatching(/^me_/),
+  data:{fillCount:f.data.totals.fills,complete:f.data.coverage.complete}})
+ expect(JSON.stringify(ready.memory_observation)).not.toContain(f.data.sampleBills[0].billId)
+ const sourceScope=f.along.healthFollowup.sourceScope(f.due.ticket.id)
+ expect(f.along.memory.sourceObservation({...sourceScope,goalId:'another_goal'},String(f.read.request_id))).toBeUndefined()
  await expect(f.h.runTool(f.due.session,'along_task_finish',{outcome:'keep',types:[],reason:'不允许省略实际私有证据',text:'即使是文字也不能跳过读取证明'})).rejects.toThrow('actual fresh source_request_id')
  const finish={outcome:'keep',types:[],reason:'已根据真实报告保存费用分量与覆盖限制，策略归属仍需本人',text:'普通交易分量不能代表全账户收益；需要本人提供策略规则和映射再比较策略。',source_request_id:f.read.request_id}
  expect(await f.h.runTool(f.due.session,'along_task_finish',finish)).toMatchObject({status:'recorded',reused:false});expect(await f.h.runTool(f.due.session,'along_task_finish',finish)).toMatchObject({status:'recorded',reused:true})

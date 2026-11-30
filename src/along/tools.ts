@@ -156,7 +156,9 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         scope()
         if(!host.healthFollowup)throw new Error('task execution unavailable')
         const bound=host.healthFollowup.sourceScope(ticketId)
-        return store.sources.createRead(bound,args)
+        const result=store.sources.createRead(bound,args)
+        const observation=result.state==='ready'?host.memory?.sourceObservation(bound,result.request_id):undefined
+        return observation?{...result,memory_observation:host.memory!.present(bound,[observation],ticketId,bound)[0]}:result
       }}),
     alongTool({name:'along_task_context',description:'Read the actual single task occurrence dispatched by the host, its trigger/executor/capability and current revisions. This also records that you read its evaluated context. It is not a claim that the human acted. No model-selected identities or task ids.',
       schema:z.object({}).strict(),execute:async()=>{
@@ -164,10 +166,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const context=host.healthFollowup?.taskContext(ticketId)
         if(!context)throw new Error('no task execution is bound to this planning work; persist triggers, read them back, reply and report ready so the Host can dispatch the occurrence separately')
         const detail=store.goalDetail(context.task.userId,context.task.goalId)
+        const memoryScope={userId:context.task.userId,goalId:context.task.goalId}
+        const memory=host.memory?.context(memoryScope,[])
         return {task:taskView(context.task),trigger:context.definition?.definition,
           occurrence_id:context.occurrence?.id,execution_key:context.occurrence?.id??context.dispatch.eventId,
           goal:{current_revision:detail.goal.currentRevision,input_version:store.inputVersion(detail.goal.id),title:detail.revision?.title,context:detail.revision?.context},
-          observations:context.observed.summaries.map(summaryView)}
+          observations:context.observed.summaries.map(summaryView),
+          ...(memory?.derived.length?{memory_observations:host.memory!.present(memoryScope,memory.derived,ticketId)}:{})}
       }}),
     ]:[]),
     ...(execution?.actor==='agent'&&execution.capability==='calculation'?[alongTool({name:'along_calculate',description:'Execute this host-bound calculation occurrence using bounded exact arithmetic with units, persist its scoped receipt for along_task_finish. Input facts/assumptions are separate from arithmetic correctness. This tool is unavailable to planning tickets.',
@@ -238,7 +243,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     ...automatic,
     ...(host.memory ? memoryTools(host.memory, () => {
       const bound = scope()
-      return { userId: bound.userId, goalId: bound.allowedGoalId }
+      return { userId: bound.userId, goalId: bound.allowedGoalId, ticketId }
     }) : []),
     alongTool({
       name: 'along_goal_read',
@@ -266,7 +271,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     }),
     alongTool({
       name: 'along_conversation_read',
-      description: 'Read one page of the bound goal\'s conversation, newest page first, chronologically inside a page by seq; pass next_before_seq to page further back. Includes only direct conversation in messages; task-event facts are separately labelled task_feedback, never user chat. Includes timestamps, effective memories and status-labelled memory_history. Current explicit intent takes priority; use source order and meaning to understand updates.',
+      description: 'Read one page of the bound goal\'s conversation, newest page first, chronologically inside a page by seq; pass next_before_seq to page further back. Only direct conversation is in messages. Includes effective memories, status-labelled memory_history, task_feedback, and scoped memory_observations. Observations describe past evidence; current explicit intent takes priority.',
       schema: z.object({
         before_seq: z.number().int().min(0).optional().describe('Copy next_before_seq from the previous page.'),
         limit: z.number().int().min(1).max(50).optional().describe('Messages per page, 20 by default and 50 at most.'),
@@ -282,20 +287,24 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
           ? store.conversationContextPage(bound.userId, bound.allowedGoalId!, args.before_seq, limit)
           : { items: history.slice(-limit), nextCursor: history.length > limit ? String(history.at(-limit)!.seq) : undefined }
         const conversation=page.items.filter(message=>message.audience==='conversation')
-        const feedback=page.items.filter(message=>message.audience==='background').map(message=>{
+        const feedback=page.items.filter(message=>message.audience==='background').flatMap(message=>{
           const source=store.findInboxEvent(bound.userId,message.eventId)!
+          const goalId=source.goalId??(source.taskId?store.getTask(bound.userId,source.taskId)?.goalId:undefined)
+          if(host.memory&&!host.memory.feedbackVisible(bound.userId,goalId,source.taskId,message.id))return []
           const payload=source.payload as {occurrence_id?:string;expected_revision?:number;suggestion_id?:string;suggestion_version?:number}|null
-          return {event_id:message.eventId,source:'task_event',kind:source.kind,task_id:source.taskId,
+          return [{event_id:message.eventId,source:'task_event',kind:source.kind,task_id:source.taskId,
             ...(payload?.suggestion_id?{suggestion_id:payload.suggestion_id,suggestion_version:payload.suggestion_version}:{}),
             ...(payload?.occurrence_id?{occurrence_id:payload.occurrence_id,expected_revision:payload.expected_revision}:{}),
-            text:message.text,at:message.occurredAt??message.receivedAt}
+            text:message.text,at:message.occurredAt??message.receivedAt}]
         })
-        const context = host.memory?.context({ userId: bound.userId, goalId: bound.allowedGoalId }, conversation)
+        const memoryScope = { userId: bound.userId, goalId: bound.allowedGoalId }
+        const context = host.memory?.context(memoryScope, conversation)
         const timezone=page.items.at(-1)?.timezone??[...page.items].reverse().find(m=>m.timezone)?.timezone
         let civil:Record<string,string>={}
         if(timezone)try {civil={local_now:new Intl.DateTimeFormat('sv-SE',{timeZone:timezone,dateStyle:'full',timeStyle:'long',hourCycle:'h23'}).format(new Date()),
           local_weekday:new Intl.DateTimeFormat('en-US',{timeZone:timezone,weekday:'long'}).format(new Date())}}catch{/* Never invent a civil clock for an unknown zone. */}
-        return { timezone, now:new Date().toISOString(),...civil, ...(context ? { memories: context.memories, memory_history: context.history } : {}), task_feedback:feedback, messages: (context?.messages ?? conversation).map(message =>
+        return { timezone, now:new Date().toISOString(),...civil, ...(context ? { memories: context.memories, memory_history: context.history,
+          ...(context.derived.length?{memory_observations:host.memory!.present(memoryScope,context.derived,ticketId)}:{}) } : {}), task_feedback:feedback, messages: (context?.messages ?? conversation).map(message =>
             ({ seq: message.seq, event_id: message.eventId, role: message.role, text: message.text, at: message.occurredAt ?? message.receivedAt })),
           ...(page.nextCursor !== undefined ? { next_before_seq: Number(page.nextCursor) } : {}) }
       },
@@ -389,6 +398,8 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         reason: ALONG_REASON_SCHEMA.describe('One-sentence change note the user will see.'),
         derived_from_changeset: ALONG_ID_SCHEMA.optional()
           .describe('For「改回去」: the applied ChangeSet whose goal snapshot is restored; fields must match or be omitted.'),
+        memory_evidence: z.array(z.string().regex(/^me_[a-f0-9]{40}$/)).min(1).max(8).optional()
+          .describe('If memory decided this change, supply its evidence_id from this ticket’s reads. Existing user mandate is still required.'),
         ops: TOOL_OPS_SCHEMA.describe('Each new task needs its typed trigger. For task.update put the task numeric base_revision beside op/task_id, outside fields; fields contains actual changes. A timing edit preserves trigger:"keep" or supplies the full typed trigger. Only time triggers need scheduled_at/reminder_plan; repeat once/daily/weekly belongs beside scheduled_at, never inside reminder_plan. A scheduled plan has state/source/explanation, original evidence/action and optional recurrence_source. Use custom and omit metric for qualitative goals. Numeric goals require their actual metric.'),
       }).strict(),
       invalidArguments:error=>{
@@ -407,10 +418,19 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
           throw new Error('no goal is bound to this ticket; only a ChangeSet whose first op is goal.create can be committed')
         }
         const ops = ALONG_OPS_SCHEMA.parse(args.ops.map(op => op.op === 'goal.create' && op.domain === 'custom' ? { ...op, metric: null } : op))
-        const result = host.service.commitChangeSet(
-          { ...args, ops, ...(bound.allowedGoalId !== undefined ? { goal_id: bound.allowedGoalId } : {}) }, { ...bound, requireReminderPlan:true,requireTaskTrigger:true })
+        const { memory_evidence, ...input } = args
+        const result = store.atomic(() => {
+          const replay=store.changeSetByIdempotencyKey(bound.userId,input.idempotency_key)
+          const memoryEvidence=memory_evidence&&!replay
+            ? host.memory?.verifyEvidence({userId:bound.userId,goalId:bound.allowedGoalId},ticketId,memory_evidence) : undefined
+          if(memory_evidence&&!replay&&!memoryEvidence) return {status:'invalid' as const,reason:'memory_evidence_unavailable'}
+          return host.service.commitChangeSet(
+            { ...input, ops, ...(bound.allowedGoalId !== undefined ? { goal_id: bound.allowedGoalId } : {}) },
+            { ...bound, requireReminderPlan:true,requireTaskTrigger:true, ...(memoryEvidence?{memoryEvidence}:{}) })
+        })
         if (result.status === 'invalid') {
           const guidance:Record<string,string> = {
+            memory_evidence_unavailable:'Re-read current scoped memory in this ticket. Use only evidence_id values from that read; if evidence changed, reassess the proposed action.',
             reminder_requires_user_chat:'No operation was written. If an original accepted same-goal user instruction already authorizes arranging this reminder, read it and later corrections with along_conversation_read; reference that event_id in reminder_plan.evidence_event_id with its exact evidence and meaningful action, preserving current constraints and cadence. A background review is not itself new authority, but does not require new chat solely because it is background. Do not invent or revive authority. If the actual original mandate is absent, revoked or insufficient, keep/wait and name that concrete gap.',
             task_completion_requires_executor:'Only the Host-dispatched Agent occurrence can complete this task with actual tool evidence. Stop editing its status/content. Finish the current planning reply/report ready to release the goal; the durable trigger will execute separately.',
             task_execution_already_settled:'This Agent execution already finished under the same input. Its result belongs in task detail; do not rewrite the stable task or retry a status edit. Reply from the actual result and finish the planning ticket.',

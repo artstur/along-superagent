@@ -1,7 +1,7 @@
 {
   "kind": "synthetic-source-assembly",
-  "sha256": "ee5727ea0704fa1d43c799cb316868434f8066afd56bb46e962ce8ccfe122941",
-  "characters": 8448,
+  "sha256": "909a06b1eb8729e9266b56b3b7d28ec1d8a89361bfdfedd6213b87a56e30d25b",
+  "characters": 8489,
   "parts": [
     {
       "key": "along/shared",
@@ -9,7 +9,7 @@
     },
     {
       "key": "along/worker",
-      "sha256": "e7c34c37e9c89f5232db5bd3d621acdc7032f22d7a9aadabaefc3dd02c33e0a1"
+      "sha256": "0afcd8ff157f2060fc0acf93f0c4e3181732d26456fa17a80f2d3f01a177f437"
     },
     {
       "key": "along/task-due",

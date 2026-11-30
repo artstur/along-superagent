@@ -63,6 +63,9 @@ it('assembles memory in Runtime and exposes scoped, strict, lossless tools with 
   expect(WORK_TOOLS).toEqual(expect.arrayContaining(['along_memory_search', 'along_memory_forget']))
   const recalled = await h.runTool(worker, 'along_memory_search', { query: '什么时候运动' })
   expect(recalled).toMatchObject({ degraded: false, memories: [{ content: source.text }] })
+  expect(await h.runTool(worker, 'along_memory_list', {})).toMatchObject({
+    items: [{ kind: 'statement', content: source.text, evidence_id: expect.stringMatching(/^me_/) }], next_cursor: null,
+  })
   expect(recalled).toStrictEqual(JSON.parse(JSON.stringify(recalled)))
   await expect(h.runTool(worker, 'along_memory_search', { query: '运动', user_id: 'forged' })).rejects.toThrow()
   search.mockRejectedValue(new Error('SDK unavailable'))
@@ -71,6 +74,39 @@ it('assembles memory in Runtime and exposes scoped, strict, lossless tools with 
   await h.stop(); host = undefined
   expect(close).toHaveBeenCalledOnce()
   expect(() => store.counts(USER)).toThrow()
+}, 25_000)
+
+it.each(['上午', '下午'])('uses the bound feedback for the next training plan (%s) and records its evidence', async time => {
+  const { h, store, headers } = await configured()
+  const goal = store.insertGoal({ userId: USER, domain: 'custom' })
+  store.appendGoalRevision({ userId: USER, goalId: goal.id, title: '规律训练', status: 'active' })
+  store.ensureInputVersion(USER, goal.id)
+  const task = store.insertTask({ userId: USER, goalId: goal.id, content: '安排下一次训练' })
+  store.appendTaskRevision({ userId: USER, taskId: task.id })
+  const note = `下次训练更适合放在${time}`
+  const feedback = { event_id: 'training_feedback', schema_version: '1', event_type: 'along.message', kind: 'task.feedback',
+    task_id: task.id, occurred_at: new Date().toISOString(), timezone: 'Asia/Shanghai',
+    payload: { event_type: 'along.message', kind: 'task.feedback', task_id: task.id, note } }
+  expect((await h.alongApi('POST', 'events', feedback, headers)).body).toMatchObject({ status: 'accepted' })
+  expect((await h.alongApi('POST', 'events', feedback, headers)).body).toMatchObject({ status: 'duplicate' })
+  store.markDelivered(`along:${USER}:training_feedback`, new Date().toISOString())
+  const worker = await dispatch(h, headers, 'training_plan', '请参考我刚给的反馈，更新下一次训练的内容，先不用设提醒。', goal.id)
+  const context = await h.runTool(worker, 'along_conversation_read', {})
+  if (!Array.isArray(context.memory_observations)) throw new Error('missing memory observations')
+  const evidence = context.memory_observations.find((item: { kind: string }) => item.kind === 'feedback')
+  expect(evidence).toMatchObject({ sampleCount: 1, data: { recent: [{ note }] }, sourceIds: ['training_feedback'] })
+  // Synthetic planner chooses the label from the actual tool output, holding the instruction and task constant.
+  const chosen = evidence.data.recent[0].note.includes('上午') ? '上午' : '下午'
+  const submission = { idempotency_key: 'training_plan_update', base_revision: 1, input_version: store.inputVersion(goal.id),
+    reason: '参考用户的训练时间反馈', ops: [{ op: 'task.update', task_id: task.id, base_revision: 1,
+      fields: { content: `安排${chosen}训练`, reminder_plan: { state: 'off', reason: 'untimed' } } }] }
+  expect(await h.runTool(worker, 'along_changes_commit', { ...submission, memory_evidence: ['me_' + '0'.repeat(40)] }))
+    .toMatchObject({ status: 'invalid', reason: 'memory_evidence_unavailable' })
+  const applied = await h.runTool(worker, 'along_changes_commit', { ...submission, memory_evidence: [evidence.evidence_id] })
+  expect(applied).toMatchObject({ status: 'applied' })
+  expect(store.getTask(USER, task.id)?.content).toBe(`安排${time}训练`)
+  expect(store.changeSetsByGoal(USER, goal.id).items.find(item => item.id === applied.changeset_id)?.result)
+    .toMatchObject({ memory_evidence: [{ kind: 'feedback', id: evidence.id, sourceIds: ['training_feedback'] }] })
 }, 25_000)
 
 it('forgets a requested memory while retaining unrelated older context, raw history and existing tasks', async () => {

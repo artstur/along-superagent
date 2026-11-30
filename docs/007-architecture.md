@@ -407,9 +407,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/model.ts` | Strict memory proposals, governed states, evidence and backend port contracts |
 | `src/along/memory/schema.ts` | Additive schema-2 governance, suppression, cleanup, logical-operation and SDK-attempt tables |
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
-| `src/along/memory/service.ts` | Batched extraction governance, scoped recall, immediate withdrawal, conservative planner history filtering and SQLite fallback |
+| `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
+| `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
 | `src/along/memory/hy-client.ts` | Private persistent Python JSONL owner with explicit environment allow-list, timeout termination and restart |
-| `src/along/memory/tools.ts` | Runtime-registered host-bound memory search/forget tools with strict JSON output |
+| `src/along/memory/tools.ts` | Runtime-registered host-bound memory list, search and forget tools |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
