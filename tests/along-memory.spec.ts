@@ -562,3 +562,128 @@ describe('backend failures stay diagnosable', () => {
     expect(JSON.stringify(await service.runBatch(USER))).not.toContain('sk-secret-value')
   })
 })
+
+describe('user-facing memory document', () => {
+  const now = new Date('2026-11-30T12:00:00Z')
+  const section = (text: string, evidence: {memory_id:string;revision:number}[], goal_id?: string) => ({
+    theme:'activities', ...(goal_id ? {goal_id} : {}), paragraphs:[[{text,evidence}]],
+  })
+  function seed(text:string, topic:string, goalId?:string, extra:Partial<MemoryCandidate> = {}) {
+    const source=message(text,goalId)
+    return store.memory.save(USER,candidate(source.id,text,{topic,goalId,...extra}),source.seq,extra.backendIds??[],'active')
+  }
+  const ref=(item:{id:string;revision:number})=>({memory_id:item.id,revision:item.revision})
+
+  it('reads originals, checks scope and meaning, and immediately replaces an incorrect published sentence', async () => {
+    const light=seed('我偏好轻徒步','徒步偏好')
+    const difficult=seed('梧桐山对我来说难度偏高','徒步难度')
+    const scoped=seed('这个训练计划只在工作日提醒我','训练计划',GOAL)
+    seed('我暂时每晚走路','短期偏好',undefined,{expiresAt:'2026-11-29T23:00:00Z'})
+    store.appendGoalRevision({userId:USER,goalId:GOAL,title:'训练计划',status:'active'})
+    const original=store.memoryDocument.read(USER,now)
+    expect(original.updated_at).toBeNull()
+    expect(JSON.stringify(original)).toContain(light.content)
+    expect(JSON.stringify(original)).not.toContain('暂时')
+    expect(store.memoryDocument.read(OTHER,now).sections).toEqual([])
+    const wrong='你不喜欢梧桐山。'
+    const paraphrase='你更喜欢轻徒步。'
+    const summarize=vi.fn(async ({goals})=>goals.length
+      ? [section('你每个工作日都练三次。',[ref(scoped)],GOAL)]
+      : [section(paraphrase,[ref(light)]),section(wrong,[ref(difficult)]),
+        section('你每天徒步两次。',[{memory_id:'fabricated',revision:1}]),
+        section('你工作日训练。',[ref(scoped)])])
+    const verify=vi.fn(async ({sentences})=>sentences.map(({text}:{text:string})=>!text.includes('三次')))
+    store.memoryDocument.queue(USER,now)
+    await store.memoryDocument.run(USER,now,{summarize,verify},()=>true,()=>now)
+    const published=store.memoryDocument.read(USER,now)
+    expect(published).toMatchObject({updated_at:now.toISOString(),sections:expect.arrayContaining([
+      {title:'活动偏好',paragraphs:[paraphrase,wrong]},{title:'训练计划',paragraphs:[scoped.content]},
+    ])})
+    expect(JSON.stringify(published)).not.toMatch(/fabricated|三次|你工作日训练|memory_id/)
+    expect(verify).toHaveBeenCalledTimes(2)
+    const eventId='fix-document'
+    const text='我的记忆里「你不喜欢梧桐山」这句写错了'
+    expect(createInbox(store).acceptEvent({event_id:eventId,schema_version:'1',event_type:'along.user_message',
+      occurred_at:now.toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.user_message',text}},
+    {userId:USER,deviceId:'d_memory'}).status).toBe('accepted')
+    expect(store.memoryDocument.correct(USER,eventId,'你更喜欢轻徒步',now)).toBe('needs_sentence')
+    expect(store.memoryDocument.correct(USER,eventId,'你不喜欢梧桐山',now)).toBe('corrected')
+    expect(store.memoryDocument.correct(USER,eventId,'你不喜欢梧桐山',now)).toBe('corrected')
+    const revised=store.memoryDocument.read(USER,now)
+    expect(revised.updated_at).toBeNull()
+    expect(JSON.stringify(revised)).toContain(difficult.content)
+    expect(JSON.stringify(revised)).not.toContain(wrong)
+    expect(store.memory.effective(USER).find(item=>item.id===difficult.id)?.revision).toBe(difficult.revision)
+    store.memory.forget(USER,light.id)
+    store.appendGoalRevision({userId:USER,goalId:GOAL,title:'训练计划',status:'archived'})
+    expect(JSON.stringify(store.memoryDocument.read(USER,now))).not.toMatch(/轻徒步|训练计划/)
+  })
+
+  it('retries a pending summary after reopen and refuses a late result after workspace reset', async () => {
+    const fact=seed('我经常散步','平时运动')
+    const good=[section('你经常散步。',[ref(fact)])]
+    const verify=vi.fn(async ()=>[true])
+    const fail=vi.fn(async ()=>{throw Error('synthetic timeout')})
+    store.memoryDocument.queue(USER,now)
+    await store.memoryDocument.run(USER,now,{summarize:fail,verify},()=>true,()=>now)
+    expect(store.memoryDocument.due(USER,now)).toBe(false)
+    expect(store.memoryDocument.read(USER,now).updated_at).toBeNull()
+    const before=store.memoryDocument.read(USER,now)
+    store.close()
+    store=new AlongStore(path)
+    expect(store.memoryDocument.read(USER,now)).toEqual(before)
+    const next=new Date(now.getTime()+61_000)
+    let resolve!:(value:unknown)=>void
+    const summarize=vi.fn(()=>new Promise(resolveValue=>{resolve=resolveValue}))
+    const running=store.memoryDocument.run(USER,next,{summarize,verify},()=>true,()=>next)
+    expect(summarize).toHaveBeenCalledOnce()
+    store.resetWorkspace(USER,'reset-mid-summary',0)
+    resolve(good)
+    await running
+    const reset=store.memoryDocument.read(USER,next)
+    expect(reset.workspace_version).toBe(1)
+    expect(reset.updated_at).toBeNull()
+    expect(JSON.stringify(reset)).toContain(fact.content)
+    expect(JSON.stringify(reset)).not.toContain('你经常散步')
+    summarize.mockResolvedValue(good)
+    store.memoryDocument.queue(USER,next)
+    await store.memoryDocument.run(USER,next,{summarize,verify},()=>true,()=>next)
+    const done=store.memoryDocument.read(USER,next)
+    expect(done.updated_at).toBe(next.toISOString())
+    store.memoryDocument.queue(USER,next)
+    await store.memoryDocument.run(USER,next,{summarize,verify},()=>true,()=>next)
+    expect(summarize).toHaveBeenCalledTimes(2)
+    expect(store.memoryDocument.read(USER,next)).toEqual(done)
+  })
+
+  it('backfills processed evidence with a separate cursor, preserves newer preferences and combines indexed recall', async () => {
+    const old=message('我喜欢晨跑')
+    const extra=message('我也喜欢轻徒步')
+    const newer=message('我现在更喜欢晚上跑步')
+    response=()=>({backendIds:['sdk-node'],candidates:[candidate(newer.id,newer.text)]})
+    await service.runBatch(USER)
+    const neverProcessed=message('这条留给增量维护')
+    const next=new Date('2026-11-30T12:00:00Z')
+    backend.backfill=vi.fn(async ()=>{throw Error('synthetic timeout')})
+    const failed=await service.runBackfill(USER,()=>true,()=>next)
+    expect(failed).toMatchObject({cursor:0,processed:0,reason:'memory_backfill_unavailable'})
+    expect(await service.runBackfill(USER,()=>true,()=>next)).toBeUndefined()
+    next.setTime(next.getTime()+61_000)
+    backend.backfill=vi.fn(async ({sources}:Parameters<NonNullable<MemoryBackend['backfill']>>[0])=>{
+      expect(sources.map(item=>item.id)).toEqual([old.id,extra.id,newer.id])
+      return [candidate(old.id,old.text,{backendIds:[],sourceMessageIds:[old.id,newer.id]}),candidate(extra.id,extra.text,{topic:'活动偏好',backendIds:[]})]
+    })
+    expect(await service.runBackfill(USER,()=>true,()=>next)).toMatchObject({cursor:newer.seq,processed:3,saved:1})
+    response=()=>({backendIds:[],candidates:[]})
+    expect(await service.runBatch(USER)).toMatchObject({processed:1})
+    backend.backfill=vi.fn(async ({sources}:Parameters<NonNullable<MemoryBackend['backfill']>>[0])=>{
+      expect(sources.map(item=>item.id)).toEqual([neverProcessed.id])
+      return []
+    })
+    expect(await service.runBackfill(USER,()=>true,()=>next)).toMatchObject({cursor:neverProcessed.seq,pending:false})
+    expect(await service.runBackfill(USER,()=>true,()=>next)).toBeUndefined()
+    const recalled=await service.search({userId:USER},'运动')
+    expect(recalled.degraded).toBe(false)
+    expect(recalled.memories.map(item=>item.content)).toEqual([newer.text,extra.text])
+  })
+})

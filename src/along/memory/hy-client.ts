@@ -40,6 +40,13 @@ export class HyMemoryBackend implements MemoryBackend {
     assertAlongDataIsolation(realOrParent(options.envFile), realOrParent(options.workerRoot))
   }
   extract(input: ExtractionInput): Promise<ExtractionResult> { return this.call('extract', input) as Promise<ExtractionResult> }
+  backfill(input: Parameters<NonNullable<MemoryBackend['backfill']>>[0]): Promise<unknown> { return this.call('backfill', input) }
+  summarize(input: Parameters<NonNullable<MemoryBackend['summarize']>>[0]): Promise<unknown> {
+    return this.call('document_summary', input)
+  }
+  verify(input: Parameters<NonNullable<MemoryBackend['verify']>>[0]): Promise<unknown> {
+    return this.call('document_verify', input)
+  }
   search(input: { userId: string; query: string; limit: number }): Promise<string[]> { return this.call('search', input) as Promise<string[]> }
   async clearUser(userId: string): Promise<void> { await this.call('clear', { userId }) }
   async stats(userId: string): Promise<{ llm: number; embeddings: number }> {
