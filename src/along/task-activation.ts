@@ -32,6 +32,10 @@ export class TaskActivation {
     const row=this.host.store.triggers.get(dispatch.userId,dispatch.due.taskId)
     return !row||this.executorAvailable(row)
   }
+  manualActionReady(task:TaskRow):boolean {
+    const row=this.host.store.triggers.get(task.userId,task.id)
+    return Boolean(row?.definition.actor==='user'&&row.state!=='cancelled'&&this.conditions(row).ready)
+  }
   private conditions(row:TriggerRow):ConditionResult {
     const tokens:string[]=[]
     for(const condition of row.definition.conditions??[]) {
@@ -54,7 +58,9 @@ export class TaskActivation {
     }
     const task=store.getTask(row.userId,c.task_id)
     if(!task||task.goalId!==row.goalId||task.status==='cancelled')return {ready:false,token:'',reason:'等待前置任务完成'}
-    const completed=store.triggers.dependencyFact(row.userId,task.id)
+    const reminder=task.occurrence?.reminderRepeat?store.occurrences.latestReminderCompletion(row.userId,task.id):undefined
+    const completed=task.occurrence?.reminderRepeat?(reminder&&{id:String(reminder.id),completionEventId:String(reminder.event_id),
+      completedAt:String(reminder.completed_at),createdAt:String(reminder.completed_at),outcome:'completed'}):store.triggers.dependencyFact(row.userId,task.id)
     const dependent=store.getTask(row.userId,row.taskId)
     if(completed&&store.health.daily(task.id)&&dependent&&Date.parse(completed.completedAt??completed.createdAt)<Date.parse(dependent.createdAt))
       return {ready:false,token:'',reason:'等待前置周期任务本次完成'}

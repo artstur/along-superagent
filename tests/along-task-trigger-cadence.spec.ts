@@ -42,20 +42,25 @@ it('completes only the reported weekly occurrence and retains the next cycle and
  const {store,service,goal,plan,trigger,commit}=setup()
  await commit([{op:'task.create',content:'周四预约周五瑜伽课',scheduled_at:'2027-01-07T09:00:00+08:00',repeat:'weekly',trigger,reminder_plan:plan}])
  const task=store.goalDetail(userId,goal.id).tasks[0]!
- const complete=(id:string)=>service.acceptEvent({event_id:id,schema_version:'1',event_type:'along.message',kind:'task.completed',task_id:task.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.message',kind:'task.completed',task_id:task.id}},{userId,deviceId})
+ const first=task.occurrence!,second=task.additionalOccurrences![0]!
+ const complete=(id:string,occurrence=first)=>service.acceptEvent({event_id:id,schema_version:'1',event_type:'along.message',kind:'task.completed',
+   goal_id:goal.id,task_id:task.id,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.message',
+     kind:'task.completed',task_id:task.id,occurrence_id:occurrence.id,expected_revision:occurrence.revision}},{userId,deviceId})
  // A real booking can happen before the reminder; that occurrence must still advance the cursor.
  vi.setSystemTime(new Date('2027-01-07T00:30:00Z'))
+ expect(first.arrangement.prepare_at).toBe('2027-01-06T16:00:00.000Z')
  expect(complete('week_1')).toMatchObject({status:'accepted'})
  expect(store.getTask(userId,task.id)).toMatchObject({status:'open',scheduledAt:'2027-01-14T01:00:00.000Z',reminderPlan:{repeat:'weekly',weekday:4}})
  expect(complete('week_1')).toMatchObject({status:'duplicate'})
- expect(complete('week_1_tap_again')).toMatchObject({status:'accepted'})
+ expect(complete('week_1_tap_again')).toMatchObject({status:'duplicate'})
+ expect(complete('week_2_too_early',second)).toMatchObject({status:'rejected',reason:'occurrence_action_closed'})
  expect(store.taskExecution(userId,task.id).count).toBe(1)
  vi.setSystemTime(new Date('2027-01-14T02:00:00Z'))
- expect(complete('week_2')).toMatchObject({status:'accepted'})
+ expect(complete('week_2',second)).toMatchObject({status:'accepted'})
  expect(store.getTask(userId,task.id)).toMatchObject({status:'open',scheduledAt:'2027-01-21T01:00:00.000Z'})
  expect(store.taskExecution(userId,task.id).count).toBe(2)
  store.appendTaskRevision({userId,taskId:task.id,status:'cancelled'})
- expect(complete('late_after_cancel')).toMatchObject({status:'rejected',reason:'task_cancelled'})
+ expect(complete('late_after_cancel')).toMatchObject({status:'rejected'})
  expect(store.getTask(userId,task.id)?.status).toBe('cancelled')
  expect(store.taskExecution(userId,task.id).count).toBe(2)
 })

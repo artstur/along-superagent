@@ -23,6 +23,8 @@ import { EVENT_ID_SHAPE, EVENT_SCHEMA_VERSION, EventEnvelopeSchema, HEALTH_SUMMA
   type BoundIdentity, type EventEnvelope, type EventReceipt, type HealthSummaryPayload } from './envelope.ts'
 import { OwnershipError, type AlongStore, type InboxEventInput } from './store.ts'
 import { nextDailyTime } from './task-schedule.ts'
+import { recurringOccurrence } from './task-occurrence.ts'
+import { TaskActivation } from './task-activation.ts'
 
 /** Goal mutation is a chat concern (D4): no client event may carry it (BC-01-06's refusal lives here). */
 const CLIENT_FORBIDDEN_EVENT_TYPES = new Set(['along.goal.updated', 'along.goal.archived'])
@@ -79,7 +81,7 @@ function saveHealthSummaries(store: AlongStore, userId: string, envelope: EventE
  * classification here starts from the untrusted input. The facade's structural contract (`AlongInboxModule`)
  * is satisfied without importing it (§4.3: factories depend on the store one-way only).
  */
-export function createInbox(store: AlongStore): { acceptEvent(input: unknown, identity: BoundIdentity): EventReceipt } {
+export function createInbox(store: AlongStore,activation=new TaskActivation({store})): { acceptEvent(input: unknown, identity: BoundIdentity): EventReceipt } {
   return {
     acceptEvent(input, identity) {
       // One savepoint for the whole machine: dedup, business rows, the delivery queue row and the Inbox row
@@ -160,6 +162,12 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
         }
         const action=feedback?.kind==='task.completed'||feedback?.kind==='task.ignored'
         if (action && feedbackTask && store.occurrences.requiresData(feedbackTask.id)) return reject('task_completion_requires_data',envelope.event_id)
+        if (action && feedbackTask && (feedback.occurrence_id || feedbackTask.occurrence ||
+            feedbackTask.reminderPlan?.state==='scheduled' && feedbackTask.reminderPlan.repeat!=='once' &&
+            feedbackTask.trigger?.actor==='user' && feedbackTask.trigger.kind==='time')) {
+          store.refreshOccurrenceDeadlines(identity.userId,receivedAt)
+          feedbackTask=store.assertTaskOwner(identity.userId,feedbackTask.id)
+        }
         let redundantAction=false
         if (feedback?.kind==='suggestion.accepted' || feedback?.kind==='suggestion.ignored') {
           if (!feedbackTask || feedback.task_id!==envelope.task_id || feedbackTask.goalId!==envelope.goal_id) return reject('suggestion_changed',envelope.event_id)
@@ -174,17 +182,17 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           if (!feedbackTask || !feedback.occurrence_id || feedbackTask.goalId!==envelope.goal_id ||
               store.getGoal(identity.userId,feedbackTask.goalId)?.status!=='active')
             return reject('occurrence_scope_changed',envelope.event_id)
-          store.refreshOccurrenceDeadlines(identity.userId,receivedAt)
           occurrence=store.occurrences.byId(identity.userId,feedbackTask.id,feedback.occurrence_id)
           if (!occurrence) return reject('occurrence_scope_changed',envelope.event_id)
           redundantAction=occurrence.revision===feedback.expected_revision!+1 && (
-            feedback.kind==='task.completed' && occurrence.result==='completed' && (occurrence.weekly?feedbackTask.status==='open':feedbackTask.status==='done') ||
-            feedback.kind==='task.ignored' && (occurrence.weekly?occurrence.result==='skipped'&&feedbackTask.status==='open':occurrence.result==='ignored'&&feedbackTask.status==='cancelled'))
+            feedback.kind==='task.completed' && occurrence.result==='completed' && (recurringOccurrence(occurrence)?feedbackTask.status==='open':feedbackTask.status==='done') ||
+            feedback.kind==='task.ignored' && (recurringOccurrence(occurrence)?occurrence.result==='skipped'&&feedbackTask.status==='open':occurrence.result==='ignored'&&feedbackTask.status==='cancelled'))
           if (!redundantAction && (feedbackTask.status!=='open' || occurrence.revision!==feedback.expected_revision ||
               feedbackTask.trigger?.actor!=='user')) return reject('occurrence_changed',envelope.event_id)
           const a=occurrence.arrangement
           const historical=occurrence.result==='unconfirmed' && feedback.kind==='task.completed'
           if (!redundantAction && !historical && (occurrence.result!=='pending' || receivedAt<a.prepare_at ||
+              occurrence.reminderRepeat && !activation.manualActionReady(feedbackTask) ||
               feedback.kind==='task.completed' && (receivedAt<a.action_at || a.action_until && receivedAt>=a.action_until)))
             return reject('occurrence_action_closed',envelope.event_id)
         }
@@ -233,7 +241,7 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           // `message_id` with the original never collides (§2.2.6). The text falls back server-side so the
           // non-empty constraint always has a source.
           const text = feedback.note !== undefined && feedback.note.trim() !== '' ? feedback.note
-            : feedback.suggestion_id ? (feedback.kind==='suggestion.accepted'?'已接受建议':'已忽略建议') : feedback.kind==='task.ignored' ? `${occurrence?.weekly?'已跳过':'已忽略'}本次安排：${occurrence?.arrangement.title??feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
+            : feedback.suggestion_id ? (feedback.kind==='suggestion.accepted'?'已接受建议':'已忽略建议') : feedback.kind==='task.ignored' ? `${occurrence&&recurringOccurrence(occurrence)?'已跳过':'已忽略'}本次安排：${occurrence?.arrangement.title??feedbackTask.content}` : feedback.kind === 'task.completed' ? `任务完成反馈：${feedbackTask.content}` : '任务反馈'
           const message = store.appendMessage({ userId: identity.userId, eventId: envelope.event_id,
             role: 'user', direction: 'inbound', audience:'background', text, occurredAt: envelope.occurred_at, timezone: envelope.timezone,
             messageId: envelope.message_id, causationId: envelope.causation_id,
@@ -242,9 +250,16 @@ export function createInbox(store: AlongStore): { acceptEvent(input: unknown, id
           if (occurrence && action) {
             const completed=feedback.kind==='task.completed'
             store.occurrences.settle(occurrence,completed?'completed':'ignored',envelope.event_id)
-            const status=occurrence.weekly?'open':completed?'done':'cancelled'
-            const revision=occurrence.weekly?feedbackTask.currentRevision:store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,status,
+            const recurring=recurringOccurrence(occurrence)
+            const status=recurring?'open':completed?'done':'cancelled'
+            let revision=recurring?feedbackTask.currentRevision:store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,status,
               originEventId:envelope.event_id,...(completed?{completedFeedbackEventId:envelope.event_id}:{})})
+            const at=feedbackTask.scheduledAt,due=occurrence.arrangement.scheduled_at
+            const mandate=occurrence.reminderRepeat&&store.health.daily(feedbackTask.id)
+            if (mandate && occurrence.result==='pending' && at && Date.parse(at)<=Date.parse(due)) {
+              const next=nextDailyTime(due,mandate.zone,Date.parse(due),mandate.wallTime,mandate.weekday)
+              revision=store.appendTaskRevision({userId:identity.userId,taskId:feedbackTask.id,scheduledAt:next,originEventId:envelope.event_id})
+            }
             store.appendSync({userId:identity.userId,goalId:feedbackTask.goalId,taskId:feedbackTask.id,kind:'task_updated',
               payload:{task_id:feedbackTask.id,goal_id:feedbackTask.goalId,status,revision,occurrence_id:occurrence.id}})
           } else if (feedback.kind === 'task.completed'&&feedbackTask.status!=='cancelled') {
