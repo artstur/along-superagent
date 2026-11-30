@@ -1,5 +1,6 @@
 /** Long-term memory contracts. Identities are supplied by the host, never by extraction output. */
 import { z } from 'zod'
+import type { MemoryDocumentModel } from './document.ts'
 
 export const MemoryCandidateSchema = z.object({
   quote: z.string().trim().min(1).max(2000),
@@ -37,7 +38,8 @@ export interface ExtractionResult {
   requestId?: string; candidates: unknown[]; backendIds: string[]
 }
 /** A single host-owned Python client, shared by all operations; never exposed to workers. */
-export interface MemoryBackend {
+export interface MemoryBackend extends Partial<MemoryDocumentModel> {
+  backfill?(input: Omit<ExtractionInput, 'operationId' | 'attemptId'>): Promise<unknown>
   extract(input: ExtractionInput): Promise<ExtractionResult>
   search(input: { userId: string; query: string; limit: number }): Promise<string[]>
   clearUser(userId: string): Promise<void>

@@ -409,6 +409,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/model.ts` | Strict memory proposals, governed states, evidence and backend port contracts |
 | `src/along/memory/schema.ts` | Additive schema-2 governance, suppression, cleanup, logical-operation and SDK-attempt tables |
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
+| `src/along/memory/document.ts` | Account memory document, verified prose and correction state |
 | `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
 | `src/along/memory/repair.ts` | Read-only preparation and transactional revalidation of a selected legacy memory repair plan |

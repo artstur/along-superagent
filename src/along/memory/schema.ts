@@ -56,3 +56,30 @@ CREATE TABLE IF NOT EXISTS memory_cleanup (
   created_at TEXT NOT NULL
 );
 `
+
+/** User-facing document state and independent historical review checkpoints. */
+export const MEMORY_DOCUMENT_DDL = `
+CREATE TABLE IF NOT EXISTS memory_document (
+  user_id TEXT PRIMARY KEY REFERENCES user(id),
+  workspace_version INTEGER NOT NULL DEFAULT 0,
+  format_version INTEGER NOT NULL DEFAULT 1,
+  input_hash TEXT,
+  body TEXT NOT NULL DEFAULT '[]',
+  content_hash TEXT,
+  updated_at TEXT,
+  pending_hash TEXT,
+  retry_at TEXT,
+  failures INTEGER NOT NULL DEFAULT 0,
+  corrections TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS memory_backfill (
+  user_id TEXT NOT NULL REFERENCES user(id),
+  workspace_version INTEGER NOT NULL,
+  strategy_version INTEGER NOT NULL,
+  through_seq INTEGER NOT NULL,
+  cursor INTEGER NOT NULL,
+  retry_at TEXT,
+  failures INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, workspace_version, strategy_version)
+);
+`
