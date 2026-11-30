@@ -11,6 +11,8 @@ export const ALONG_SCHEMA_VERSION = 24
 export const ALONG_OLDEST_SCHEMA = 1
 
 export const nicknameRevisionKey = (userId: string): string => `nickname_revision:${userId}`
+export const GOAL_DELETED_PREFIX = 'goal_deleted:'
+export const goalDeleteReceiptPrefix = (userId: string): string => `goal_delete_receipt:${userId}:`
 
 /**
  * The full baseline schema (version 1). Every statement is idempotent (`IF NOT EXISTS`) so opening an

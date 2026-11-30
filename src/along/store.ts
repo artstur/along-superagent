@@ -14,7 +14,8 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isoTime } from '../core/model.ts'
 import { migrateAlongSchema } from './migrate.ts'
-import { nicknameRevisionKey } from './schema.ts'
+import { GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
+import { EVENT_ID_SHAPE } from './envelope.ts'
 import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
 import { MemoryStore } from './memory/store.ts'
@@ -636,6 +637,7 @@ export class AlongStore {
   isCurrentChatInput(userId: string, eventId: string, goalId?: string): boolean {
     const source = this.getMessage(userId, `msg:${userId}:${eventId}`)
     if (!source || source.audience !== 'conversation' || source.role !== 'user' || source.seq <= this.workspace(userId).messageSeq) return false
+    if (this.isGoalDeleted(goalId) || this.isGoalDeleted(this.goalForMessage(userId, source.id))) return false
     if (goalId !== undefined) {
       this.assertGoalOwner(userId,goalId)
       return !this.one(`SELECT 1 FROM message m JOIN message_goal_link l ON l.message_id=m.id AND l.goal_id=?
@@ -651,11 +653,84 @@ export class AlongStore {
 
   /** Current chat work is proved by its persisted message, and background work by its active goal. */
   isWorkspaceWorkCurrent(userId: string, eventId?: string, goalId?: string): boolean {
+    const eventGoalId = eventId === undefined ? undefined : this.goalForEvent(userId, eventId)
+    if (this.isGoalDeleted(goalId) || this.isGoalDeleted(eventGoalId)) return false
     const workspace = this.workspace(userId)
     if (workspace.version === 0) return true
     const message = eventId && this.getMessage(userId, `msg:${userId}:${eventId}`)
     if (message) return message.seq > workspace.messageSeq
     return goalId !== undefined && this.getGoal(userId, goalId)?.status === 'active'
+  }
+
+  isGoalDeleted(goalId?: string): boolean {
+    return goalId !== undefined && !!this.one('SELECT 1 FROM meta WHERE key=?', GOAL_DELETED_PREFIX + goalId)
+  }
+
+  /** The durable association also covers the conversation that created the goal. */
+  goalForEvent(userId: string, eventId: string): string | undefined {
+    const event = this.findInboxEvent(userId, eventId)
+    return event?.goalId ?? (event?.taskId ? this.getTask(userId, event.taskId)?.goalId : undefined) ??
+      this.goalForMessage(userId, `msg:${userId}:${eventId}`)
+  }
+
+  private goalForMessage(userId: string, messageId: string): string | undefined {
+    const row = this.one('SELECT goal_id FROM message_goal_link WHERE user_id=? AND message_id=? ORDER BY goal_id LIMIT 1',
+      userId, messageId)
+    return row ? this.text(row.goal_id) : undefined
+  }
+
+  private deletedGoalDetail(userId: string, goalId: string): GoalDetail {
+    const {id, currentRevision, createdAt, updatedAt} = this.assertGoalOwner(userId, goalId)
+    return {
+      goal: {id, userId, domain: 'custom', status: 'archived', currentRevision, createdAt, updatedAt},
+      revision: {goalId, userId, revision: currentRevision, status: 'archived', title: '已删除的目标', createdAt: updatedAt},
+      tasks: [], recentChangesets: [], dataSources: [],
+    }
+  }
+
+  private goalConversationId(userId: string, originEventId?: string): string | undefined {
+    const origin = originEventId ? this.getMessage(userId, `msg:${userId}:${originEventId}`) : undefined
+    const root = origin?.role === 'user' ? origin.causationId ?? origin.eventId : undefined
+    return root && EVENT_ID_SHAPE.test(root) ? root : undefined
+  }
+
+  deleteGoal(userId: string, goalId: string, requestId: string, expectedVersion: number, ticketIds: () => string[]) {
+    return this.atomic(() => {
+      const goal = this.assertGoalOwner(userId, goalId)
+      if (this.workspace(userId).version !== expectedVersion) return undefined
+      const receiptKey = goalDeleteReceiptPrefix(userId) + requestId
+      const previous = this.one('SELECT value FROM meta WHERE key=?', receiptKey)
+      if (previous && previous.value !== goalId) return undefined
+      if (!this.isGoalDeleted(goalId)) {
+        if (goal.status !== 'active') throw new OwnershipError()
+        this.enqueueWorkspaceTicketCleanup(userId, ticketIds())
+        for (const row of this.all("SELECT id FROM user_task WHERE user_id=? AND goal_id=? AND status='open'", userId, goalId)) {
+          this.appendTaskRevision({ userId, taskId: this.text(row.id), status: 'cancelled', scheduledAt: null, originEventId: requestId })
+        }
+        const revision = this.currentGoalRevision(goalId)
+        this.appendGoalRevision({ userId, goalId, title: revision?.title ?? '', metric: revision?.metric,
+          context: revision?.context, status: 'archived', originEventId: requestId })
+        this.raiseInputVersion(userId, goalId, requestId)
+        this.run("UPDATE delivery SET status='filtered',last_error='goal_deleted' WHERE user_id=? AND status IN ('pending','failed') AND (" +
+          "event_id IN (SELECT e.event_id FROM event_inbox e LEFT JOIN user_task t ON t.id=e.task_id AND t.user_id=e.user_id " +
+          "WHERE e.user_id=? AND (e.goal_id=? OR t.goal_id=?)) OR " +
+          "event_id IN (SELECT m.event_id FROM message m JOIN message_goal_link l ON l.message_id=m.id WHERE l.user_id=? AND l.goal_id=?))",
+          userId, userId, goalId, goalId, userId, goalId)
+        this.run('DELETE FROM health_review_schedule WHERE user_id=? AND goal_id=?', userId, goalId)
+        this.run('DELETE FROM goal_progress WHERE user_id=? AND goal_id=?', userId, goalId)
+        this.run('INSERT INTO meta(key,value) VALUES(?,?)', GOAL_DELETED_PREFIX + goalId, userId)
+        this.appendSync({userId, goalId, kind: 'goal_updated', payload: {deleted: true}})
+      }
+      this.run('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)', receiptKey, goalId)
+      return {request_id: requestId, goal_id: goalId, workspace_version: expectedVersion,
+        conversation_id: this.goalConversationId(userId, goal.originEventId)}
+    })
+  }
+
+  private enqueueWorkspaceTicketCleanup(userId: string, ticketIds: string[]): void {
+    for (const ticketId of ticketIds) {
+      this.run('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)', WORKSPACE_TICKET_CLEANUP_PREFIX + ticketId, userId)
+    }
   }
 
   /** Resets an authenticated user's workspace and persists the receipt and cleanup together. */
@@ -670,9 +745,7 @@ export class AlongStore {
         return receipt.version === expectedVersion + 1 ? receipt : undefined
       }
       if (current.version !== expectedVersion) return undefined
-      for (const ticketId of ticketIds?.() ?? []) {
-        this.run('INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)', WORKSPACE_TICKET_CLEANUP_PREFIX + ticketId, userId)
-      }
+      this.enqueueWorkspaceTicketCleanup(userId, ticketIds?.() ?? [])
       const originEventId = requestId
       for (const row of this.all("SELECT id FROM user_task WHERE user_id=? AND status='open'", userId)) {
         this.appendTaskRevision({ userId, taskId: this.text(row.id), status: 'cancelled', scheduledAt: null, originEventId })
@@ -759,6 +832,19 @@ export class AlongStore {
     const goals=new Map<string,GoalDetail>()
     return { ...page, items: page.items.map(item => {
       const message = item.messageId === undefined ? undefined : this.getMessage(userId, item.messageId)
+      const goalId = item.goalId ?? (message && this.goalForMessage(userId, message.id))
+      if (goalId && this.isGoalDeleted(goalId)) {
+        let snapshot = goals.get(goalId)
+        if (!snapshot) {
+          snapshot = this.deletedGoalDetail(userId, goalId)
+          goals.set(goalId, snapshot)
+        }
+        const root = message?.causationId ?? (message?.role === 'user' ? message.eventId : undefined)
+        const conversation_id = root && EVENT_ID_SHAPE.test(root)
+          ? root : this.goalConversationId(userId, this.getGoal(userId, goalId)?.originEventId)
+        return { seq: item.seq, userId, goalId, kind: 'goal_updated', createdAt: item.createdAt,
+          payload: { deleted: true, snapshot, conversation_id } }
+      }
       if (item.goalId && !goals.has(item.goalId)) {
         const detail=this.readGoalDetail(userId,item.goalId)
         detail.recentChangesets=detail.recentChangesets.flatMap(change=>{
@@ -849,15 +935,16 @@ export class AlongStore {
     const limit = pageLimit(cursor.limit)
     const key = decodeKeyCursor(cursor.cursor)
     const rows = key === undefined
-      ? this.all('SELECT * FROM goal WHERE user_id = ? ORDER BY updated_at DESC, id DESC LIMIT ?', userId, limit)
-      : this.all('SELECT * FROM goal WHERE user_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) ORDER BY updated_at DESC, id DESC LIMIT ?',
-        userId, key[0], key[0], key[1], limit)
+      ? this.all('SELECT * FROM goal WHERE user_id=? AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?||goal.id) ORDER BY updated_at DESC,id DESC LIMIT ?', userId, GOAL_DELETED_PREFIX, limit)
+      : this.all('SELECT * FROM goal WHERE user_id=? AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?||goal.id) AND (updated_at < ? OR (updated_at = ? AND id < ?)) ORDER BY updated_at DESC,id DESC LIMIT ?',
+        userId, GOAL_DELETED_PREFIX, key[0], key[0], key[1], limit)
     const items = rows.map(row => this.goalRow(row))
     const last = items.at(-1)
     return { items, nextCursor: items.length === limit && last ? encodeKeyCursor(last.updatedAt, last.id) : undefined }
   }
   /** Goal detail: current revision, the goal's tasks, and the most recent change notes. */
   goalDetail(userId: string, goalId: string): GoalDetail {
+    if (this.isGoalDeleted(goalId)) return this.deletedGoalDetail(userId, goalId)
     this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
     return this.readGoalDetail(userId,goalId)
   }
@@ -991,7 +1078,7 @@ export class AlongStore {
   listTasks(userId: string, filter: TaskFilter = {}, cursor: PageCursor = { limit: 50 }): Page<TaskRow> {
     const limit = pageLimit(cursor.limit)
     if (filter.goalId !== undefined) this.assertGoalOwner(userId, filter.goalId)
-    const conditions = ['user_id = ?'], values: unknown[] = [userId]
+    const conditions = ['user_id = ?', 'NOT EXISTS (SELECT 1 FROM meta WHERE key=?||user_task.goal_id)'], values: unknown[] = [userId, GOAL_DELETED_PREFIX]
     if (filter.goalId !== undefined) { conditions.push('goal_id = ?'); values.push(filter.goalId) }
     if (filter.automatic) conditions.push(`status!='cancelled' AND EXISTS (SELECT 1 FROM task_trigger r
       WHERE r.task_id=user_task.id AND r.user_id=user_task.user_id AND json_extract(r.definition,'$.actor')='agent')`)
@@ -1008,10 +1095,10 @@ export class AlongStore {
             UNION ALL SELECT h.task_id,h.id,h.result,json_object('scheduled_at',h.start_at),h.end_at
               FROM task_health_day h JOIN user_task s ON s.id=h.task_id WHERE s.status='open' OR h.result IN ('completed','missed')
           ) o ON o.task_id=t.id
-        WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND
+        WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?||t.goal_id) AND
           ((o.id IS NULL AND t.status='done') OR (o.end_at IS NULL AND (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open')) OR o.end_at<=?)
       ) WHERE (? IS NULL OR (history_at,history_id)<(?,?)) ORDER BY history_at DESC,history_id DESC LIMIT ?`,
-        userId,filter.goalId,filter.goalId,new Date().toISOString(),key?.[0],key?.[0],key?.[1],limit)
+        userId,filter.goalId,filter.goalId,GOAL_DELETED_PREFIX,new Date().toISOString(),key?.[0],key?.[0],key?.[1],limit)
       const items=rows.map(row=>{
         const task=this.taskRow(row)
         delete task.additionalOccurrences

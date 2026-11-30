@@ -373,6 +373,21 @@ export class Runtime extends Service implements SourceHost {
     return { get along() { return runtime.along?.service },
       ready: () => runtime.alongPumpStop !== undefined && runtime.alongSourceAvailable(),
       workspaceTicketIds: userId => runtime.store.tickets.idsForActor(ALONG_SOURCE, userId),
+      goalTicketIds: (userId, goalId) => {
+        const workspace = runtime.along!.service.alongStore
+        return runtime.store.tickets.idsForActor(ALONG_SOURCE, userId).filter(ticketId => {
+          const ticket = runtime.store.tickets.get(ticketId)
+          if (!ticket) return false
+          const work = workspace.getWorkLink(ticketId)
+          const trigger = runtime.store.triggers.get(ticket.origin.triggerId)
+          const taskId = work?.taskId ?? trigger?.meta.task_id
+          const eventId = work?.eventId ?? eventIdFromTriggerId(ticket.origin.triggerId)
+          const associated = work?.goalId ?? (typeof taskId === 'string' ? workspace.getTask(userId, taskId)?.goalId : undefined) ??
+            (typeof trigger?.meta.goal_id === 'string' ? trigger.meta.goal_id : undefined) ??
+            (eventId ? workspace.goalForEvent(userId, eventId) : undefined)
+          return associated === goalId
+        })
+      },
       requestPass: () => runtime.passes.request(),
       bridgeToken: runtime.along?.bridgeToken, settings: runtime.settings }
   }
