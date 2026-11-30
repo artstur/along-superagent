@@ -21,6 +21,7 @@ import { DATA_SOURCE_CATALOG, DATA_SOURCE_INPUT } from './data-sources.ts'
 import { alongTool } from './tool.ts'
 import { alongArgumentRecovery } from './argument-recovery.ts'
 import type { MemoryService } from './memory/service.ts'
+import { LOCATION_READ_INPUT, readLocation } from './location.ts'
 import { memoryTools } from './memory/tools.ts'
 import { createHash } from 'node:crypto'
 import type { Tool } from '../app/tools/tool.ts'
@@ -322,6 +323,12 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const page = store.listTasks(bound.userId, { goalId: bound.allowedGoalId, status: args.status,history:args.history }, { limit: 100,cursor:args.cursor })
         return { tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
       },
+    }),
+    alongTool({
+      name: 'along_location_read',
+      description: 'Read this user’s newest synced iPhone location or a bounded page of system-reported visits when relevant to the request. Use the observation time and horizontal accuracy. A stale location is historical; missing visits do not imply absence. Location is personal context and should not be sent to public search as raw coordinates.',
+      schema: LOCATION_READ_INPUT,
+      execute: async args => readLocation(store, scope().userId, args),
     }),
     alongTool({
       name: 'along_health_read',

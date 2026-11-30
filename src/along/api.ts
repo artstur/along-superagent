@@ -25,6 +25,7 @@ import { UserError } from '../core/index.ts'
 import type { AlongEventEnvelope, AlongEventReceipt, AlongIdentity, AlongService } from './service.ts'
 import { OwnershipError } from './store.ts'
 import { TaskReviewError } from './task-repair.ts'
+import { acceptLocation, LOCATION_EVENT_TYPE } from './location.ts'
 import { SourceStateError } from './source-state.ts'
 
 /** What the Runtime assembly hands this API: the business service (503 until assembled), the bridge token read
@@ -162,6 +163,7 @@ function receiptResponse(receipt: AlongEventReceipt): AlongSourceResponse {
  * (the inbox owns the envelope schema), with two explicit interface-layer refusals ahead of it (a0 + event id). */
 function acceptEvent(service: AlongService | undefined, identity: AlongIdentity, body: unknown): AlongSourceResponse {
   if (claimsIdentity(body)) return rejectedReceipt(body, 'identity_in_body')
+  if (isRecord(body) && body.event_type === LOCATION_EVENT_TYPE) return rejectedReceipt(body, 'native_source_route_required')
   if (!isRecord(body) || typeof body.event_id !== 'string' || !EVENT_ID_SHAPE.test(body.event_id)) {
     return rejectedReceipt(body, 'invalid_envelope')
   }
@@ -208,6 +210,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
+  if (method === 'POST' && path === 'location-events') return receiptResponse(acceptLocation(store, identity, await body()))
   if (method === 'POST' && path === 'profile') {
     const input = ProfileSchema.parse(await body())
     return ok('nickname' in input ? store.setUserNickname(identity, input.nickname, input.revision) : store.userProfile(identity))
