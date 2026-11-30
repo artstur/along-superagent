@@ -552,6 +552,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
 | `tests/along-task-schedule.spec.ts` | Calendar gaps, overlaps, catch-up and one-off intent |
 | `tests/along-health-context.spec.ts` | Strict aggregate context, scalar compatibility, observation semantics and schema15 preservation |
+| `tests/along-device-memory.spec.ts` | Health reading deduplication, comparable authorized trading windows, grant isolation and schema25 memory |
 | `tests/along-health-daily.spec.ts` | Civil-time/DST review scheduling, persisted next-day identity and restart deduplication |
 | `tests/along-health-model-live.spec.ts` | Explicit opt-in real-model decisions on isolated synthetic health Runtime/tool scenarios; no default network calls |
 | `tests/along-result-presentation.spec.ts` | Product display authority/length boundaries and complete legacy-body preservation |
