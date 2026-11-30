@@ -437,6 +437,9 @@ export class Runtime extends Service implements SourceHost {
     const maintenance = new AlongMaintenance({ store: alongStore, memory, repo: this.store,
       engine: () => this.engine, settings: () => this.store.settings(), available: () => !!this.machine.alongMemory,
       time: () => this.machine.alongMaintenanceTime?.get() ?? '03:00',
+      backfillEnabled: userId => this.machine.alongMemory?.backfillUsers?.includes(userId) === true,
+      reportDocument: result => this.ctx.logger.info('along-memory-document: %j', result),
+      reportBackfill: result => this.ctx.logger.info('along-memory-backfill: %j', result),
       paused: () => this.paused(), closing: () => this.closing() })
     const healthFollowup = new HealthFollowup({ store: alongStore, repo: this.store, engine: () => this.engine,
       settings: () => this.store.settings(), paused: () => this.paused(), closing: () => this.closing(),

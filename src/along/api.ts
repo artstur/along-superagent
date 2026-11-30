@@ -212,6 +212,13 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
   if (method === 'POST' && path === 'location-events') return receiptResponse(acceptLocation(store, identity, await body()))
+  if (method === 'POST' && path === 'memory/document') {
+    z.strictObject({}).parse(await body())
+    return ok(store.atomic(() => {
+      store.userProfile(identity)
+      return store.memoryDocument.read(identity.userId)
+    }))
+  }
   if (method === 'POST' && path === 'profile') {
     const input = ProfileSchema.parse(await body())
     return ok('nickname' in input ? store.setUserNickname(identity, input.nickname, input.revision) : store.userProfile(identity))

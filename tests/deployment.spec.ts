@@ -110,7 +110,10 @@ describe('setup', () => {
 it('keeps the optional memory backend absent unless all host paths are configured', () => {
   expect(machineOf(Config({ stateDir: '/srv/state' }))).not.toHaveProperty('alongMemory')
   const alongMemory = { python: '/srv/venv/bin/python', dataDir: '/srv/memory', envFile: '/srv/memory.env' }
-  expect(machineOf(Config({ stateDir: '/srv/state', alongMemory })).alongMemory).toEqual(alongMemory)
+  expect(machineOf(Config({ stateDir: '/srv/state', alongMemory })).alongMemory).toEqual({ ...alongMemory, backfillUsers: [] })
+  expect(machineOf(Config({ stateDir: '/srv/state', alongMemory: { ...alongMemory, backfillUsers: ['u_12345678'] } }))
+    .alongMemory?.backfillUsers).toEqual(['u_12345678'])
+  expect(() => Config({ stateDir: '/srv/state', alongMemory: { ...alongMemory, backfillUsers: ['*'] } })).toThrow()
   // @ts-expect-error Profile input can be incomplete at runtime.
   expect(() => Config({ stateDir: '/srv/state', alongMemory: {} })).toThrow()
   expect(() => Config({ stateDir: '/srv/state', alongMemory: { ...alongMemory, envFile: 'relative' } })).toThrow()

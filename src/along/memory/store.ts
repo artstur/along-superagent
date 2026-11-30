@@ -11,6 +11,25 @@ const list = (value: SQLInputValue | undefined): string[] => JSON.parse(String(v
 const stamp = (): string => new Date().toISOString()
 const deletedSource = `SELECT 1 FROM message_goal_link l JOIN meta d ON d.key='${GOAL_DELETED_PREFIX}'||l.goal_id WHERE l.user_id=m.user_id AND l.message_id=m.id`
 
+// Accepted feedback earns a goal-scoped source while its recorded action is effective.
+const feedbackTask = `LEFT JOIN user_task ft ON ft.id=json_extract(e.payload,'$.task_id') AND ft.user_id=m.user_id
+        AND (e.task_id IS NULL OR ft.id=e.task_id) AND (e.goal_id IS NULL OR ft.goal_id=e.goal_id)`
+const effectiveFeedback = `m.audience='background' AND ft.goal_id IS NOT NULL AND json_type(e.payload,'$.note')='text'
+          AND json_extract(e.payload,'$.note')=m.text AND length(trim(m.text))>0
+          AND EXISTS(SELECT 1 FROM goal g WHERE g.id=ft.goal_id AND g.user_id=m.user_id AND g.status='active')
+          AND (
+            e.kind='task.feedback'
+            OR (e.kind IN ('task.completed','task.ignored') AND (
+              EXISTS(SELECT 1 FROM task_occurrence o WHERE o.task_id=ft.id AND o.evidence_event_id=e.event_id)
+              OR EXISTS(SELECT 1 FROM task_trigger_occurrence o WHERE o.task_id=ft.id AND o.user_id=m.user_id AND o.completion_event_id=e.event_id)
+              OR EXISTS(SELECT 1 FROM task_revision r WHERE r.task_id=ft.id AND r.user_id=m.user_id AND r.origin_event_id=e.event_id AND r.status IN ('done','cancelled'))
+            ))
+            OR (e.kind IN ('suggestion.accepted','suggestion.ignored') AND EXISTS(SELECT 1 FROM task_suggestion s
+              WHERE s.user_id=m.user_id AND s.task_id=ft.id AND s.decision_event=e.event_id AND s.corrected_by IS NULL
+                AND s.state IN ('accepted','ignored')
+            ))
+          )`
+
 /** AlongStore-owned persistence for governed memories, source suppression and recoverable batch attempts. */
 export class MemoryStore {
   constructor(private readonly db: DatabaseSync, private readonly atomic: <T>(work: () => T) => T) {}
@@ -31,10 +50,24 @@ export class MemoryStore {
   /** Rechecks all filters at read time, including after a slow SDK search returns. */
   effective(userId: string, goalId?: string, now = Date.now()): GovernedMemory[] {
     if (goalId !== undefined) this.assertGoal(userId, goalId)
-    return this.memories(userId).filter(memory => memory.status === 'active'
-      && (memory.goalId === undefined || memory.goalId === goalId)
-      && (memory.expiresAt === undefined || Date.parse(memory.expiresAt) > now)
-      && !memory.sourceMessageIds.some(id => this.blocked(userId, id)))
+    return this.memories(userId).filter(memory => (memory.goalId === undefined || memory.goalId === goalId)
+      && this.isEffective(userId, memory, now))
+  }
+  /** Same effective statement filters as planning, across the user's currently active goals. */
+  documentFacts(userId: string, now: number): GovernedMemory[] {
+    const active = new Set(this.rows(`SELECT id FROM goal WHERE user_id=? AND status='active'
+      AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?||goal.id)`, userId, GOAL_DELETED_PREFIX).map(row => String(row.id)))
+    const invalidFeedback = new Set(this.rows(`SELECT m.id FROM message m
+      JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
+      ${feedbackTask}
+      WHERE m.user_id=? AND e.event_type='along.message' AND NOT COALESCE((e.status='accepted' AND ${effectiveFeedback}),0)`,
+      userId).map(row => String(row.id)))
+    return this.memories(userId).filter(item => item.assertion === 'explicit' && this.isEffective(userId, item, now)
+      && (item.goalId === undefined || active.has(item.goalId)) && !item.sourceMessageIds.some(id => invalidFeedback.has(id)))
+  }
+  private isEffective(userId: string, memory: GovernedMemory, now: number): boolean {
+    return memory.status === 'active' && (memory.expiresAt === undefined || Date.parse(memory.expiresAt) > now)
+      && !memory.sourceMessageIds.some(id => this.blocked(userId, id))
   }
   assertGoal(userId: string, goalId: string): void {
     if (this.rows('SELECT id FROM goal WHERE user_id=? AND id=? AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?||goal.id)',
@@ -59,33 +92,36 @@ export class MemoryStore {
     this.run("UPDATE memory_operation SET status='done',finished_at=? WHERE user_id=? AND status='pending'", at, userId)
   }
   /** Only actual user text is eligible, including an accepted, goal-bound feedback note. */
-  sources(userId: string, ids?: readonly string[], unprocessed = false, throughSeq = Number.MAX_SAFE_INTEGER): MemorySource[] {
+  sources(userId: string, ids?: readonly string[], unprocessed = false, throughSeq = Number.MAX_SAFE_INTEGER, historicalAfter?: number): MemorySource[] {
     if (ids?.length === 0) return []
     const workspaceCutoff = this.workspaceCutoff(userId)
     const rebuilding = workspaceCutoff > 0 && this.projectionPending(userId)
     const rows = this.rows(`SELECT m.*, CASE WHEN e.event_type='along.message' THEN ft.goal_id END AS feedback_goal
       FROM message m LEFT JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
-      LEFT JOIN user_task ft ON ft.id=json_extract(e.payload,'$.task_id') AND ft.user_id=m.user_id
-        AND (e.task_id IS NULL OR ft.id=e.task_id) AND (e.goal_id IS NULL OR ft.goal_id=e.goal_id)
+      ${feedbackTask}
       WHERE m.user_id=? AND m.seq<=? AND m.role='user' AND m.direction='inbound'
       AND (m.seq > ? OR (? = 1 AND EXISTS(SELECT 1 FROM memory kept JOIN memory_detail d ON d.memory_id=kept.id, json_each(d.source_ids) evidence
         WHERE kept.user_id=m.user_id AND d.goal_id IS NULL AND kept.status='active' AND evidence.value=m.id
         AND (kept.expires_at IS NULL OR kept.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')))))
       AND NOT EXISTS(SELECT 1 FROM message_audience_audit a WHERE a.user_id=m.user_id AND a.message_id=m.id)
       AND NOT EXISTS(${deletedSource})
-      AND (e.event_id IS NULL OR (e.status='accepted' AND (e.event_type='along.user_message'
-        OR (e.event_type='along.message' AND e.kind IN ('task.completed','task.ignored','task.feedback','suggestion.accepted','suggestion.ignored')
-          AND ft.goal_id IS NOT NULL AND json_type(e.payload,'$.note')='text'
-          AND json_extract(e.payload,'$.note')=m.text AND length(trim(m.text))>0
-          AND EXISTS(SELECT 1 FROM goal g WHERE g.id=ft.goal_id AND g.user_id=m.user_id AND g.status='active')))))
+      AND (
+        (m.audience='conversation' AND (e.event_id IS NULL OR (e.status='accepted' AND e.event_type='along.user_message')))
+        OR (
+          e.status='accepted' AND e.event_type='along.message'
+          AND (${effectiveFeedback})
+        )
+      )
       AND NOT EXISTS(SELECT 1 FROM memory_blocked_source b WHERE b.user_id=m.user_id AND b.message_id=m.id)
       AND (m.seq > COALESCE((SELECT MAX(s.through_seq) FROM memory_suppression s WHERE s.user_id=m.user_id),0)
         OR EXISTS(SELECT 1 FROM memory kept JOIN memory_detail d ON d.memory_id=kept.id, json_each(d.source_ids) evidence
           WHERE kept.user_id=m.user_id AND kept.status='active' AND evidence.value=m.id
           AND (kept.expires_at IS NULL OR kept.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))))
+      ${historicalAfter === undefined ? '' : `AND m.seq > ? AND EXISTS(SELECT 1 FROM memory_processed p WHERE p.user_id=m.user_id AND p.message_id=m.id)`}
       ${unprocessed ? 'AND NOT EXISTS(SELECT 1 FROM memory_processed p WHERE p.user_id=m.user_id AND p.message_id=m.id)' : ''}
       ${ids ? `AND m.id IN (${ids.map(() => '?').join(',')})` : ''}
-      ORDER BY m.seq ${unprocessed ? 'LIMIT 20' : ''}`, userId, throughSeq, workspaceCutoff, rebuilding ? 1 : 0, ...(ids ?? []))
+      ORDER BY m.seq ${unprocessed || historicalAfter !== undefined ? 'LIMIT 20' : ''}`, userId, throughSeq, workspaceCutoff,
+      rebuilding && historicalAfter === undefined ? 1 : 0, ...(historicalAfter === undefined ? [] : [Math.max(workspaceCutoff, historicalAfter)]), ...(ids ?? []))
     const cutoff = Number(this.rows('SELECT IFNULL(MAX(through_seq),0) AS seq FROM memory_suppression WHERE user_id=?', userId)[0]!.seq)
     const kept = cutoff > 0 || rebuilding ? this.memories(userId).filter(item => item.status === 'active'
       && (item.expiresAt === undefined || Date.parse(item.expiresAt) > Date.now())) : []
@@ -143,6 +179,22 @@ export class MemoryStore {
     this.run('INSERT OR IGNORE INTO memory_suppression(user_id,memory_id,topic,scope,through_seq,content_hash) VALUES(?,?,?,?,0,?)',
       userId, id, id, goalId, hash(id))
   }
+  backfill(userId: string, workspace: number) {
+    const row = this.rows('SELECT * FROM memory_backfill WHERE user_id=? AND workspace_version=? AND strategy_version=1', userId, workspace)[0]
+    return row ? { through: Number(row.through_seq), cursor: Number(row.cursor), failures: Number(row.failures),
+      retryAt: typeof row.retry_at === 'string' ? row.retry_at : null } : undefined
+  }
+  startBackfill(userId: string, workspace: number) {
+    const cursor = this.workspaceCutoff(userId)
+    this.run(`INSERT OR IGNORE INTO memory_backfill(user_id,workspace_version,strategy_version,through_seq,cursor)
+      SELECT ?,?,1,MAX(COALESCE(MAX(seq),0),?),? FROM message WHERE user_id=?`, userId, workspace, cursor, cursor, userId)
+    return this.backfill(userId, workspace)!
+  }
+  advanceBackfill(userId: string, workspace: number, cursor: number, next: number, retryAt: string | null): void {
+    this.run(`UPDATE memory_backfill SET cursor=?,retry_at=?,failures=CASE WHEN ? IS NULL THEN 0 ELSE failures+1 END
+      WHERE user_id=? AND workspace_version=? AND strategy_version=1 AND cursor=?`, next, retryAt, retryAt, userId, workspace, cursor)
+  }
+
   hasWork(userId: string, throughSeq = Number.MAX_SAFE_INTEGER): boolean {
     return (throughSeq === Number.MAX_SAFE_INTEGER ? this.projectionPending(userId) : this.cleanupGeneration(userId) !== undefined)
       || this.sources(userId, undefined, true, throughSeq).length > 0

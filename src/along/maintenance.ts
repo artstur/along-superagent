@@ -35,11 +35,16 @@ export interface MaintenanceHost {
   closing(): boolean
   now?: () => Date
   time?: () => string
+  backfillEnabled?: (userId: string) => boolean
+  reportDocument?: (result: { status: string; version?: string; statements: number; elapsedMs: number; reason?: string }) => void
+  reportBackfill?: (result: { workspace: number; cursor: number; processed: number; saved: number; conflicts: number; elapsedMs: number; reason?: string }) => void
 }
 /** One scheduler and execution capability per local Runtime, with durable recovery across both SQLite stores. */
 export class AlongMaintenance {
   private active?: Promise<unknown>
   private recovered = false
+  private auxiliary?: Promise<unknown>
+  private lastAuxiliaryUser?: string
   constructor(private readonly host: MaintenanceHost) {}
   private now(): Date { return this.host.now?.() ?? new Date() }
   private next(now = this.now()): string { return nextMaintenanceAt(now, this.host.time?.() ?? '03:00') }
@@ -102,13 +107,29 @@ export class AlongMaintenance {
     }
     if (this.host.paused() || !this.host.available()) return
     const { store, repo } = this.host, now = this.now(), stamp = now.toISOString()
-    for (const userId of store.maintenance.users()) {
+    const users = store.maintenance.users()
+    const auxiliaryUsers: string[] = []
+    const queueAuxiliary = (userId: string) => {
+      if (store.memoryDocument.due(userId, now)) { auxiliaryUsers.push(userId); return }
+      if (this.host.backfillEnabled?.(userId) !== true) return
+      const progress = store.memory.backfill(userId, store.workspace(userId).version)
+      if ((!progress || (progress.cursor < progress.through && (!progress.retryAt || progress.retryAt <= stamp))) &&
+          !store.memory.hasWork(userId)) auxiliaryUsers.push(userId)
+    }
+    for (const userId of users) {
       if (!this.allowed(this.host.settings(), userId)) continue
       let batch = store.maintenance.outstanding(userId)
       if (!batch) {
         const due = store.maintenance.nextDue(userId, this.next(now), { time: this.host.time?.() ?? '03:00', now: stamp })
-        if (due > stamp) continue
-        if (!store.memory.hasWork(userId)) { store.maintenance.advance(userId, this.next(now)); continue }
+        if (due > stamp) { queueAuxiliary(userId); continue }
+        if (!store.memory.hasWork(userId)) {
+          store.atomic(() => {
+            store.memoryDocument.queue(userId, now)
+            store.maintenance.advance(userId, this.next(now))
+          })
+          queueAuxiliary(userId)
+          continue
+        }
         batch = store.maintenance.create(userId, due, stamp)
       }
       const ticket = this.ticket(batch)
@@ -128,6 +149,31 @@ export class AlongMaintenance {
         if (!thread?.pending.includes(trigger.id) && !thread?.evaluating) this.host.engine().reevaluate(trigger.id)
       }
     }
+    if (!this.active && !this.auxiliary && auxiliaryUsers.length) {
+      const last = auxiliaryUsers.indexOf(this.lastAuxiliaryUser ?? '')
+      const userId = auxiliaryUsers[(last + 1) % auxiliaryUsers.length]!
+      this.lastAuxiliaryUser = userId
+      this.auxiliary = this.processAuxiliary(userId).catch(() => {}).finally(() => { this.auxiliary = undefined })
+    }
+  }
+  private async processAuxiliary(userId: string): Promise<void> {
+    const { store, memory } = this.host
+    const canPublish = () => !this.host.closing() && !this.host.paused() && this.allowed(this.host.settings(), userId)
+      && !store.maintenance.outstanding(userId)
+    const canBackfill = () => canPublish() && this.host.backfillEnabled?.(userId) === true && !store.memory.hasWork(userId)
+    for (let page = 0; page < PAGES_PER_CALL && canBackfill(); page++) {
+      const started = this.now().getTime()
+      const result = await memory.runBackfill(userId, canBackfill, () => this.now())
+      if (!result) break
+      const { workspace, cursor, processed, saved, conflicts } = result
+      const reason = 'reason' in result ? result.reason : undefined
+      this.host.reportBackfill?.({ workspace, cursor, processed, saved, conflicts, elapsedMs: this.now().getTime() - started, ...(reason ? { reason } : {}) })
+      if (!result.pending || 'retryAt' in result) break
+    }
+    if (!canPublish()) return
+    const started = this.now()
+    const result = await memory.runDocument(userId, started, canPublish, () => this.now())
+    if (result) this.host.reportDocument?.({ ...result, elapsedMs: this.now().getTime() - started.getTime() })
   }
   /** Resolves the capability from the actual Ticket origin, never from model-provided IDs. */
   forTicket(ticketId: string): MaintenanceBatch | undefined {
@@ -149,7 +195,7 @@ export class AlongMaintenance {
       || !this.allowed(this.host.settings(), batch.userId) || this.host.paused() || this.host.closing()) throw new Error('maintenance capability unavailable')
     if (batch.status === 'done') return { status: 'done', processed: batch.processed, saved: batch.saved }
     if (batch.retryAt > this.now().toISOString()) return { status: 'pending', retry_at: batch.retryAt }
-    if (this.active) return this.defer(batch)
+    if (this.active || this.auxiliary) return this.defer(batch)
     const work = this.process(batch, ticketId, signal)
     this.active = work
     try { return await work } finally { this.active = undefined }
@@ -174,8 +220,10 @@ export class AlongMaintenance {
         if (result.status === 'pending') return this.defer(batch, result.reason)
         if (!store.memory.hasWork(batch.userId, batch.throughSeq)) {
           store.atomic(() => {
-            store.maintenance.finish(batch.id, this.now().toISOString())
-            store.maintenance.advance(batch.userId, this.next(), this.now().toISOString())
+            const completedAt = this.now()
+            store.memoryDocument.queue(batch.userId, completedAt)
+            store.maintenance.finish(batch.id, completedAt.toISOString())
+            store.maintenance.advance(batch.userId, this.next(completedAt), completedAt.toISOString())
           })
           return { status: 'done', processed: store.maintenance.get(batch.id)!.processed, saved: store.maintenance.get(batch.id)!.saved }
         }
@@ -213,5 +261,5 @@ export class AlongMaintenance {
       toolTraceRef: `worker-${ticketId}:${assignment.id}`, reportState: assignment.report?.state, reportSummary: assignment.report?.summary,
       endedAt: assignment.endedAt ?? ticket.ended?.at })
   }
-  async idle(): Promise<void> { await this.active }
+  async idle(): Promise<void> { await Promise.all([this.active, this.auxiliary]) }
 }
