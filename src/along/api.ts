@@ -25,7 +25,8 @@ import { UserError } from '../core/index.ts'
 import type { AlongEventEnvelope, AlongEventReceipt, AlongIdentity, AlongService } from './service.ts'
 import { OwnershipError } from './store.ts'
 import { TaskReviewError } from './task-repair.ts'
-import { acceptLocation, LOCATION_EVENT_TYPE } from './location.ts'
+import { LOCATION_EVENT_TYPE } from './event-contract.ts'
+import { acceptLocation } from './location.ts'
 import { SourceStateError } from './source-state.ts'
 
 /** What the Runtime assembly hands this API: the business service (503 until assembled), the bridge token read
