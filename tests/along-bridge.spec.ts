@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { alongSourceRequest, type AlongApiHost } from '../src/along/api.ts'
 import { AlongService, type AlongEventReceipt } from '../src/along/service.ts'
+import { alongTools } from '../src/along/tools.ts'
 import { AlongStore } from '../src/along/store.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
@@ -352,4 +353,45 @@ describe('nickname profile', () => {
       expect((await call(host, 'POST', 'profile', { user: USER_A, device: DEVICE_B, body: {} })).status).toBe(404)
     } finally { store.close() }
   })
+})
+
+it('accepts native location facts, retains revisions, and reads them through the bound Along tool', async () => {
+  const { host, store, inbox } = seededHost()
+  const location = (event_id: string, observation: Record<string, unknown>) => ({
+    event_id, timezone:'Asia/Shanghai',
+    observation:{latitude:22.5,longitude:113.9,horizontal_accuracy_meters:100,...observation},
+  })
+  const push = (body:unknown) => asA(host,'POST','location-events',{body})
+  const read = (userId:string,args:unknown, service = host.along!) => {
+    const tool=alongTools({service,scopeFor:()=>({userId})},'location-check').find(tool=>tool.name==='along_location_read')!
+    return tool.execute(tool.schema.parse(args),new AbortController().signal)
+  }
+  const current=location('loc-current',{kind:'current',observed_at:new Date(Date.now()-60_000).toISOString()})
+  const old=location('loc-older',{kind:'current',observed_at:'2026-11-01T09:55:00.000Z'})
+  const open=location('loc-open',{kind:'visit',arrived_at:'2026-11-01T10:00:00.000Z'})
+  const closed=location('loc-closed',{...open.observation,departed_at:'2026-11-01T11:00:00.000Z'})
+  expect((await push(current)).body).toEqual({status:'accepted',event_id:current.event_id})
+  expect((await push(current)).body).toEqual({status:'duplicate',event_id:current.event_id})
+  expect((await push({...current,observation:{...current.observation,latitude:23}})).status).toBe(409)
+  expect((await push(old)).status).toBe(200)
+  expect((await push(closed)).status).toBe(200)
+  expect((await push(open)).status).toBe(200)
+  for (const invalid of [
+    {...current,user_id:USER_B},
+    location('loc-invalid',{kind:'visit',latitude:91,arrived_at:'2026-11-01T10:00:00Z'}),
+    location('loc-invalid',{kind:'visit',arrived_at:'2026-11-02T10:00:00Z',departed_at:'2026-11-01T10:00:00Z'}),
+    location('loc-invalid',{kind:'current',observed_at:'2100-01-01T01:00:00Z'}),
+  ]) expect((await push(invalid)).status).toBe(400)
+  expect(inbox.calls).toEqual([])
+  expect(await read(USER_A,{kind:'current'})).toMatchObject({availability:'current',observation:current.observation})
+  expect(await read(USER_B,{kind:'current'})).toEqual({availability:'not_synced'})
+  store.assertUser(USER_A,'d_9a99b999')
+  expect((await push(current)).status).toBe(404)
+  store.close()
+  const reopened=new AlongStore(join(directory,'along.sqlite'))
+  try {
+    const visits=await read(USER_A,{kind:'visits',from:'2026-11-01T00:00:00Z',to:'2026-11-02T00:00:00Z'},
+      new AlongService(reopened,{inbox}))
+    expect(visits).toMatchObject({visits:[{observation:closed.observation}],truncated:false})
+  } finally { reopened.close() }
 })
