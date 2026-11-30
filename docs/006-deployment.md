@@ -37,7 +37,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 Along memory backend is configured in the `dsh-superagent` plugin configuration. The example below is the Mac layout:
 
 ```yaml
-alongMaintenanceTime: "02:15" # Mac local time, HH:mm; default 03:00
+alongMaintenanceTime: "02:15" # Local daily HH:mm (default 03:00), or hourly
 alongMemory:
   python: /Users/<user>/.along/venv/bin/python
   dataDir: /Users/<user>/.along/memory
@@ -46,7 +46,7 @@ alongMemory:
 
 The Linux cloud deployment configures the same `alongMemory` keys, but from the Along repository's profile patch instead of a hand-edited file: `deploy/superagent-profile.patch.yml` sets `python: /usr/local/bin/python3.12`, `dataDir: /var/lib/memory/data` and `envFile: /run/secrets/memory-env`, and the container copies that patch over the profile at startup, so "change the config, restart, it takes effect" does not depend on editing the state directory by hand. See the Along repository's [deployment guide](https://github.com/artstur/along/blob/main/deploy/README.md). That stack runs `@deepseek-ai/dsh@0.2.2-rc.5`, pinned in the Along repository's `deploy/agent-dsh/package.json`; the programming-Agent install above pins `0.2.1-rc.3`, which is a separate version question.
 
-Use Python 3.12 with `hy-memory==2.0.16`. The env file must be mode 0600 and contain the memory LLM/embedding configuration; put credential values only there. The packaged Python owner starts on first SDK use, outside Worker directories. Omit `alongMemory` to retain local governance and explicit SQLite fallback; this does not silently disable conversations. Current and status-labelled historical memories help the model understand updates, with current explicit intent taking priority. With the backend configured, paired and allowed users receive daily memory-maintenance work through DSH Tickets. `alongMaintenanceTime` is a volatile plugin configuration field: save it in DSH's `dsh-superagent` configuration and the next pass reads the new value without restarting. Future schedules move to the next occurrence of the new time; already overdue or running batches keep their work, then use the current time for the next cycle. Missed days coalesce into one catch-up batch. Maintenance stays out of phone chat. Review and Skill publishing are not part of this first scheduled job.
+Use Python 3.12 with `hy-memory==2.0.16`. The env file must be mode 0600 and contain the memory LLM/embedding configuration; put credential values only there. The packaged Python owner starts on first SDK use, outside Worker directories. Omit `alongMemory` to retain local governance and explicit SQLite fallback; this does not silently disable conversations. Current and status-labelled historical memories help the model understand updates, with current explicit intent taking priority. With the backend configured, paired and allowed users receive scheduled memory-maintenance work through DSH Tickets. The scheduler reads `alongMaintenanceTime` from DSH's `dsh-superagent` configuration on its next pass. Future schedules move to the next occurrence. Overdue or running batches finish their work before adopting the current schedule for the next cycle. Missed intervals coalesce into one catch-up batch. Maintenance stays out of phone chat. Review and Skill publishing are not part of this first scheduled job.
 
 ## Prerequisites
 
@@ -124,7 +124,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
-| `alongMaintenanceTime` | no | Along memory-maintenance time, local `HH:mm`, default `03:00`; updates live, preserving overdue and running work |
+| `alongMaintenanceTime` | no | Set `hourly` for each hour (Shanghai time on the cloud profile) or local `HH:mm` for daily checks (default `03:00`). Updates live and preserves overdue and running work. |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 

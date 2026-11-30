@@ -28,8 +28,8 @@ export const Config = s.object({
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
   alongStateDir: absolute('Directory of the Along business database and its bridge token; required only when the Along local deployment is configured (the Along Source enabled and GitHub explicitly disabled), and never read for a GitHub profile. Optional.'),
   alongMemory: AlongMemoryConfig,
-  alongMaintenanceTime: s.string().pattern(/^(?:[01]\d|2[0-3]):[0-5]\d$/).default('03:00')
-    .description('Daily Along memory maintenance time in the Mac local timezone (24-hour HH:mm). Saved changes apply on the next pass; overdue and running batches are preserved.').volatile(),
+  alongMaintenanceTime: s.string().pattern(/^(?:hourly|(?:[01]\d|2[0-3]):[0-5]\d)$/).default('03:00')
+    .description('Use hourly to check memory on the hour, or a local 24-hour HH:mm to check daily. Changes apply on the next pass and preserve overdue and running batches.').volatile(),
   alongBridgeTokenFile: absolute('File of the Host↔Along Agent bridge token (32-byte hex, mode 0600, generated on first start); required only for the Along local deployment. Optional.'),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
@@ -44,7 +44,7 @@ export interface Machine {
   alongBridgeTokenFile?: string
   /** Host-only Python backend paths; absent means explicit SQLite-only degradation. */
   alongMemory?: { python: string; dataDir: string; envFile: string }
-  /** Local HH:mm; read at each pass so the DSH plugin configuration can update it live. */
+  /** Hourly or local daily HH:mm; read at each pass so the DSH plugin configuration can update it live. */
   alongMaintenanceTime?: Volatile<string>
 }
 const MOVED: Record<string, string> = {
