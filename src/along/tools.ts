@@ -271,7 +271,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     }),
     alongTool({
       name: 'along_conversation_read',
-      description: 'Read one page of the bound goal\'s conversation, newest page first, chronologically inside a page by seq; pass next_before_seq to page further back. Only direct conversation is in messages. Includes effective memories, status-labelled memory_history, task_feedback, and scoped memory_observations. Observations describe past evidence; current explicit intent takes priority.',
+      description: 'Read one page of the bound goal\'s conversation, newest page first, chronologically inside a page by seq; pass next_before_seq to page further back. Only direct conversation is in messages. Includes effective memories, status-labelled memory_history, task_feedback, and scoped memory_observations. A reusablePreference comes from explicit feedback about the same activity in this goal. Task actions alone describe past events; current explicit intent takes priority.',
       schema: z.object({
         before_seq: z.number().int().min(0).optional().describe('Copy next_before_seq from the previous page.'),
         limit: z.number().int().min(1).max(50).optional().describe('Messages per page, 20 by default and 50 at most.'),
