@@ -8,31 +8,34 @@ import { memoryRepairReceiptPrefix } from './memory/repair.ts'
 import { migrateAlongSchema, alongSchemaVersion } from './migrate.ts'
 import { ALONG_SCHEMA_VERSION, GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { SourceStateStore } from './source-state.ts'
+import { readTradingWindowFees } from './okx-memory.ts'
 
 export const HANDOFF_FORMAT = 'along-personal-handoff/v1' as const
 export const HANDOFF_FENCE = 'personal-handoff.json'
 export const HANDOFF_CHECKPOINT_KEY = 'personal_handoff_checkpoint'
-/** Closed schema-24 list. Any future/foreign table fails closed before a package can be created. */
+/** Closed schema-25 list. Any future/foreign table fails closed before a package can be created. */
 export const HANDOFF_TABLES = [
   'changeset', 'delivery', 'due_notice', 'event_inbox', 'goal', 'goal_data_sources', 'goal_event_link', 'goal_progress', 'goal_revision',
   'health_daily_review', 'health_dispatch', 'health_followup', 'health_review_schedule', 'health_summary',
   'input_version', 'maintenance_batch', 'maintenance_schedule', 'memory', 'memory_attempt', 'memory_blocked_source',
   'memory_cleanup', 'memory_detail', 'memory_operation', 'memory_processed', 'memory_revision', 'memory_suppression',
-  'message', 'message_audience_audit', 'message_goal_link', 'meta', 'research_reply', 'research_request',
+  'message', 'message_audience_audit', 'message_goal_link', 'meta', 'okx_memory_window', 'research_reply', 'research_request',
   'research_source', 'run_record', 'source_goal_review', 'source_state_current', 'source_state_event', 'source_state_read',
   'sync_outbox', 'task_calculation', 'task_calculation_source', 'task_daily', 'task_decision_context', 'task_health_day', 'task_occurrence', 'task_once', 'task_reminder_plan',
   'task_review', 'task_revision', 'task_route_mandate', 'task_sleep_night', 'task_step_day', 'task_suggestion', 'task_trigger', 'task_trigger_occurrence', 'task_trigger_review', 'task_weekly_arrangement', 'user', 'user_task', 'work_link',
 ] as const
 type Table = typeof HANDOFF_TABLES[number]
 const dynamicTables = ['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context']
-const schema23Tables = HANDOFF_TABLES.filter(name => name !== 'task_health_day')
+const schema24Tables = HANDOFF_TABLES.filter(name => name !== 'okx_memory_window')
+const schema23Tables = schema24Tables.filter(name => name !== 'task_health_day')
 const schema22Tables = schema23Tables.filter(name => name !== 'task_sleep_night')
 const schema21Tables = schema22Tables.filter(name => name !== 'goal_progress')
 const schema20Tables = schema21Tables.filter(name => !dynamicTables.includes(name))
 const schema19Tables = schema20Tables.filter(name => name !== 'task_weekly_arrangement')
 const schema18Tables = schema19Tables.filter(name => name !== 'task_occurrence')
 const manifestTables = (version:number):readonly Table[] => version===18 ? schema18Tables : version===19 ? schema19Tables :
-  version===20 ? schema20Tables : version===21 ? schema21Tables : version===22 ? schema22Tables : version===23 ? schema23Tables : HANDOFF_TABLES
+  version===20 ? schema20Tables : version===21 ? schema21Tables : version===22 ? schema22Tables : version===23 ? schema23Tables :
+  version===24 ? schema24Tables : HANDOFF_TABLES
 type Cell = null | string | number
 export type HandoffRow = Record<string, Cell>
 export type HandoffData = Record<Table, HandoffRow[]>
@@ -131,7 +134,7 @@ function validateTargetReceipt(manifest: HandoffManifest, receipt: HandoffTarget
 }
 
 export function assertHandoffSchema(db: DatabaseSync): void {
-  if (ALONG_SCHEMA_VERSION !== 24 || alongSchemaVersion(db) !== ALONG_SCHEMA_VERSION) return fail('handoff_unsupported_schema')
+  if (ALONG_SCHEMA_VERSION !== 25 || alongSchemaVersion(db) !== ALONG_SCHEMA_VERSION) return fail('handoff_unsupported_schema')
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name))
   if (!same(tables, HANDOFF_TABLES)) return fail('handoff_unsupported_tables')
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('view','trigger') LIMIT 1").get()) return fail('handoff_unsupported_schema_object')
@@ -217,6 +220,19 @@ function scopeData(data: HandoffData, userId: string, deviceId: string, goalIds:
     if ('goal_id' in row && row.goal_id !== null && !goals.has(String(row.goal_id))) return fail('handoff_cross_goal_row')
     if ('task_id' in row && row.task_id !== null && !tasks.has(String(row.task_id))) return fail('handoff_orphan_task')
   }
+  const reads = new Map(data.source_state_read.map(row => [row.id, row]))
+  for (const window of data.okx_memory_window) {
+    const read = reads.get(window.request_id)
+    const start = Date.parse(String(window.window_start)), end = Date.parse(String(window.window_end))
+    if (!read || read.user_id !== window.user_id || read.goal_id !== window.goal_id || read.generation !== window.generation
+      || read.capability !== 'trading_history' || Number(read.actual_result_revision) < Number(window.revision)
+      || ![window.generation, window.revision].every(value => Number.isSafeInteger(value) && Number(value) > 0)
+      || ![window.fills, window.orders, window.bills].every(value => Number.isSafeInteger(value) && Number(value) >= 0)
+      || Number(window.fills) > 3000 || Number(window.orders) > Number(window.fills) || Number(window.bills) > 2000
+      || !(window.complete === 1 || window.complete === 0) || !Number.isFinite(start) || !Number.isFinite(end)
+      || end <= start || end - start > 90 * 86_400_000 + 1 || !readTradingWindowFees(String(window.fees)))
+      return fail('handoff_invalid_okx_memory_window')
+  }
   const metaKeys = new Set(['schema_version', `memory_epoch:${userId}`, `memory_rebuild:${userId}`, `maintenance_time:${userId}`, nicknameRevisionKey(userId)])
   const archived = new Set(data.goal.filter(row => row.status === 'archived').map(row => String(row.id)))
   const removed = new Set(data.meta.filter(row => row.value === userId && String(row.key).startsWith(GOAL_DELETED_PREFIX))
@@ -257,7 +273,7 @@ function validateManifest(value: unknown): HandoffManifest {
   const tables = manifestTables(manifest.schemaVersion)
   const keys = ['format', 'migrationId', 'sourceUserId', 'sourceDeviceId', 'schemaVersion', 'targetOrigin', 'createdAt', 'goalIds',
     'activationPermitSHA256', 'hostCompanionSHA256', 'snapshotSHA256', 'syncPrefixSHA256', 'syncHighWaterMark', 'sourceHolds', 'tables'].sort()
-  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
+  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,24,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
     !Array.isArray(manifest.goalIds) || !hex(manifest.snapshotSHA256) || !hex(manifest.syncPrefixSHA256) ||
     !Number.isSafeInteger(manifest.syncHighWaterMark) || manifest.syncHighWaterMark < 0 || !Array.isArray(manifest.tables) ||
     manifest.tables.length !== tables.length || !Array.isArray(manifest.sourceHolds)) return fail('handoff_invalid_manifest')

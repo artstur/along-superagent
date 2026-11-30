@@ -22,6 +22,7 @@ import { HEALTH_RULE_DAY_DDL, SLEEP_NIGHT_DDL, STEP_DAY_DDL } from './task-healt
 import { OCCURRENCE_DDL, WEEKLY_DDL } from './task-occurrence.ts'
 import { HEALTH_DAILY_DDL } from './health-daily.ts'
 import { GOAL_PROGRESS_DDL } from './goal-progress.ts'
+import { OKX_MEMORY_DDL } from './okx-memory.ts'
 
 /** Raised when `along.sqlite` cannot be opened or migrated; the caller must abort startup. */
 export class AlongSchemaError extends Error {}
@@ -41,6 +42,7 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
+  25: db => db.exec(OKX_MEMORY_DDL),
   24: db => db.exec(HEALTH_RULE_DAY_DDL),
   23: db => db.exec(SLEEP_NIGHT_DDL),
   22: db => db.exec(GOAL_PROGRESS_DDL),

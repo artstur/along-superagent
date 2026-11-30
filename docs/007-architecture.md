@@ -374,6 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-result.ts` | Deterministic publication of computed public outputs; private calculation shows only its final result, never raw inputs or model arithmetic claims |
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
+| `src/along/okx-memory.ts` | Durable aggregate windows for comparable authorized OKX reads, without transaction samples |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
 | `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
 | `src/along/task-health-rule.ts` | Validate chat-backed health rules, select the evidence for each metric and evaluate the condition. |
@@ -555,6 +556,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
 | `tests/along-task-schedule.spec.ts` | Calendar gaps, overlaps, catch-up and one-off intent |
 | `tests/along-health-context.spec.ts` | Strict aggregate context, scalar compatibility, observation semantics and schema15 preservation |
+| `tests/along-device-memory.spec.ts` | Health reading deduplication, comparable authorized trading windows, grant isolation and schema25 memory |
 | `tests/along-health-daily.spec.ts` | Civil-time/DST review scheduling, persisted next-day identity and restart deduplication |
 | `tests/along-health-model-live.spec.ts` | Explicit opt-in real-model decisions on isolated synthetic health Runtime/tool scenarios; no default network calls |
 | `tests/along-result-presentation.spec.ts` | Product display authority/length boundaries and complete legacy-body preservation |

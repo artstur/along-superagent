@@ -519,6 +519,7 @@ export class AlongStore {
         input.goalId, revision, input.userId, input.title, jsonOrUndefined(input.metric), jsonOrUndefined(input.context),
         input.status, input.basisChangeset, input.originEventId, now)
       this.run('UPDATE goal SET current_revision = ?, status = ?, updated_at = ? WHERE id = ?', revision, input.status, now, input.goalId)
+      if (input.status === 'archived') this.sources.clearTradingWindows(input.userId, input.goalId)
       return revision
     })
   }
@@ -1065,6 +1066,7 @@ export class AlongStore {
       if((previous?String(previous.sources):'[]')===serialized)return false
       this.run('INSERT INTO goal_data_sources(goal_id,user_id,sources,updated_at) VALUES(?,?,?,?) ON CONFLICT(goal_id) DO UPDATE SET sources=excluded.sources,updated_at=excluded.updated_at',
         goalId,userId,serialized,new Date().toISOString())
+      if (!sources.some(source => source.provider === 'okx')) this.sources.clearTradingWindows(userId, goalId)
       this.appendSync({userId,goalId,kind:'goal_updated',payload:{}})
       return true
     })
@@ -1318,6 +1320,29 @@ export class AlongStore {
           AND denied.adapter='known' AND denied.summarizer_version='along-health-v1' AND denied.availability='no_permission'
           AND julianday(denied.metric_version)>=julianday(h.metric_version))
     ) WHERE rank=1 ORDER BY julianday(window_start) DESC LIMIT 14`, userId, zone, start, end).map(row => this.healthRow(row))
+  }
+
+  /** Take one authoritative closed total or latest actual reading per completed local day. */
+  healthMemoryLocalDays(userId: string, type: string, zone: string, statistic: 'sum' | 'latest',
+    unit: string, days: [string, string][], asOf: string) {
+    return this.all(`SELECT * FROM (
+      SELECT h.*, CAST(d.key AS INTEGER) AS day_index,
+        ROW_NUMBER() OVER (PARTITION BY d.key ORDER BY julianday(h.window_end) DESC,
+          julianday(h.metric_version) DESC,h.received_at DESC,h.rowid DESC) AS rank
+      FROM json_each(?) d JOIN health_summary h
+      WHERE h.user_id=? AND h.type=? AND h.timezone=? AND h.unit=? AND h.statistic=?
+        AND h.adapter='known' AND h.summarizer_version='along-health-v1' AND julianday(h.metric_version)<=julianday(?)
+        AND julianday(h.metric_version)>=julianday(h.window_end)
+        AND ((h.statistic='sum' AND julianday(h.window_start)=julianday(json_extract(d.value,'$[0]'))
+                              AND julianday(h.window_end)=julianday(json_extract(d.value,'$[1]')))
+          OR (h.statistic='latest' AND julianday(h.window_start)=julianday(h.window_end)
+            AND julianday(h.window_start)>=julianday(json_extract(d.value,'$[0]'))
+            AND julianday(h.window_start)<julianday(json_extract(d.value,'$[1]'))))
+        AND NOT EXISTS(SELECT 1 FROM health_summary denied WHERE denied.user_id=h.user_id AND denied.type=h.type
+          AND denied.adapter='known' AND denied.summarizer_version='along-health-v1' AND denied.availability='no_permission'
+          AND julianday(denied.metric_version)>=julianday(h.metric_version))
+    ) WHERE rank=1 ORDER BY day_index`, JSON.stringify(days), userId, type, zone, unit, statistic, asOf)
+      .map(row => ({ dayIndex: Number(row.day_index), summary: this.healthRow(row) }))
   }
 
   // ---- event inbox (rows written by the inbox module's receive state machine) ---------------------------------------------

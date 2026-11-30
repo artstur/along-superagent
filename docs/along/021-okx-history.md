@@ -25,3 +25,15 @@ A user reported an existing task but no visible result after the actual private 
 The private research execution record must carry its actual stored result message event as the existing opaque `recommendationEventId` compatibility field. Public recommendation executions already use that field; for a private history report it links to a real task-result event and does not claim web evidence or manufacture a recommendation. Derive it from the already joined owned message row, preserving current user/goal/task/occurrence/finish-evidence checks and execution count. No private read request identifier is exposed and no database schema changes. Current goal-detail snapshots recompute this projection so the client can replay the already acknowledged original result and match it inside the exact task detail. Rendering remains escaped plain text, not a general unbound background-message surface.
 
 Acceptance: first record the missing result-event link in the existing actual Runtime/API/registered history-finish test (red on the old projection); independent fixed-snapshot verification precedes the minimal projection fix. A reversal must fail the same assertion. Existing public recommendations, calculation receipts, human completion records, replay/restart and scope/privacy guards remain covered. Real phone visibility is verified separately after unified delivery.
+
+## 记忆中的跨窗口观测
+
+设备上传现有只读报告。Agent 仅在已授权工单的可信报告结果实际被接收且处于 `ready` 时，在同一 SQLite 事务保存规范化窗口。记录含用户、目标、授权代次、报告版本、真实窗口、完整性、成交/委托/账单计数及已明确币种的手续费现金流小计。报告里的示例成交、订单标识、账单标识、标签、凭证和原始逐笔值不进入此表。每个用户、目标、代次最多保存最近 32 个窗口，写入时清理结束超过 180 日的记录，读取时也排除过期记录。
+
+优先用当前完整报告与最近的完整、等长、较早窗口比较。同一个窗口的刷新或重复结果更新原记录。两个实际窗口可能重叠，输出保留两段边界及重叠标记，变化只描述滚动统计的差异。由于当前设备读取接近 90 天的滚动窗口，无法把相邻刷新解释为两个独立周期。币种分别保留，仅在两段都有可核对的该币种手续费时给出差额。覆盖不全、窗口不可比较或缺数据时返回真实原因。公开搜索、普通记忆清单和别的目标均不获得这个结果。
+
+比较仍需当前工单实际读取原报告，过去的窗口只在同一授权代次可用。撤权、断开、换授权代次及目标归档时清理保存的窗口，工作区重置随目标归档一起清理。Schema 25 只新增窗口表，冷交接按原来的一次性来源挂起规则处理；版本 18 至 24 的包导入时新表为空。首期从接纳的报告逐步形成窗口历史，三方部署和真实采集结果单独验证。
+
+首次启动 Schema 25 前，用现有冷备份脚本在停写状态保存 Agent 业务库和 DSH 状态，核对 manifest、表计数和快照可读性。Schema 24 的进程会拒绝已经迁移的库。优先用兼容 Schema 25 的修复版本回退行为。确需启动旧二进制时，先保全迁移后的库并核对新增写入的迁移或补放方案，再用停写快照恢复旧版本。仅回退容器镜像无法降级数据库。 [停写备份流程](005-phase-a-integration.md#3-迁移备份along-agent-scriptsalong-backupmjsbc-09-0107)
+
+验收使用真实来源读取/结果入口和合成报告，覆盖同窗重放与更正、等长重叠窗口、覆盖不足、授权更换/撤权、目标及账号隔离、重启和冷交接。
