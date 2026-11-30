@@ -66,7 +66,7 @@ function observationChanged(current: HealthSummaryRow, previous: HealthSummaryRo
 interface HealthHost {
   store: AlongStore
   repo: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'decisions'>
-  engine(): Pick<Engine, 'receive' | 'candidate' | 'decide' | 'reevaluate' | 'retryTicket' | 'report'>
+  engine(): Pick<Engine, 'receive' | 'candidate' | 'decide' | 'reevaluate' | 'retryTicket' | 'report' | 'noteOnce'>
   settings(): Settings
   paused(): boolean
   closing(): boolean
@@ -418,9 +418,16 @@ export class HealthFollowup {
         // A persisted private read is Host work, not another model turn. Construct its exact
         // occurrence scope directly; taskContext would falsely mark a Worker context as read.
         const occurrence=d.due&&this.activation.occurrence(d)
-        if(d.due&&occurrence&&store.sources.awaitingData({userId:d.userId,goalId:d.goalId,taskId:d.due.taskId,
-          taskRevision:d.due.revision,inputVersion:d.inputVersion,ticketId:ticket.id,executionKey:occurrence.id}))continue
+        const continuation=d.due&&occurrence&&store.sources.readContinuation({userId:d.userId,goalId:d.goalId,taskId:d.due.taskId,
+          taskRevision:d.due.revision,inputVersion:d.inputVersion,ticketId:ticket.id,executionKey:occurrence.id})
+        if(continuation==='waiting')continue
         const last = latestAssignment(ticket)
+        if(continuation&&!ticket.ended&&!ticket.delivery&&!ticket.attention&&last?.state==='running'&&last.report?.state==='waiting'
+          &&!(last.deliveredAt&&last.deliveredAt>last.report.at)) {
+          if(this.host.engine().noteOnce(ticket.id,continuation.receiptKey,
+            'The authorized source read is ready. Call along_source_read again for this occurrence and finish with its verified result.'))continue
+          if(ticket.undelivered.length)continue
+        }
         if (d.due && (last?.report?.state==='failed'||last?.report?.state==='blocked'))
           store.atomic(()=>store.issues.observe(store,d.userId,d.due!.taskId,d.eventId,ticket.id,last.report!.at,last.report!.state as 'failed'|'blocked'))
         const retryFrom = ticket.delivery?.at ?? last?.report?.at ?? last?.endedAt

@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { isResearchTaskContent } from './recommendation.ts'
+import type { SourceStateStore } from './source-state.ts'
 
 export interface TaskExecutionRecord {
   id: string
@@ -13,7 +14,14 @@ export interface TaskExecutionRecord {
   recommendationEventId?: string
   calculationReceiptId?: string
 }
-export interface TaskExecutionSummary { version: 1; count: number; records: TaskExecutionRecord[]; failures?:{reason:string;at:string}[] }
+interface TaskExecutionActivity { id:string; at:string; state:'waiting_data'|'retrying' }
+export interface TaskExecutionSummary {
+  version:1
+  count:number
+  records:TaskExecutionRecord[]
+  failures?:{reason:string;at:string}[]
+  inProgress?:TaskExecutionActivity[]
+}
 
 type Row = Record<string, SQLInputValue>
 const object = (value: unknown): Record<string, unknown> | undefined =>
@@ -26,14 +34,17 @@ const stableId = (user: string, goal: string, task: string, key: string) =>
   'exec_' + createHash('sha256').update(JSON.stringify([user, goal, task, key])).digest('hex').slice(0, 40)
 
 /** Caller owns the AlongStore transaction and has checked task ownership. No write or migration occurs. */
-export function taskExecution(db: DatabaseSync, userId: string, task: { id: string; goalId: string; content: string }): TaskExecutionSummary {
+export function taskExecution(db: DatabaseSync, sources:SourceStateStore, userId: string, task: { id: string; goalId: string; content: string }): TaskExecutionSummary {
   const one = (sql: string, ...values: SQLInputValue[]) => db.prepare(sql).get(...values)
   const all = (sql: string, ...values: SQLInputValue[]) => db.prepare(sql).all(...values)
   const development = (eventId: string, messageId?: string): boolean => !!one(`SELECT 1 FROM message_audience_audit
     WHERE user_id=? AND (source_event_id=? OR message_id=?) LIMIT 1`, userId, eventId, messageId ?? '')
   const records = new Map<string, TaskExecutionRecord>()
-  const add = (key: string, record: Omit<TaskExecutionRecord, 'id'>) => {
-    if (records.has(key) || !time(record.executedAt)) return
+  const completedDispatches=new Set<string>()
+  const add = (key: string, record: Omit<TaskExecutionRecord, 'id'>, dispatchId?:string) => {
+    if (!time(record.executedAt)) return
+    if (dispatchId) completedDispatches.add(dispatchId)
+    if (records.has(key)) return
     records.set(key, { id: stableId(userId, task.goalId, task.id, key), ...record })
   }
 
@@ -53,7 +64,7 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
     const result=object(parsed(row.calculation)?.result)
     if(typeof result?.value!=='string'||typeof result.unit!=='string')continue
     add('occurrence:'+String(row.execution_key),{kind:'calculation',outcome:'calculated',executedAt:String(row.calculated_at),
-      calculationReceiptId:String(row.calculation_id),summary:`计算结果：${result.value}${result.unit==='1'?'':' '+result.unit}`})
+      calculationReceiptId:String(row.calculation_id),summary:`计算结果：${result.value}${result.unit==='1'?'':' '+result.unit}`},String(row.event_id))
   }
 
   // A completion is a recorded user fact that actually changed the state, not an Agent status edit or
@@ -70,7 +81,7 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
     ORDER BY o.seq`,userId,task.goalId,task.id)) {
     if(development(String(row.event_id))||development('',String(row.message_id)))continue
     add('occurrence:'+String(row.id),{kind:'research',outcome:'researched',executedAt:String(row.received_at),
-      recommendationEventId:String(row.result_event_id),summary:'已依据授权成交与账单报告保存分析；实际窗口、覆盖与限制见详情'})
+      recommendationEventId:String(row.result_event_id),summary:'已依据授权成交与账单报告保存分析；实际窗口、覆盖与限制见详情'},String(row.event_id))
   }
   for (const row of all(`SELECT r.origin_event_id,e.payload,e.received_at,e.goal_id FROM task_revision r
     JOIN event_inbox e ON e.user_id=r.user_id AND e.event_id=r.origin_event_id
@@ -154,14 +165,57 @@ export function taskExecution(db: DatabaseSync, userId: string, task: { id: stri
         AND source_event=? AND state='delegated' ORDER BY version DESC LIMIT 1`).get(userId,task.goalId,task.id,String(row.event_id))
       const choice=route && (JSON.parse(String(route.options)) as {id:string;title:string}[]).find(o=>o.id===route.option_id)
       add(root.key, { kind: 'research', outcome: 'researched', executedAt: String(row.received_at),
-        summary:choice?'Along 已选路线：'+Array.from(choice.title).slice(0,50).join(''):'已生成研究方案', recommendationEventId: String(row.event_id) })
+        summary:choice?'Along 已选路线：'+Array.from(choice.title).slice(0,50).join(''):'已生成研究方案', recommendationEventId: String(row.event_id) },root.revision===undefined?undefined:root.eventId)
     }
   }
   const ordered = [...records.values()].sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt) || a.id.localeCompare(b.id))
-  const failures=all(`SELECT json_extract(payload,'$.execution_failure.reason') AS reason,json_extract(payload,'$.execution_failure.at') AS at
+  const active=new Map<string,TaskExecutionActivity & {ready:boolean}>()
+  for (const row of all(`SELECT x.id,x.dispatch_event_id,x.task_revision,x.input_version,r.ticket_id,r.created_at
+    FROM task_trigger_occurrence x
+    JOIN source_state_read r ON r.rowid=(SELECT candidate.rowid FROM source_state_read candidate
+      WHERE candidate.user_id=x.user_id AND candidate.goal_id=x.goal_id AND candidate.task_id=x.task_id
+      AND candidate.execution_key=x.id AND candidate.task_revision=x.task_revision AND candidate.input_version=x.input_version
+      ORDER BY candidate.created_at DESC,candidate.rowid DESC LIMIT 1)
+    JOIN work_link w ON w.ticket_id=r.ticket_id AND w.event_id=x.dispatch_event_id AND w.ended_at IS NULL
+    WHERE x.user_id=? AND x.goal_id=? AND x.task_id=? AND x.state='dispatched'
+    ORDER BY x.created_at DESC LIMIT 20`,userId,task.goalId,task.id)) {
+    const executionKey=String(row.id),dispatch=String(row.dispatch_event_id)
+    if(development(dispatch)||!time(row.created_at))continue
+    const continuation=sources.readContinuation({userId,goalId:task.goalId,taskId:task.id,taskRevision:Number(row.task_revision),
+      inputVersion:Number(row.input_version),ticketId:String(row.ticket_id),executionKey})
+    if(continuation)active.set(dispatch,{id:stableId(userId,task.goalId,task.id,'occurrence:'+executionKey),at:row.created_at,state:'waiting_data',ready:continuation!=='waiting'})
+  }
+
+  const failures:NonNullable<TaskExecutionSummary['failures']>=[]
+  const seenDispatches=new Set<string>()
+  const issues=db.prepare(`SELECT json_extract(payload,'$.execution_failure.reason') AS reason,
+    json_extract(payload,'$.execution_failure.at') AS at,json_extract(payload,'$.execution_failure.dispatch_id') AS dispatch
     FROM sync_outbox WHERE user_id=? AND goal_id=? AND task_id=? AND kind='task_updated' AND json_type(payload,'$.execution_failure')='object'
-    ORDER BY seq DESC LIMIT 20`,userId,task.goalId,task.id).map(row=>({reason:String(row.reason),at:String(row.at)}))
-  return { version: 1, count: ordered.length, records: ordered.slice(0, 20),...(failures.length?{failures}:{}) }
+    ORDER BY seq DESC`).iterate(userId,task.goalId,task.id)
+  for(const row of issues) {
+    if(typeof row.reason!=='string'||!time(row.at))continue
+    // Older receipts carried only a task and timestamp. A unique scoped failure interval identifies the dispatch.
+    const candidates=typeof row.dispatch==='string'?[]:all(`SELECT DISTINCT trigger_event_id FROM run_record
+      WHERE user_id=? AND goal_id=? AND task_id=? AND report_state IN ('failed','blocked') AND trigger_event_id IS NOT NULL
+      AND created_at<=? AND ended_at>=? LIMIT 2`,userId,task.goalId,task.id,row.at,row.at)
+    const dispatch=typeof row.dispatch==='string'?row.dispatch:candidates.length===1?String(candidates[0]!.trigger_event_id):undefined
+    if(dispatch) {
+      if(completedDispatches.has(dispatch)||seenDispatches.has(dispatch)||development(dispatch))continue
+      seenDispatches.add(dispatch)
+      const activity=active.get(dispatch)
+      if(activity) {
+        activity.state='retrying'
+        activity.at=row.at
+        continue
+      }
+    }
+    if(failures.length<20)failures.push({reason:row.reason,at:row.at})
+  }
+  const inProgress=[...active.values()]
+    .filter(item=>!item.ready||item.state==='retrying')
+    .map(({id,at,state})=>({id,at,state}))
+    .sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
+  return {version:1,count:ordered.length,records:ordered.slice(0,20),...(failures.length?{failures}:{}),...(inProgress.length?{inProgress}:{})}
 }
 
 /** Resolve only precise dispatch links; sharing a conversation root does not make later human input development. */

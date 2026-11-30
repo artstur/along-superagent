@@ -25,7 +25,7 @@ export class TaskIssueStore {
     const write=this.db.prepare(`INSERT INTO task_decision_context(task_id,dispatch_id,observed_at,reason) VALUES(?,?,?,?)
       ON CONFLICT(task_id) DO UPDATE SET dispatch_id=excluded.dispatch_id,observed_at=excluded.observed_at,reason=excluded.reason
       WHERE task_decision_context.observed_at IS NULL OR task_decision_context.observed_at<excluded.observed_at`).run(taskId,dispatch,at,reason)
-    if(write.changes) store.appendSync({userId:user,goalId:task.goalId,taskId,kind:'task_updated',payload:{task_id:taskId,execution_failure:{reason,at}}})
+    if(write.changes) store.appendSync({userId:user,goalId:task.goalId,taskId,kind:'task_updated',payload:{task_id:taskId,execution_failure:{reason,at,dispatch_id:dispatch}}})
   }
   researchResult(store:AlongStore,user:string,goal:string,task:string,dispatch:string,result:Recommendation,at:string) {
     const context=this.db.prepare('SELECT subject FROM task_decision_context WHERE task_id=?').get(task)

@@ -280,3 +280,94 @@ it('replays an already acknowledged private result with its real event link from
  expect(f.store.syncPage(userId,0,200)).toEqual(saved);expect(f.store.counts(userId)).toEqual(counts);expect(f.store.health.get(eventId.slice('followup_'.length))).toEqual(dispatch);expect(f.store.taskExecution(userId,task.id)).toEqual(execution)
  for(const old of f.tasks)expect(f.store.taskExecution(userId,old.id).count).toBe(0)
 },30_000)
+
+it.each(['before', 'after'])('continues the same idle history assignment when the ready receipt arrives %s it goes idle', async order => {
+ const f=await readyHistory(), {runtime}=f.h, ticketId=f.due.ticket.id
+ const assignment=f.due.ticket.assignments[0]!
+ const task=f.store.goalDetail(userId,f.goal.id).tasks.find(t=>!f.tasks.some(old=>old.id===t.id))!
+ const accepted=()=>f.deliver()
+ if(order==='before') expect(await accepted()).toMatchObject({body:{status:'accepted',state:'ready'}})
+ await f.h.runTool(f.due.session,'orchestrator_report',{state:'progress',summary:'等待设备回填'})
+ runtime.engine.turnEnded(ticketId,assignment.id)
+ runtime.engine.report(ticketId,{state:'waiting',summary:'等待设备回填'})
+ const before=runtime.store.tickets.get(ticketId)!.inputs.length
+ if(order==='after') expect(await accepted()).toMatchObject({body:{status:'accepted',state:'ready'}})
+ await runtime.pump();await runtime.idle()
+ expect(runtime.store.tickets.get(ticketId)!.inputs.slice(before)).toEqual([expect.objectContaining({kind:'note'})])
+ expect(await accepted()).toMatchObject({body:{status:'reused',state:'ready'}})
+ await runtime.pump();await runtime.idle()
+ expect(runtime.store.tickets.get(ticketId)!.inputs).toHaveLength(before+1)
+ const ready=await f.h.runTool(f.due.session,'along_source_read',{provider:'okx',capability:'trading_history',max_age_seconds:1800})
+ expect(ready).toMatchObject({state:'ready'})
+ await f.h.runTool(f.due.session,'along_task_finish',{outcome:'keep',types:[],reason:'已收到授权回执',text:'核对已观测成交与账单。',source_request_id:ready.request_id})
+ await f.h.runTool(f.due.session,'orchestrator_report',{state:'ready',summary:'本期已完成'})
+ expect(runtime.store.tickets.get(ticketId)!.assignments.map(item=>item.report?.state)).toEqual(['ready'])
+ expect(f.store.taskExecution(userId,task.id)).toMatchObject({count:1,records:[{kind:'research'}]})
+ expect(f.store.taskExecution(userId,task.id)).not.toHaveProperty('inProgress')
+},30_000)
+
+it('rolls up legacy and new retries into the result for their own occurrence only',async()=>{
+ const f=await readyHistory(), {runtime}=f.h, ticketId=f.due.ticket.id
+ const task=f.store.goalDetail(userId,f.goal.id).tasks.find(t=>!f.tasks.some(old=>old.id===t.id))!
+ const basis=f.due.ticket.mandate.basis
+ if(basis.via!=='task_due')throw new Error('Expected a due task in the fixture')
+ const dispatch=basis.eventId
+ expect(f.store.taskExecution(userId,task.id)).toMatchObject({count:0,inProgress:[{state:'waiting_data'}]})
+ const legacyTime=new Date(Date.now()+100).toISOString(), issueTime=new Date(Date.now()+200).toISOString()
+ f.store.recordRunRecord({ticketId,assignmentId:'fixture_old_attempt',userId,goalId:f.goal.id,taskId:task.id,
+  triggerEventId:dispatch,reportState:'failed',endedAt:new Date(Date.now()+10_000).toISOString()})
+ f.store.appendSync({userId,goalId:f.goal.id,taskId:task.id,kind:'task_updated',payload:{task_id:task.id,execution_failure:{reason:'旧尝试失败',at:legacyTime}}})
+ f.store.issues.observe(f.store,userId,task.id,dispatch,ticketId,issueTime,'failed')
+ f.store.appendSync({userId,goalId:f.goal.id,taskId:task.id,kind:'task_updated',payload:{task_id:task.id,execution_failure:{reason:'未能关联的历史失败',at:'2025-01-01T00:00:00Z'}}})
+ f.store.appendSync({userId,goalId:f.goal.id,taskId:task.id,kind:'task_updated',payload:{task_id:task.id,execution_failure:{reason:'另一派发失败',at:'2025-01-02T00:00:00Z',dispatch_id:'another_dispatch'}}})
+ expect(f.store.taskExecution(userId,task.id)).toMatchObject({count:0,inProgress:[{state:'retrying',at:issueTime}],
+  failures:[{reason:'另一派发失败'},{reason:'未能关联的历史失败'}]})
+ expect(await f.deliver()).toMatchObject({body:{status:'accepted'}})
+ const ready=await f.h.runTool(f.due.session,'along_source_read',{provider:'okx',capability:'trading_history',max_age_seconds:1800})
+ await f.h.runTool(f.due.session,'along_task_finish',{outcome:'keep',types:[],reason:'已补齐读取',text:'核对已观测成交与账单。',source_request_id:ready.request_id})
+ await f.h.runTool(f.due.session,'orchestrator_report',{state:'ready',summary:'同一轮已完成'})
+ const done=f.store.taskExecution(userId,task.id)
+ expect(done).toMatchObject({count:1,records:[{kind:'research'}],failures:[{reason:'另一派发失败'},{reason:'未能关联的历史失败',at:'2025-01-01T00:00:00Z'}]})
+ expect(done).not.toHaveProperty('inProgress')
+ expect(runtime.store.tickets.get(ticketId)!.assignments.at(-1)?.report?.state).toBe('ready')
+},30_000)
+
+it('recovers a committed read on restart and refreshes the old client cursor only once',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'okx-execution-recovery-'));dirs.push(dir)
+ const f=await readyHistory(dir),ticketId=f.due.ticket.id,assignment=f.due.ticket.assignments[0]!
+ const task=f.store.goalDetail(userId,f.goal.id).tasks.find(t=>!f.tasks.some(old=>old.id===t.id))!
+ const basis=f.due.ticket.mandate.basis
+ if(basis.via!=='task_due')throw new Error('Expected a due task in the fixture')
+ const at=new Date().toISOString()
+ f.store.issues.observe(f.store,userId,task.id,basis.eventId,ticketId,at,'failed')
+ const seenSeq=f.store.syncPage(userId,0,200).items.at(-1)!.seq
+ expect(await f.deliver()).toMatchObject({body:{status:'accepted',state:'ready'}})
+ f.h.runtime.engine.turnEnded(ticketId,assignment.id)
+ f.h.runtime.engine.report(ticketId,{state:'waiting',summary:'等待设备回填'})
+ const inputCount=f.h.runtime.store.tickets.get(ticketId)!.inputs.length
+ await f.h.stop();host=undefined
+ const h=host=await startRuntime(undefined,{dir})
+ await h.runtime.pump();await h.runtime.idle()
+ const continued=h.runtime.store.tickets.get(ticketId)!
+ expect(continued.assignments).toHaveLength(1)
+ expect(continued.inputs.slice(inputCount)).toEqual([expect.objectContaining({kind:'note'})])
+ const store=h.runtime.along!.service.alongStore
+ const refresh=store.workspaceSync(userId,seenSeq,200).items.filter(item=>item.kind==='task_updated'&&item.taskId===task.id)
+ expect(refresh).toHaveLength(1)
+ expect(store.workspaceSync(userId,seenSeq-1,200).items.find(item=>item.seq===seenSeq)?.payload)
+  .toMatchObject({execution_failure:{reason:'本次执行失败，未产出结果',at}})
+ expect((store.workspaceSync(userId,seenSeq-1,200).items.find(item=>item.seq===seenSeq)?.payload as {execution_failure:unknown}).execution_failure)
+  .not.toHaveProperty('dispatch_id')
+ const worker='worker-'+ticketId
+ const ready=await h.runTool(worker,'along_source_read',{provider:'okx',capability:'trading_history',max_age_seconds:1800})
+ await h.runTool(worker,'along_task_finish',{outcome:'keep',types:[],reason:'重启后读取原始回执',text:'使用同一期次的已核实报告。',source_request_id:ready.request_id})
+ await h.runTool(worker,'orchestrator_report',{state:'ready',summary:'重启后本期完成'})
+ const fromOldCursor=store.workspaceSync(userId,seenSeq,200).items
+ expect(fromOldCursor.find(item=>item.seq===refresh[0]!.seq)?.payload)
+  .toMatchObject({snapshot:{tasks:expect.arrayContaining([expect.objectContaining({id:task.id,execution:{version:1,count:1,records:[expect.any(Object)]}})])}})
+ const lastSeq=fromOldCursor.at(-1)!.seq
+ await h.stop();host=undefined
+ const restarted=host=await startRuntime(undefined,{dir})
+ expect(restarted.runtime.along!.service.alongStore.workspaceSync(userId,lastSeq,200).items
+  .filter(item=>item.kind==='task_updated'&&item.taskId===task.id)).toEqual([])
+},30_000)
