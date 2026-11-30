@@ -8,6 +8,14 @@
 
 ## 实现方案
 
+### 云端每小时积累（2026-11-30）
+
+云端 `dsh-superagent` profile 将现有 `alongMaintenanceTime` 设为 `hourly`，由 Runtime 按上海时间（`Asia/Shanghai`）每小时整点检查符合条件的待处理来源。日程继续以 ISO UTC 时间戳持久化。已有 `HH:mm` 仍按部署所在地的本地时间每日执行，缺省值仍为 `03:00`。管理面的原有字段可保存并显示两种取值。
+
+复用持久日程、批次、输入上界和失败退避。升级后，尚未到期的日程重排到下一个整点，已到期或在途批次继续处理，漏过多个小时只补一批，无待处理来源时只推进日程。该变更作用于聊天和符合条件的反馈提取。
+
+验收覆盖云端 profile 和配置校验、旧日程重排、跨小时和跨日边界、空批次、连续两个小时的积累及在途恢复。部署后回读 `maintenance_schedule`，并核对有新输入的到期批次及其 `processed`、`saved`。
+
 ### 可配置执行时间（2026-11-16）
 
 目标：在 DSH 的 `dsh-superagent` 插件配置里设置 `alongMaintenanceTime`，使用 Mac 本地时区的 24 小时 `HH:mm`，默认 `03:00`。复用 Settings → Deployment 与 Plugin Manager 共用的现有配置表单，在 Along 部署中增加一个执行时间字段；GitHub 部署不显示。复用现有 volatile 配置机制，保存后下一次周期检查生效，不新增手机入口或模式。
