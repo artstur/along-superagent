@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { lockSync } from 'proper-lockfile'
 import { migrateAlongSchema, alongSchemaVersion } from './migrate.ts'
-import { ALONG_SCHEMA_VERSION, nicknameRevisionKey } from './schema.ts'
+import { ALONG_SCHEMA_VERSION, GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { SourceStateStore } from './source-state.ts'
 
 export const HANDOFF_FORMAT = 'along-personal-handoff/v1' as const
@@ -217,7 +217,17 @@ function scopeData(data: HandoffData, userId: string, deviceId: string, goalIds:
     if ('task_id' in row && row.task_id !== null && !tasks.has(String(row.task_id))) return fail('handoff_orphan_task')
   }
   const metaKeys = new Set(['schema_version', `memory_epoch:${userId}`, `memory_rebuild:${userId}`, `maintenance_time:${userId}`, nicknameRevisionKey(userId)])
-  if (data.meta.some(row => !metaKeys.has(String(row.key)))) return fail('handoff_unknown_meta_key')
+  const archived = new Set(data.goal.filter(row => row.status === 'archived').map(row => String(row.id)))
+  const removed = new Set(data.meta.filter(row => row.value === userId && String(row.key).startsWith(GOAL_DELETED_PREFIX))
+    .map(row => String(row.key).slice(GOAL_DELETED_PREFIX.length)).filter(goalId => archived.has(goalId)))
+  const receiptPrefix = goalDeleteReceiptPrefix(userId)
+  for (const row of data.meta) {
+    const key = String(row.key)
+    if (metaKeys.has(key)) continue
+    if (key.startsWith(GOAL_DELETED_PREFIX) && row.value === userId && removed.has(key.slice(GOAL_DELETED_PREFIX.length))) continue
+    if (key.startsWith(receiptPrefix) && id(key.slice(receiptPrefix.length)) && removed.has(String(row.value))) continue
+    return fail('handoff_unknown_meta_key')
+  }
 }
 
 export interface HandoffExportInput {

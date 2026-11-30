@@ -24,7 +24,7 @@ import { HealthContextSchema } from './health-context.ts'
 
 export const EVENT_SCHEMA_VERSION = '1'
 /** `along.goal.updated`/`along.goal.archived` are refused before parsing (client_goal_mutation, §2.2.1a0) —
- * goals change only through chat (D4), so no client event type exists for them. */
+ * goal changes use chat and confirmed deletions use the paired deletion route (D4). */
 export const EVENT_TYPES = ['along.user_message', 'along.health_summary_updated', 'along.message'] as const
 /** Only `along.message` events carry a kind; the range matches `src/sources/along.ts`'s scope口径. */
 export const MESSAGE_KINDS = ['task.completed', 'task.ignored', 'suggestion.accepted','suggestion.ignored','task.feedback', 'authorization.changed'] as const

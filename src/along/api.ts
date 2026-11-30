@@ -36,6 +36,7 @@ export interface AlongApiHost {
   ready(): boolean
   /** Snapshot work tickets of the authenticated account when a new reset commits. */
   workspaceTicketIds?(userId: string): string[]
+  goalTicketIds?(userId: string, goalId: string): string[]
   /** Ask Runtime to process the reset's cleanup after the business transaction commits. */
   requestPass?(): void
   /** Expected bridge token (the hex content of the 0600 token file); unset → every call is 401. */
@@ -143,6 +144,7 @@ const SyncAckSchema = z.object({ seqs: z.array(z.number().int().min(1)).min(1).m
 const WorkspaceResetSchema = z.object({
   request_id: z.string().regex(EVENT_ID_SHAPE), workspace_version: z.number().int().min(0),
 }).strict()
+const GoalDeleteSchema = WorkspaceResetSchema.extend({goal_id: z.string().regex(EVENT_ID_SHAPE)})
 
 /** Receipt-shaped rejection body; echoes a legal `event_id` so the phone can match its queued item (§2.2.7). */
 function rejectedReceipt(body: unknown, reason: string): AlongSourceResponse {
@@ -198,7 +200,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   // Match readiness before the goal-ID route. The listener and store may be up before the Source can take work.
   if (method === 'GET' && path === 'goals/along-status-probe') {
     if (!host.along || !host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
-    return ok({ service: 'along-source', ready: true, workspaceReset: 1,
+    return ok({ service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1,
       workspaceVersion: host.along.alongStore.workspace(identity.userId).version })
   }
   if (method === 'POST' && path === 'pairing') return registerPairing(host, identity, await body())
@@ -218,6 +220,15 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
     if (!receipt) throw new AlongApiError(409, 'workspace_version_changed')
     host.requestPass?.()
     return ok({ request_id: input.request_id, workspace: receipt })
+  }
+  if (method === 'POST' && path === 'goals/delete') {
+    if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
+    const input = GoalDeleteSchema.parse(await body())
+    const receipt = store.deleteGoal(identity.userId, input.goal_id, input.request_id, input.workspace_version,
+      () => host.goalTicketIds?.(identity.userId, input.goal_id) ?? [])
+    if (!receipt) throw new AlongApiError(409, 'conflict')
+    host.requestPass?.()
+    return ok(receipt)
   }
   if (method === 'GET' && path === 'workspace-handoff/status') {
     if (query.has('user_id')) requireQueryUser(query, identity)
@@ -245,9 +256,15 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   const detail = /^goals\/([^/]+)$/.exec(path)
   if (method === 'GET' && detail) return ok(store.goalDetail(identity.userId, detail[1]!))
   const messages = /^goals\/([^/]+)\/messages$/.exec(path)
-  if (method === 'GET' && messages) return ok(store.messagesByGoal(identity.userId, messages[1]!, seqCursor(query)))
+  if (method === 'GET' && messages) {
+    if (store.isGoalDeleted(messages[1])) throw new AlongApiError(404, 'not_found')
+    return ok(store.messagesByGoal(identity.userId, messages[1]!, seqCursor(query)))
+  }
   const changesets = /^goals\/([^/]+)\/changesets$/.exec(path)
-  if (method === 'GET' && changesets) return ok(store.changeSetsByGoal(identity.userId, changesets[1]!, keysetCursor(query)))
+  if (method === 'GET' && changesets) {
+    if (store.isGoalDeleted(changesets[1])) throw new AlongApiError(404, 'not_found')
+    return ok(store.changeSetsByGoal(identity.userId, changesets[1]!, keysetCursor(query)))
+  }
   if (method === 'GET' && path === 'tasks') {
     requireQueryUser(query, identity)
     const status = query.get('status')
@@ -255,6 +272,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
     // 目标内筛选：历史任务入口按需翻页读更早的已完成任务，不放大每次同步的目标快照。
     const goalId = query.get('goal_id')
     if (goalId !== null && goalId !== '' && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(goalId)) throw new AlongApiError(400, 'invalid_param')
+    if (goalId && store.isGoalDeleted(goalId)) throw new AlongApiError(404, 'not_found')
     if (query.has('workspace_version')) {
       if (intParam(query, 'workspace_version', -1) !== store.workspace(identity.userId).version)
         throw new AlongApiError(409, 'workspace_version_changed')

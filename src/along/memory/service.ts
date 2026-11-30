@@ -39,7 +39,8 @@ export class MemoryService {
       // All sources can have been withdrawn since this operation was queued. Do not send old text to Python.
       const result = sources.length === 0 ? { candidates: [], backendIds: [] } : await this.backend.extract({
         userId, operationId: operation.id, attemptId, sources, existing: memory.memories(userId).filter(item => item.status !== 'withdrawn' &&
-          (!workspace.version || !item.goalId || this.store.getGoal(userId, item.goalId)?.status === 'active')),
+          (!item.goalId || (!this.store.isGoalDeleted(item.goalId) &&
+            (!workspace.version || this.store.getGoal(userId, item.goalId)?.status === 'active')))),
       })
       if (this.closed) return { processed: 0, saved: 0, status: 'pending' }
       if (this.store.workspace(userId).version !== workspace.version) return { processed: 0, saved: 0, status: 'idle' }
