@@ -454,7 +454,7 @@ describe('Along tools: host-bound reads and the single write channel', () => {
     return tool.execute(tool.schema.parse(args), new AbortController().signal)
   }
 
-  it('executorTools registers the five Along tools beside the untouched DSH tools (D8 keeps the tool set)', () => {
+  it('executorTools registers Along tools beside the existing DSH tools', () => {
     const withAlong = executorTools(executorHost(alongHost()), { id: 'ticket-1' } as Ticket).map(tool => tool.name)
     const without = executorTools(executorHost(), { id: 'ticket-1' } as Ticket).map(tool => tool.name)
     for (const name of ['orchestrator_read', 'orchestrator_ack', 'orchestrator_thread_unrelated', 'orchestrator_thread_follow',
@@ -473,7 +473,8 @@ describe('Along tools: host-bound reads and the single write channel', () => {
     for (const name of ['along_goal_read', 'along_conversation_read', 'along_task_list', 'along_health_read', 'along_changes_commit']) {
       expect(WORK_TOOLS).toContain(name)
     }
-    expect(WORK_TOOLS).toHaveLength(46)
+    expect(WORK_TOOLS).toHaveLength(47)
+    expect(WORK_TOOLS).toContain('along_location_read')
     expect(WORK_TOOLS).toEqual(expect.arrayContaining(['along_source_review_context','along_source_review_finish','along_task_update','along_task_cancel']))
     expect(WORK_TOOLS).toEqual(expect.arrayContaining(['along_memory_search', 'along_memory_list', 'along_memory_forget', 'along_web_search', 'along_web_fetch']))
     expect(withAlong).toContain('along_chat_reply')

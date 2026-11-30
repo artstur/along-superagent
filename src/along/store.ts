@@ -16,6 +16,7 @@ import { isoTime } from '../core/model.ts'
 import { migrateAlongSchema } from './migrate.ts'
 import { GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { EVENT_ID_SHAPE } from './envelope.ts'
+import { LOCATION_EVENT_TYPE, type LocationObservation } from './location.ts'
 import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
 import { MemoryStore } from './memory/store.ts'
@@ -1364,6 +1365,25 @@ export class AlongStore {
         JSON.stringify(input.payload), input.payloadHash, input.status, input.rejectReason, input.triggerId, new Date().toISOString())
       return Number(result.changes) > 0
     })
+  }
+
+  latestLocation(userId: string, asOf: string) {
+    const row = this.one(`SELECT payload,timezone FROM event_inbox
+      WHERE user_id=? AND event_type=? AND status='accepted' AND json_extract(payload,'$.kind')='current'
+        AND occurred_at<=? ORDER BY occurred_at DESC, rowid DESC LIMIT 1`, userId, LOCATION_EVENT_TYPE, asOf)
+    return row ? { observation: JSON.parse(String(row.payload)) as Extract<LocationObservation, {kind:'current'}>, timezone: String(row.timezone) } : undefined
+  }
+
+  locationVisits(userId: string, from: string, to: string) {
+    return this.all(`WITH visits AS (
+      SELECT payload,timezone,COALESCE(json_extract(payload,'$.arrived_at'),occurred_at) AS visit_at,
+        ROW_NUMBER() OVER (PARTITION BY device_id,COALESCE(json_extract(payload,'$.arrived_at'),event_id)
+          ORDER BY json_extract(payload,'$.departed_at') DESC,rowid DESC) AS revision
+      FROM event_inbox WHERE user_id=? AND event_type=? AND status='accepted' AND json_extract(payload,'$.kind')='visit'
+        AND COALESCE(json_extract(payload,'$.arrived_at'),occurred_at)>=?
+        AND COALESCE(json_extract(payload,'$.arrived_at'),occurred_at)<?
+    ) SELECT payload,timezone FROM visits WHERE revision=1 ORDER BY visit_at DESC,payload LIMIT 51`, userId, LOCATION_EVENT_TYPE, from, to)
+      .map(row => ({ observation: JSON.parse(String(row.payload)) as Extract<LocationObservation, {kind:'visit'}>, timezone: String(row.timezone) }))
   }
 
   // ---- delivery queue (consumed by the delivery pump; at-least-once into DSH) ----------------------------------------------
