@@ -374,6 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-result.ts` | Deterministic publication of computed public outputs; private calculation shows only its final result, never raw inputs or model arithmetic claims |
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
+| `src/along/okx-memory.ts` | Durable aggregate windows for comparable authorized OKX reads, without transaction samples |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
 | `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
 | `src/along/task-health-rule.ts` | Validate chat-backed health rules, select the evidence for each metric and evaluate the condition. |

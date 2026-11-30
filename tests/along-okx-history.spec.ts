@@ -68,6 +68,30 @@ it('validates the real Host fixture and does not permit incomplete or raw payloa
  for(const capabilities of [[],['trading_history','trading_history'],['unregistered']])expect(SourceEventSchema.safeParse({event_id:'e',goal_id:'g',provider:'okx',generation:1,revision:1,state:'ready',capabilities,occurred_at:new Date().toISOString(),reference:'r'}).success).toBe(false)
  const text=okxHistoryResultText(fixture,'缺少策略规则时不能做因果归属。');expect(text).toContain('9.9');expect(text).toContain('USDT');expect(text).toContain('不是全账户净收益');expect(text).not.toContain(fixture.sampleBills[0].billId)
 })
+it('exposes both attested windows on the existing scoped source tool',async()=>{
+ const f=await readyHistory()
+ expect(await f.deliver()).toMatchObject({body:{status:'accepted',state:'ready'}})
+ const args={provider:'okx',capability:'trading_history',max_age_seconds:1800}
+ expect(await f.h.runTool(f.due.session,'along_source_read',args)).toMatchObject({
+  state:'ready',memory_observation:{data:{trend:{status:'insufficient',reason:'no_equal_length_complete_window'}}}})
+ await f.h.runTool(f.due.session,'along_task_finish',{outcome:'keep',types:[],reason:'已读取首个完整窗口',
+  text:'已有一个可复核观察窗口。',source_request_id:f.read.request_id})
+ await f.h.runTool(f.due.session,'orchestrator_report',{state:'ready',summary:'首个授权窗口分析结束。'})
+ const newReport=report(Date.parse(f.data.windowEnd)+1000)
+ expect(await f.source({...f.historyFact,event_id:'new_trade_window',revision:3,reference:'new_history_window'}))
+  .toMatchObject({body:{status:'accepted'}})
+ const next=await f.worker('task_due')
+ expect(next.ticket.id).not.toBe(f.due.ticket.id)
+ await f.h.runTool(next.session,'along_task_context',{})
+ const pending=await f.h.runTool(next.session,'along_source_read',args)
+ expect(pending).toMatchObject({state:'pending',capability:'trading_history'})
+ expect(await f.deliver({request_id:pending.request_id,revision:3,reference:'new_history_window',observed_at:newReport.windowEnd,data:newReport}))
+  .toMatchObject({body:{status:'accepted',state:'ready'}})
+ const renewed=await f.h.runTool(next.session,'along_source_read',args)
+ expect(renewed).toMatchObject({state:'ready',memory_observation:{data:{trend:{status:'active',windowsOverlap:true,
+  previous:{end:f.data.windowEnd,revision:2},current:{end:newReport.windowEnd}}}}})
+ expect(JSON.stringify(renewed.memory_observation)).not.toContain(newReport.sampleFills[0].billId)
+},30_000)
 it('new history after a completed summary review dispatches once, reads actual scoped data and saves private research without a fake web source',async()=>{
  const f=await readyHistory();expect(await f.deliver()).toMatchObject({status:200,body:{status:'accepted',state:'ready'}})
  const ready=await f.h.runTool(f.due.session,'along_source_read',{provider:'okx',capability:'trading_history',max_age_seconds:1800});expect(ready).toMatchObject({state:'ready',data:{totals:f.data.totals}})
