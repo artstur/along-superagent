@@ -37,6 +37,19 @@ function seeded(count: number) {
 }
 
 describe('paged goal task reads', () => {
+  it('keeps an undated open user action visible after newer tasks fill the recent page',()=>{
+    const {store}=seeded(0)
+    const todo=store.insertTask({userId:user,goalId,taskId:'t_000_booklist',content:'有空整理书单'})
+    for (let i=0;i<201;i++) {
+      const task=store.insertTask({userId:user,goalId,taskId:'t_recent_'+i,content:'已处理'})
+      store.appendTaskRevision({userId:user,taskId:task.id,status:'done'})
+    }
+    expect(store.listTasks(user,{goalId},{limit:200}).items.some(t=>t.id===todo.id)).toBe(false)
+    expect(store.goalDetail(user,goalId).tasks.find(t=>t.id===todo.id)?.status).toBe('open')
+    store.appendTaskRevision({userId:user,taskId:todo.id,status:'cancelled'})
+    expect(store.listTasks(user,{goalId,history:true}).items.find(t=>t.id===todo.id)?.status).toBe('cancelled')
+    store.close()
+  })
   it('keeps the goal snapshot bounded while the paged route reaches the oldest completed task', async () => {
     const { store, call } = seeded(201)
     // 快照有界：只带最近 200 条任务，最旧的一条不在快照里。

@@ -9,6 +9,7 @@ import { recommendation } from '../src/along/recommendation.ts'
 import { civilDayBounds, civilMinutesAfter } from '../src/along/task-schedule.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
+import { TaskActivation } from '../src/along/task-activation.ts'
 import type { ChangeSetOp } from '../src/along/changeset.ts'
 
 const who={userId:'u_test',deviceId:'d_test'},goalId='g_test'
@@ -256,6 +257,55 @@ it('archives and backfills exactly one week while skipping the independently act
   expect(current.occurrence?.arrangement.scheduled_at).toBe('2027-01-09T01:00:00.000Z')
   expect(db.listTasks(who.userId,{goalId,history:true}).items).toHaveLength(6)
 })
+it.each(['weekly activity','daily reminder'] as const)('keeps a new follow-up waiting after backfilling the previous %s',kind=>{
+  const task=kind==='weekly activity'?weekly():dailyReminder()
+  const receipt=()=>db.goalDetail(who.userId,goalId).tasks.find(item=>item.id===task.id)!
+  const first=receipt(),previous=first.occurrence!
+  const nextStart=first.additionalOccurrences?.[0]?.arrangement.prepare_at??previous.arrangement.confirm_until!
+  vi.setSystemTime(new Date(nextStart))
+  const current=receipt().occurrence!
+  expect(current.id).not.toBe(previous.id)
+  const archived=db.listTasks(who.userId,{goalId,history:true}).items.find(item=>item.occurrence?.id===previous.id)!.occurrence!
+  expect(archived.result).toBe('unconfirmed')
+  chat('follow_current_week','本次活动完成后提醒我记录感受。')
+  expect(change('follow_current_week',[{op:'task.create',content:'记录本次感受',trigger:{actor:'user',kind:'event',
+    capability:'reminder',repeat:'once',conditions:[{kind:'task_completed',task_id:task.id}]}}]).status).toBe('applied')
+  const dependent=db.goalDetail(who.userId,goalId).tasks.find(item=>item.id!==task.id)!
+  const activation=new TaskActivation({store:db}),inbox=createInbox(db)
+  const ready=()=>activation.manualActionReady(db.assertTaskOwner(who.userId,dependent.id))
+  expect(ready()).toBe(false)
+  vi.setSystemTime(Date.now()+60_000)
+  expect(inbox.acceptEvent(action(task.id,archived.id,archived.revision,'backfill_previous'),who).status).toBe('accepted')
+  expect(ready()).toBe(false)
+  vi.setSystemTime(Math.max(Date.now(),Date.parse(current.arrangement.action_at)))
+  expect(inbox.acceptEvent(action(task.id,current.id,current.revision,'finish_current'),who).status).toBe('accepted')
+  expect(ready()).toBe(true)
+})
+it('requires all conditions when the user taps complete on a task without an occurrence',()=>{
+  const prerequisite=db.insertTask({...who,goalId,content:'整理训练安排'})
+  const task=db.insertTask({...who,goalId,content:'整理训练后感受',scheduledAt:'2026-11-27T04:00:00Z'})
+  db.triggers.put(task,{actor:'user',capability:'reminder',kind:'time',conditions:[
+    {kind:'task_completed',task_id:prerequisite.id},{kind:'health_available',type:'workout'}]},db.inputVersion(goalId))
+  const inbox=createInbox(db),at=new Date().toISOString(),timezone='Asia/Shanghai'
+  const tap=(taskId:string,eventId:string)=>inbox.acceptEvent({schema_version:'1',event_id:eventId,event_type:'along.message',
+    kind:'task.completed',goal_id:goalId,task_id:taskId,occurred_at:at,timezone,
+    payload:{event_type:'along.message',kind:'task.completed',task_id:taskId}},who)
+  expect(tap(prerequisite.id,'complete_first').status).toBe('accepted')
+  const activation=new TaskActivation({store:db})
+  activation.prepare()
+  expect(db.getTask(who.userId,task.id)?.trigger).toMatchObject({state:'waiting',unmetTaskIds:[],conditionsReady:false})
+  expect(tap(task.id,'early_tap').status).toBe('rejected')
+  expect(db.getTask(who.userId,task.id)?.status).toBe('open')
+  const [start,end]=civilDayBounds(at,timezone)
+  expect(inbox.acceptEvent({schema_version:'1',event_id:'workout_ready',event_type:'along.health_summary_updated',occurred_at:at,timezone,
+    payload:{event_type:'along.health_summary_updated',summaries:[{type:'workout',unit:'min',statistic:'sum',value:15,availability:'ok',
+      metric_version:at,summarizer_version:'along-health-v1',timezone,window:{start,end}}]}},who).status).toBe('accepted')
+  activation.prepare()
+  expect(db.getTask(who.userId,task.id)?.trigger).toMatchObject({state:'scheduled',unmetTaskIds:[],conditionsReady:true})
+  expect(tap(task.id,'complete_after_workout').status).toBe('accepted')
+  expect(tap(task.id,'complete_after_workout').status).toBe('duplicate')
+  expect(db.getTask(who.userId,task.id)?.status).toBe('done')
+})
 it('keeps a moved week alongside its successor and rejects an unscoped or stale move',()=>{
   const t=weekly(),first=t.occurrence!,second=t.additionalOccurrences![0]!
   chat('move_one','这次改到下周日，其他周照旧。')
@@ -320,6 +370,10 @@ it('evaluates daily steps from the matching civil window and revises history wit
   expect(change('step_plan',[{op:'task.create',content:'每日步数',daily_steps:{target:8000,evidence:text},
     trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待健康汇总'}}])).toMatchObject({status:'applied'})
   const task=db.goalDetail(who.userId,goalId).tasks[0]!,day=task.occurrence!,inbox=createInbox(db)
+  const followup=db.insertTask({...who,goalId,content:'达标以后整理今天的活动'})
+  db.triggers.put(followup,{actor:'agent',kind:'event',capability:'research',
+    conditions:[{kind:'task_completed',task_id:task.id}]},db.inputVersion(goalId))
+  const activation=new TaskActivation({store:db})
   const read=(id:string,value:number|null,at:string)=>{
     const event={schema_version:'1',event_id:id,event_type:'along.health_summary_updated',occurred_at:at,timezone:day.timezone,
       payload:{event_type:'along.health_summary_updated',summaries:[{type:'steps',unit:'count',statistic:'sum',availability:value===null?'unavailable':'ok',
@@ -332,23 +386,75 @@ it('evaluates daily steps from the matching civil window and revises history wit
   expect(inbox.acceptEvent(action(task.id,day.id,1,'manual'),who).status).toBe('rejected')
   read('noon',6000,new Date().toISOString())
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'pending',steps:{value:6000}})
+  activation.prepare()
+  expect(db.triggers.get(who.userId,followup.id)?.state).toBe('waiting')
   const firstRead=db.getTask(who.userId,task.id)!.occurrence!
   read('retry_other_device',6000,new Date().toISOString())
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({revision:firstRead.revision,actionEventId:firstRead.actionEventId})
   vi.setSystemTime(new Date('2026-11-27T12:00Z'))
   read('evening',8100,new Date().toISOString())
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:day.id,result:'completed'})
-  expect(db.listTasks(who.userId,{goalId,history:true}).items).toHaveLength(0)
+  expect(db.listTasks(who.userId,{goalId,history:true}).items.map(t=>t.occurrence?.id)).toEqual([day.id])
+  activation.prepare()
+  const firstKey=db.triggers.get(who.userId,followup.id)?.lastKey
+  expect(firstKey).toMatch(/^event:/)
+  read('evening_update',8400,new Date().toISOString())
+  activation.prepare()
+  expect(db.triggers.get(who.userId,followup.id)?.lastKey).toBe(firstKey)
+  vi.setSystemTime(Date.now()+60_000)
+  read('corrected_below_target',7500,new Date().toISOString())
+  activation.prepare()
+  expect(db.triggers.get(who.userId,followup.id)?.state).toBe('waiting')
+  expect(db.listTasks(who.userId,{goalId,history:true}).items.some(row=>row.occurrence?.id===day.id)).toBe(false)
+  vi.setSystemTime(Date.now()+60_000)
+  read('corrected_above_target',8400,new Date().toISOString())
+  activation.prepare()
+  expect(db.listTasks(who.userId,{goalId,history:true}).items.map(row=>row.occurrence?.id)).toEqual([day.id])
+  const saved=new DatabaseSync(join(dir,'along.sqlite'),{readOnly:true})
+  try {
+    expect(saved.prepare('SELECT COUNT(*) AS n FROM task_trigger_occurrence WHERE task_id=?').get(followup.id)?.n).toBe(1)
+  } finally {saved.close()}
   vi.setSystemTime(new Date('2026-11-28T05:00Z'))
-  const today=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  const today=db.goalDetail(who.userId,goalId).tasks.find(t=>t.id===task.id)!.occurrence!
   expect(today.id).not.toBe(day.id)
   read('closed_without_data',null,new Date().toISOString())
-  expect(db.occurrences.byId(who.userId,task.id,day.id)).toMatchObject({result:'completed',steps:{value:8100}})
+  expect(db.occurrences.byId(who.userId,task.id,day.id)).toMatchObject({result:'completed',steps:{value:8400}})
   read('full_day',6400,new Date().toISOString())
   read('late_partial',8222,'2026-11-27T13:00:00Z')
   db.close();db=new AlongStore(join(dir,'along.sqlite'))
   expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence).toMatchObject({id:day.id,result:'missed',steps:{value:6400}})
   expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:today.id,result:'pending'})
+})
+
+it.each(['task.cancel','goal.archive'] as const)('freezes previously settled and future step days after %s',op=>{
+  const text='每天走满 6000 步',timezone='Asia/Shanghai'
+  chat('freeze_step_plan',text)
+  expect(change('freeze_step_plan',[{op:'task.create',content:'每日步数',daily_steps:{target:6000,evidence:text},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待步数'}}]).status).toBe('applied')
+  const initial=db.goalDetail(who.userId,goalId).tasks[0]!.occurrence!
+  vi.setSystemTime(Date.now()+24*60*60_000)
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,today=task.occurrence!,tomorrow=task.additionalOccurrences![0]!
+  const period=(id:string)=>db.occurrences.byId(who.userId,task.id,id)!
+  const observe=(day:typeof today,id:string,value:number)=>{
+    const at=new Date().toISOString()
+    expect(createInbox(db).acceptEvent({schema_version:'1',event_id:id,event_type:'along.health_summary_updated',occurred_at:at,timezone,
+      payload:{event_type:'along.health_summary_updated',summaries:[{type:'steps',unit:'count',statistic:'sum',availability:'ok',value,
+        metric_version:at,summarizer_version:'along-health-v1',timezone,window:{start:day.arrangement.prepare_at,end:day.steps!.endAt}}]}},who).status).toBe('accepted')
+  }
+  observe(today,'before_stop',6100)
+  const completed=period(today.id),planned=period(tomorrow.id)
+  expect(completed.result).toBe('completed')
+  expect(planned.result).toBe('pending')
+  chat('stop_plan',op==='task.cancel'?'取消步数任务。':'归档这个目标。')
+  expect(change('stop_plan',[op==='task.cancel'?{op,task_id:task.id,base_revision:task.currentRevision}:{op}]).status).toBe('applied')
+  vi.setSystemTime(Date.now()+60_000)
+  observe(today,'correct_after_stop',200)
+  vi.setSystemTime(Date.parse(tomorrow.arrangement.prepare_at)+3600000)
+  observe(tomorrow,'next_day_after_stop',6500)
+  expect([period(today.id),period(tomorrow.id)]).toEqual([completed,planned])
+  vi.setSystemTime(Date.parse(tomorrow.steps!.endAt)+60_000)
+  const history=db.listTasks(who.userId,{goalId,history:true}).items.map(row=>row.occurrence?.id)
+  expect(history).toEqual(op==='goal.archive'?[today.id,initial.id]:[today.id])
 })
 
 it('settles a bedtime target only from sleep evidence for that night',()=>{
@@ -730,4 +836,209 @@ it('retries a failed linked move and reapplies it after undo without overwriting
   expect(db.goalDetail(who.userId,goal).linkedProgress).toEqual(['关联安排已变更，请通过聊天确认改期。'])
   undo('undo_two','two_done')
   expect(moved().arrangement.title).toBe('后来独立修改')
+})
+
+it.each(['steps','health','sleep'] as const)('anchors delayed %s planning to the day of the accepted chat',kind=>{
+  const text=kind==='steps'?'今天至少走 6000 步':kind==='health'?'今天活动消耗至少 400 千卡':'每天 23:00 前睡觉'
+  vi.setSystemTime(new Date('2026-11-27T22:59:00+08:00'))
+  chat('late_plan',text)
+  vi.setSystemTime(new Date('2026-11-28T22:00:00+08:00'))
+  const requirement=kind==='steps'?{daily_steps:{target:6000,repeat:'once' as const,evidence:text}}
+    :kind==='health'?{health_rule:{metric:'active_energy' as const,repeat:'once' as const,comparison:'at_least' as const,target:400,evidence:text}}
+    :{daily_sleep:{before:'23:00',evidence:text}}
+  expect(change('late_plan',[{op:'task.create',content:text,...requirement,
+    trigger:{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待健康汇总'}}]).status).toBe('applied')
+  const prior=db.listTasks(who.userId,{goalId,history:true}).items
+  const start=kind==='sleep'?'2026-11-27T10:00:00.000Z':'2026-11-26T16:00:00.000Z'
+  expect(prior.map(t=>t.occurrence?.arrangement.prepare_at)).toContain(start)
+})
+
+it.each(['daily_steps','health_rule'] as const)('matches %s step evidence by the complete absolute day after a timezone change',field=>{
+  const evidence='今天至少走 6000 步'
+  chat('zone_plan',evidence)
+  const rule=field==='daily_steps'?{daily_steps:{target:6000,repeat:'once' as const,evidence}}
+    :{health_rule:{metric:'steps' as const,repeat:'once' as const,comparison:'at_least' as const,target:6000,evidence}}
+  expect(change('zone_plan',[{op:'task.create',content:evidence,...rule,
+    trigger:{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待步数'}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,o=task.occurrence!
+  const observation=()=>db.occurrences.byId(who.userId,task.id,o.id)
+  const stamp=new Date().toISOString(),inbox=createInbox(db)
+  function send(id:string,timezone:string,start:string,end:string){
+    const summary={type:'steps',unit:'count',statistic:'sum',availability:'ok',value:6500,metric_version:stamp,
+      summarizer_version:'along-health-v1',timezone,window:{start,end}}
+    return inbox.acceptEvent({schema_version:'1',event_id:id,event_type:'along.health_summary_updated',occurred_at:stamp,timezone,
+      payload:{event_type:'along.health_summary_updated',summaries:[summary]}},who).status
+  }
+  const [start,end]=civilDayBounds(stamp,'Asia/Shanghai')
+  const [otherStart,otherEnd]=civilDayBounds(stamp,'Asia/Tokyo')
+  expect(send('overlap','Asia/Tokyo',otherStart,otherEnd)).toBe('accepted')
+  expect(observation()?.result).toBe('pending')
+  expect(send('same_window','Asia/Singapore',start,end)).toBe('accepted')
+  expect(observation()).toMatchObject({result:'completed',actionEventId:'same_window',revision:2})
+  expect(send('same_window','Asia/Singapore',start,end)).toBe('duplicate')
+  expect(observation()?.revision).toBe(2)
+})
+
+const walkMandate='今天散步至少20分钟'
+const walkPlan={title:'散步',detail:walkMandate,prepare_at:'2026-11-27T00:00:00+08:00',scheduled_at:'2026-11-27T12:00:00+08:00',
+  action_at:'2026-11-27T00:00:00+08:00',action_until:'2026-11-28T00:00:00+08:00',walking_evidence:{evidence:walkMandate,minimum_minutes:20}}
+const walkOp={op:'task.create' as const,content:walkMandate,arrangement:walkPlan,trigger:{actor:'user' as const,capability:'reminder' as const,kind:'immediate' as const}}
+const walkStart='2026-11-27T02:00:00Z',walkEnd='2026-11-27T02:30:00Z'
+function workoutEvent(eventId:string,activity:string,startAt=walkStart,endAt=walkEnd,durationMinutes=24) {
+  const observed=new Date().toISOString()
+  return {schema_version:'1',event_id:eventId,event_type:'along.health_summary_updated',occurred_at:observed,timezone:'Asia/Shanghai',
+    payload:{event_type:'along.health_summary_updated',summaries:[{type:'workout',metric_version:observed,unit:'min',statistic:'sum',
+      timezone:'Asia/Shanghai',availability:'ok',summarizer_version:'along-health-v1',value:120,window:{start:'2026-11-23T00:00:00+08:00',end:observed},
+      context:{windowDays:28,weekStartAt:'2026-11-23T00:00:00+08:00',todayMinutes:120,todayCount:2,yesterdayMinutes:40,latestWorkoutAt:endAt,patterns:[],
+        recentSessions:[{activity,startAt,endAt,durationMinutes,location:'unknown'}]}}]}}
+}
+it.each(['before-plan','after-deadline','manual','ignored','revoked'] as const)('uses a matching authorized walking session for the task period (%s)',scenario=>{
+  const inbox=createInbox(db),good=workoutEvent('verified_walk','walking')
+  if(scenario==='before-plan'||scenario==='revoked')expect(inbox.acceptEvent(good,who).status).toBe('accepted')
+  if(scenario==='revoked'){
+    const revoked=workoutEvent('revoked_walk','walking')
+    Object.assign(revoked.payload.summaries[0]!,{availability:'no_permission',value:null,context:undefined})
+    expect(inbox.acceptEvent(revoked,who).status).toBe('accepted')
+  }
+  chat('request_walk',walkMandate)
+  expect(change('request_walk',[walkOp]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,occ=task.occurrence!
+  const current=()=>db.getTask(who.userId,task.id)!.occurrence!
+  if(scenario==='revoked'){expect(current().result).toBe('pending');return}
+  if(scenario!=='before-plan'){
+    expect(inbox.acceptEvent(workoutEvent('cross_user','walking'),{userId:'u_other',deviceId:'d_other'}).status).toBe('accepted')
+    for(const item of [workoutEvent('different_activity','running'),workoutEvent('too_short','walking',walkStart,walkEnd,19),
+      workoutEvent('outside','walking','2026-11-26T02:00:00Z','2026-11-26T02:30:00Z')])expect(inbox.acceptEvent(item,who).status).toBe('accepted')
+    expect(current().result).toBe('pending')
+    if(scenario==='manual'||scenario==='ignored'){
+      expect(inbox.acceptEvent(action(task.id,occ.id,occ.revision,'own_decision',scenario==='manual'?'task.completed':'task.ignored'),who).status).toBe('accepted')
+      expect(inbox.acceptEvent(good,who).status).toBe('accepted')
+      expect(current()).toMatchObject({id:occ.id,result:scenario==='manual'?'completed':'ignored',actionEventId:'own_decision'})
+      expect(current().completionSource).toBeUndefined();return
+    }
+    vi.setSystemTime(new Date('2026-11-28T01:00:00Z'))
+    expect(db.listTasks(who.userId,{goalId,history:true}).items[0]?.occurrence?.result).toBe('unconfirmed')
+    expect(inbox.acceptEvent(good,who).status).toBe('accepted')
+  }
+  expect(inbox.acceptEvent(good,who).status).toBe('duplicate')
+  expect(current()).toMatchObject({id:occ.id,result:'completed',completionSource:'health',actionEventId:'verified_walk'})
+  expect(db.getTask(who.userId,task.id)?.status).toBe('done')
+  expect(db.taskExecution(who.userId,task.id)).toMatchObject({count:1,records:[{executedAt:new Date(walkEnd).toISOString()}]})
+})
+
+it('finds one-time deadlines without a phone sync, preserves grace and open-ended work, and backfills the original period once',()=>{
+  chat('manual_window','今天十点至十二点散步，午餐后还可确认。')
+  const clock='2026-11-27T04:00:00.000Z'
+  const create=(content:string,action_until?:string,confirm_until?:string):ChangeSetOp=>({op:'task.create',content,
+    trigger:{actor:'user',capability:'reminder',kind:'immediate'},arrangement:{title:content,detail:content,
+      prepare_at:walkPlan.prepare_at,action_at:walkStart,scheduled_at:walkStart,action_until,confirm_until}})
+  expect(change('manual_window',[create('散步',clock),create('可晚点确认的散步',clock,'2026-11-27T06:00:00.000Z'),create('阅读')]).status).toBe('applied')
+  expect(db.occurrences.dueUsers('2026-11-27T03:59:59.999Z')).not.toContain(who.userId)
+  vi.setSystemTime(new Date(clock))
+  expect(db.occurrences.dueUsers(clock)).toContain(who.userId)
+  const cursor=db.workspaceSync(who.userId,0,100).items.at(-1)!.seq
+  expect(db.occurrences.dueUsers(clock)).not.toContain(who.userId)
+  db.refreshOccurrenceDeadlines(who.userId,clock)
+  expect(db.workspaceSync(who.userId,cursor,100).items).toHaveLength(0)
+  const historical=db.listTasks(who.userId,{goalId,history:true}).items
+  expect(historical.map(t=>[t.content,t.occurrence?.result])).toEqual([['散步','unconfirmed']])
+  const grace=db.goalDetail(who.userId,goalId).tasks.find(t=>t.content==='可晚点确认的散步')!
+  expect(grace.occurrence?.result).toBe('pending')
+  const inbox=createInbox(db)
+  expect(inbox.acceptEvent(action(grace.id,grace.occurrence!.id,1,'confirmed_late'),who).status).toBe('accepted')
+  const old=historical[0]!
+  expect(inbox.acceptEvent(action(old.id,old.occurrence!.id,1,'stale_history'),who).status).toBe('rejected')
+  const fact=action(old.id,old.occurrence!.id,old.occurrence!.revision,'backfill')
+  expect(inbox.acceptEvent(fact,who).status).toBe('accepted')
+  expect(inbox.acceptEvent(fact,who).status).toBe('duplicate')
+  expect(db.goalDetail(who.userId,goalId).tasks.find(t=>t.content==='阅读')?.occurrence?.result).toBe('pending')
+})
+
+it('declines unsupported walking qualifiers, unquoted durations and widened activity windows',()=>{
+  for(const [i,text] of ['今天散步至少20分钟去公园','今天散步至少40分钟','今天19:00至20:00散步至少20分钟','如果有空今天散步至少20分钟'].entries()){
+    chat('walk_constraint_'+i,text)
+    const arrangement={...walkPlan,walking_evidence:{evidence:text,minimum_minutes:20}}
+    expect(change('walk_constraint_'+i,[{...walkOp,arrangement}]).status).toBe('invalid')
+  }
+})
+
+it.each([
+  ['今天散步 20 分钟，走完后帮我记一下','今天散步 20 分钟','散步 20 分钟'],
+  ['请帮我安排今天散步 20 分钟','请帮我安排今天散步 20 分钟','完成今天的散步'],
+  ['今天 09:00 到 11:00 步行至少 20 分钟。完成后帮我记录','今天 09:00 到 11:00 步行至少 20 分钟','步行20分钟'],
+])('accepts a plain walking request with its natural card description: %s',(text,evidence,content)=>{
+  chat('natural_walk',text)
+  const clock=text.includes('09:00')?{action_at:'2026-11-27T09:00:00+08:00',action_until:'2026-11-27T11:00:00+08:00'}:{}
+  expect(change('natural_walk',[{...walkOp,content,arrangement:{...walkPlan,...clock,title:'今日散步计划',
+    detail:'在今天合适的时候出门走一走，走完后可以确认。',walking_evidence:{evidence,minimum_minutes:20}}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!
+  expect(task.occurrence?.arrangement.detail).toContain('20 分钟')
+  expect(createInbox(db).acceptEvent(workoutEvent('natural_summary','walking'),who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'completed',completionSource:'health'})
+})
+
+it.each(['一起带妈妈去公园','沿河边走','全程 2 公里','仅限晚饭后','并跑步一会儿','不要自动记录'])(
+  'retains manual confirmation when the quotation leaves out a constraint: %s',condition=>{
+    const evidence='今天散步 20 分钟',text=evidence+'，'+condition
+    chat('qualified_walk',text)
+    expect(change('qualified_walk',[{...walkOp,arrangement:{...walkPlan,walking_evidence:{evidence,minimum_minutes:20}}}]).status).toBe('invalid')
+    const {walking_evidence:rule,...manual}=walkPlan
+    chat('manual_fallback',text)
+    expect(change('manual_fallback',[{...walkOp,content:text,arrangement:{...manual,detail:text}}]).status).toBe('applied')
+    const task=db.goalDetail(who.userId,goalId).tasks[0]!
+    expect(createInbox(db).acceptEvent(workoutEvent('uncertain_summary','walking'),who).status).toBe('accepted')
+    expect(db.getTask(who.userId,task.id)?.occurrence?.result).toBe('pending')
+  })
+
+it('uses the explicit weekly cutoff before rollover for background and read-side expiration',()=>{
+  const cutoff='2026-12-05T15:00:00.000Z'
+  chat('long_week','每周六徒步，允许在后一周的周六晚上十一点前完成。')
+  expect(change('long_week',[{op:'task.create',content:'周六徒步',weekly_activity:{evidence:'每周六徒步',action:'徒步'},
+    trigger:{actor:'user',capability:'reminder',kind:'waiting',resume:'user_input',reason:'等待这次完成'},
+    arrangement:{...arrangement,confirm_until:undefined,action_until:cutoff}}]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,first=task.occurrence!,second=task.additionalOccurrences![0]!
+  expect(first.rolloverAt).toBeUndefined()
+  vi.setSystemTime(new Date(second.arrangement.prepare_at))
+  db.refreshOccurrenceDeadlines(who.userId,new Date().toISOString())
+  expect(db.occurrences.byId(who.userId,task.id,first.id)?.result).toBe('pending')
+  expect(db.occurrences.dueUsers(cutoff)).toContain(who.userId)
+  db.refreshOccurrenceDeadlines(who.userId,cutoff)
+  expect(db.occurrences.byId(who.userId,task.id,first.id)?.result).toBe('unconfirmed')
+})
+
+it('anchors today to receipt and preserves a user correction across refreshed workout evidence',()=>{
+  const inbox=createInbox(db),event='skewed_walk'
+  expect(inbox.acceptEvent({schema_version:'1',event_id:event,event_type:'along.user_message',goal_id:goalId,
+    occurred_at:'2026-11-26T02:00:00Z',timezone:'Asia/Shanghai',payload:{event_type:'along.user_message',text:walkMandate}},who).status).toBe('accepted')
+  expect(change(event,[walkOp]).status).toBe('applied')
+  expect(inbox.acceptEvent(workoutEvent('first_walk','walking'),who).status).toBe('accepted')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,o=task.occurrence!
+  expect(o).toMatchObject({result:'completed',completionSource:'health'})
+  const evidence='这条运动记录弄错了，撤销散步完成'
+  chat('correct_walk',evidence)
+  expect(change('correct_walk',[{op:'task.occurrence_action',action:'undo',task_id:task.id,base_revision:task.currentRevision,
+    occurrence_id:o.id,expected_revision:o.revision,original_event_id:'first_walk',evidence}]).status).toBe('applied')
+  expect(inbox.acceptEvent(workoutEvent('refreshed_same_session','walking'),who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:o.id,result:'pending'})
+  expect(db.taskExecution(who.userId,task.id).count).toBe(0)
+  expect(inbox.acceptEvent(workoutEvent('separate_session','walking','2026-11-27T01:00:00Z','2026-11-27T01:30:00Z'),who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'completed',actionEventId:'separate_session'})
+})
+
+it('keeps a linked route manual and rechecks its original walk only when the choice is corrected',()=>{
+  const auto=research(),rec=verified(),inbox=createInbox(db)
+  expect(()=>db.suggestions.publish(db,who.userId,goalId,auto.id,'background_walk',rec,{kind:'create',timezone:'Asia/Shanghai',
+    action_key:'new_walk',arrangement:walkPlan})).toThrow('invalid_suggestion_arrangement')
+  chat('walk_source',walkMandate)
+  expect(change('walk_source',[walkOp]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks.find(t=>t.id!==auto.id)!,occ=task.occurrence!
+  db.suggestions.publish(db,who.userId,goalId,auto.id,'walking_route',rec,{kind:'route',task_id:task.id,occurrence_id:occ.id,revision:occ.revision})
+  const s=db.goalDetail(who.userId,goalId).suggestions![0]!
+  expect(inbox.acceptEvent(choose(auto.id,s.id,1,'accept_route'),who).status).toBe('accepted')
+  expect(inbox.acceptEvent(workoutEvent('same_period_walk','walking'),who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'pending',arrangement:{route:'湖边 B 线'}})
+  const evidence='误点了路线选择，撤销'
+  chat('correct_route',evidence)
+  expect(change('correct_route',[{op:'suggestion.undo',suggestion_id:s.id,suggestion_version:1,original_event_id:'accept_route',evidence}]).status).toBe('applied')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({result:'completed',completionSource:'health',actionEventId:'same_period_walk'})
 })

@@ -96,6 +96,14 @@ export function taskExecution(db: DatabaseSync, sources:SourceStateStore, userId
     if (payload?.task_id !== task.id || (row.goal_id !== null && row.goal_id !== task.goalId) || development(eventId)) continue
     add('event:' + eventId, { kind: 'completed', outcome: 'completed', executedAt: String(row.received_at), summary: '已收到任务完成反馈' })
   }
+  for (const row of all(`SELECT o.id,o.evidence_event_id,json_extract(s.payload,'$.walking_completion_at') AS completed_at
+    FROM task_occurrence o JOIN sync_outbox s ON s.task_id=o.task_id AND json_extract(s.payload,'$.occurrence_id')=o.id
+    JOIN health_summary h ON h.user_id=s.user_id AND h.event_id=o.evidence_event_id AND h.type='workout'
+    WHERE s.user_id=? AND s.goal_id=? AND s.task_id=? AND s.kind='task_updated' AND o.result='completed'
+      AND json_type(s.payload,'$.walking_completion_at')='text' AND json_extract(s.payload,'$.walking_completion_event_id')=o.evidence_event_id`,userId,task.goalId,task.id)) {
+    if (!development(String(row.evidence_event_id))) add('occurrence:'+row.id,{kind:'completed',outcome:'completed',
+      executedAt:String(row.completed_at),summary:'授权运动记录已确认本次散步'})
+  }
   for (const row of all(`SELECT o.id,e.event_id,e.received_at FROM task_occurrence o
     JOIN event_inbox e ON e.event_id=o.evidence_event_id AND e.user_id=? AND e.goal_id=?
     WHERE o.task_id=? AND o.slot!='once' AND o.result='completed' AND e.status='accepted'
