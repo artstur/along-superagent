@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { Store } from '../src/app/store.ts'
+import { triggerForDelivery } from '../src/along/delivery.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { AlongStore } from '../src/along/store.ts'
 import { alongKind } from '../src/sources/along.ts'
@@ -62,6 +63,47 @@ function configureAlong(h: Host) {
 }
 
 describe('Along stage A: the assembled runtime carries an event end to end and survives a restart', () => {
+  it('recovers the original intake outcome when the pump restarts before recording delivery', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'along-intake-replay-'))
+    try {
+      const state = new Store(join(directory, 'orchestrator.sqlite'))
+      state.saveSettings({ ...state.settings(), paused: true,
+        sources: { along: { enabled: true, config: {} }, github: { enabled: false, config: {} } } })
+      state.close()
+
+      const first = host = await startRuntime(undefined, { dir: directory, deferAlongSource: true })
+      const store = first.runtime.along!.service.alongStore
+      store.assertUser(USER, DEVICE)
+      const events = ['refused', 'listened']
+      for (const id of events) {
+        expect(createInbox(store).acceptEvent(messageEnvelope(id, id), { userId: USER, deviceId: DEVICE }).status).toBe('accepted')
+      }
+
+      // Capture both outcomes before the Along pump writes back. After downtime, these pending rows are due again.
+      const triggerIds = events.map(id => `along:${USER}:${id}`)
+      const triggers = triggerIds.map(id => triggerForDelivery(store, store.getDelivery(id)!))
+      expect(first.runtime.receive(triggers[0]!)).toBe('filtered')
+      first.runtime.sources.register(alongKind)
+      expect(first.runtime.receive(triggers[1]!)).toBe('stored')
+      expect(triggerIds.map(id => store.getDelivery(id)?.status)).toEqual(['pending', 'pending'])
+      await first.stop(); host = undefined
+
+      const reopened = host = await startRuntime(undefined, { dir: directory })
+      const along = reopened.runtime.along!
+      await vi.waitFor(() => expect(along.service.alongStore.getDelivery(triggerIds[1]!)?.status).toBe('delivered'))
+      expect(along.service.alongStore.getDelivery(triggerIds[0]!)).toMatchObject({ status: 'filtered', lastError: 'source_not_installed' })
+      const page = await reopened.alongApi('GET', `sync?user_id=${USER}&conversation_version=1`, undefined, bridgeHeaders(along.bridgeToken))
+      expect(page.status).toBe(200)
+      const items = (page.body as { items: { kind: string; payload: unknown }[] }).items
+      expect(items.filter(item => item.kind === 'message')).toHaveLength(2)
+      expect(items.filter(item => item.kind === 'delivery_failed')).toMatchObject([
+        { payload: { event_id: 'refused', error: 'source_not_installed' } },
+      ])
+    } finally {
+      try { await host?.stop(); host = undefined } finally { rmSync(directory, { recursive: true, force: true }) }
+    }
+  })
+
   it('keeps due rows intact until the restarted Runtime has an enabled Along Source', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'along-source-readiness-'))
     const users = [USER, 'u_eeee2222'] as const

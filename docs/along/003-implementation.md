@@ -27,6 +27,18 @@
 
 Along Host 与 Along Agent 的新协议已有合成数据验证；真机配对、离线重连与后台机会是否通过，以相应版本的验收记录为准，不从 Agent 测试推定。[Along 当前技术链路](https://github.com/artstur/Along/blob/main/docs/goal-agent-flow.md)是兼容核对入口。
 
+### 从聊天消息追到投递结果
+
+排查时用同一次发送的 `event_id`。手机现场只读取已有记录，复现使用隔离账号和测试消息。
+
+| 用户看到什么 | 去哪里核对 | 下一步由什么决定 |
+| --- | --- | --- |
+| 消息待同步 | [App 事件队列](https://github.com/artstur/Along/blob/main/web/agent-client.mjs) 的 `queueEvent` 和 `flushEventQueue` 保存原信封。[Host](https://github.com/artstur/Along/blob/main/host/agent-host.mjs) 从配对会话取得身份并代理请求。 | 回执丢失时用原事件号重发。`accepted` 或 `duplicate` 允许手机移出待发队列。 |
+| 消息已提交，尚无回复 | [Inbox](../../src/along/inbox.ts) 把原文、同步记录和待投递记录写在同一个事务里。[投递循环](../../src/along/delivery.ts) 用稳定的 `along:<user_id>:<event_id>` 将请求交给 [DSH Intake](../../src/core/intake.ts)。 | 在 `orchestrator.sqlite` 查该 Trigger 的 disposition。若核心已记录拒绝、`along.sqlite` 尚未写回，租约届满后重投仍应按原拒绝原因收尾，并为这条聊天同步一次 `delivery_failed`。已受理的 Trigger 同号重投按送达收尾。 |
+| Agent 已经处理，手机还没看到结果 | [工单关联](../../src/along/worklink.ts) 可从 Trigger 找到 Ticket 和 Assignment，再核对 [ChangeSet](../../src/along/changeset.ts)、[执行记录](../../src/along/runrecord.ts) 及 [workspaceSync](../../src/along/store.ts)。 | 手机拉取 `/sync`，持久保存当前页后确认游标。直接回复回到原会话，后台执行结果归原任务。对话与后台消息的归属见[聊天边界](011-conversation-boundary.md)。 |
+
+运行 `pnpm exec vitest run tests/along-phaseA.spec.ts tests/along-phaseA-verify.spec.ts` 可检查正常建任务、重复提交、投递重启及离线重连。投递恢复的验收同时覆盖两个结果：最初受理的请求不产生第二份工作，最初拒绝的请求重启后仍同步一次失败。
+
 ## 2. 阶段
 
 第一期包含阶段 0 到 E。
