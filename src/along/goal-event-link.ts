@@ -92,11 +92,18 @@ export class GoalEventLinks {
           const window={...item.arrangement},delta=Date.parse(link.move.scheduled_at)-Date.parse(window.scheduled_at)
           for(const key of ['scheduled_at','prepare_at','action_at','action_until','confirm_until','remind_at'] as const)
             if(window[key]) window[key]=new Date(Date.parse(window[key])+delta).toISOString()
+          // A relative move is not a new user mandate for a device-confirmed walking window.
+          if (delta && window.walking_evidence) {
+            delete window.walking_evidence
+            window.detail='在调整后的活动时段内散步，完成后可手动确认。'
+          }
           store.occurrences.reschedule(item,ARRANGEMENT.parse(window),item.timezone)
           prior=JSON.stringify(item.arrangement);applied=item.revision+1
         } else if(!fact && applied!==null) {
           if(editable && item.revision===applied && typeof prior==='string') {
-            store.occurrences.reschedule(item,JSON.parse(prior) as Arrangement,item.timezone)
+            const restored=JSON.parse(prior) as Arrangement
+            store.occurrences.reschedule(item,restored,item.timezone)
+            if (restored.walking_evidence) store.reconcileWalking(user,{taskId:item.taskId})
             resume=item.revision+1
           }
           prior=null;applied=null

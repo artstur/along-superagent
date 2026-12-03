@@ -24,6 +24,7 @@ import { MemoryStore } from './memory/store.ts'
 import { activateHandoffCheckpoint, applyHandoffSourceHolds, assertHandoffImportable, exportHandoffData, importHandoffData,
   sourceHandoffStatus as readSourceHandoffStatus, type SourceHandoffStatus, type HandoffExportInput, type HandoffManifest, type HandoffTargetReceipt, type PersonalHandoff } from './handoff.ts'
 import type { ReminderPlan } from './reminder-plan.ts'
+import { readTaskCondition } from './task-activation.ts'
 import { ResearchStore } from './research-store.ts'
 import { HealthStore } from './health-store.ts'
 import { MaintenanceStore } from './maintenance-store.ts'
@@ -33,6 +34,7 @@ import { TaskIssueStore } from './task-issue.ts'
 import { GoalEventLinks } from './goal-event-link.ts'
 import { healthProgressInvalidated, sameProgressText, type GoalProgress, type GoalProgressEvidence } from './goal-progress.ts'
 import { SuggestionStore } from './task-suggestion.ts'
+import { matchingWalks } from './walking-evidence.ts'
 import { TaskOccurrenceStore, type ManualOccurrence } from './task-occurrence.ts'
 import { TaskTriggerStore, type TaskTriggerView } from './task-trigger.ts'
 import { CalculationStore } from './calculation-store.ts'
@@ -321,6 +323,13 @@ export class AlongStore {
     const [occurrence,...additionalOccurrences]=this.occurrences.projected(this.text(row.id))
     // Older clients render ordinary occurrence actions only when they see a user trigger.
     const trigger=occurrence?.sleep||occurrence?.health ? undefined : this.triggers.view(this.text(row.user_id),this.text(row.id))
+    if (trigger?.conditions.length) {
+      const scope={userId:this.text(row.user_id),goalId:this.text(row.goal_id),taskId:this.text(row.id)}
+      const unmet=trigger.conditions.filter(c=>!readTaskCondition({store:this},scope,c).ready)
+      trigger.conditionsReady=unmet.length===0
+      if (trigger.conditions.some(c=>c.kind==='task_completed'))
+        trigger.unmetTaskIds=unmet.filter(c=>c.kind==='task_completed').map(c=>c.task_id)
+    }
     return { id: this.text(row.id), goalId: this.text(row.goal_id), userId: this.text(row.user_id),
       status: this.text(row.status) as TaskRow['status'], content: this.text(row.content), scheduledAt: this.opt(row.scheduled_at),
       lastFailure:this.issues.forTask(this.text(row.id)),...(occurrence?{occurrence}:{}), ...(additionalOccurrences.length?{additionalOccurrences}:{}),
@@ -1045,7 +1054,12 @@ export class AlongStore {
         AND (EXISTS (SELECT 1 FROM task_occurrence o WHERE o.task_id=t.id AND o.result='pending' AND o.slot NOT LIKE 'retired:%')
           OR EXISTS (SELECT 1 FROM task_step_day d WHERE d.task_id=t.id AND d.end_at>?)
           OR EXISTS (SELECT 1 FROM task_sleep_night n WHERE n.task_id=t.id AND n.end_at>?)
-          OR EXISTS (SELECT 1 FROM task_health_day h WHERE h.task_id=t.id AND h.end_at>?))`,userId,goalId,new Date().toISOString(),new Date().toISOString(),new Date().toISOString())
+          OR EXISTS (SELECT 1 FROM task_health_day h WHERE h.task_id=t.id AND h.end_at>?)
+          OR (NOT EXISTS (SELECT 1 FROM task_trigger r WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent')
+            AND NOT EXISTS (SELECT 1 FROM task_occurrence WHERE task_id=t.id
+              UNION ALL SELECT 1 FROM task_step_day WHERE task_id=t.id
+              UNION ALL SELECT 1 FROM task_sleep_night WHERE task_id=t.id
+              UNION ALL SELECT 1 FROM task_health_day WHERE task_id=t.id)))`,userId,goalId,new Date().toISOString(),new Date().toISOString(),new Date().toISOString())
       for(const row of actionable) if(!seen.has(String(row.id))) recent.push(this.taskRow(row))
     }
     return recent.map(task=>({...task,execution:taskExecution(this.db,this.sources,userId,task)}))
@@ -1105,29 +1119,58 @@ export class AlongStore {
     const task = this.assertTaskOwner(userId, taskId)
     return taskExecution(this.db, this.sources, userId, task)
   }
+  /** Shared with activation so the task card and the executor see the same prerequisite. */
+  taskCompletionCondition(userId:string,goalId:string,dependentId:string,taskId:string) {
+    const task=this.one(`SELECT p.status,p.completed_feedback_event_id,d.created_at AS dependent_created_at
+      FROM user_task p JOIN user_task d ON d.user_id=p.user_id AND d.goal_id=p.goal_id
+      WHERE p.id=? AND d.id=? AND p.user_id=? AND p.goal_id=? AND p.status!='cancelled'`,taskId,dependentId,userId,goalId)
+    const waiting={ready:false,token:'',reason:'等待前置任务完成'}
+    if (!task) return waiting
+    const created=this.text(task.dependent_created_at)
+    const recurringReminder=this.occurrences.projected(taskId)[0]?.reminderRepeat
+    const reminder=recurringReminder ? this.occurrences.latestReminderCompletion(userId,taskId,created) : undefined
+    const completed=recurringReminder ? reminder&&{id:String(reminder.id),completionEventId:String(reminder.event_id),
+      completedAt:String(reminder.completed_at),createdAt:String(reminder.completed_at),outcome:'completed'}
+      : this.triggers.dependencyFact(userId,taskId)
+    if (completed) {
+      if (this.health.daily(taskId) && Date.parse(completed.completedAt??completed.createdAt)<Date.parse(created))
+        return {...waiting,reason:'等待前置周期任务本次完成'}
+      return {ready:true,token:`completed:${completed.id}:${completed.completionEventId??completed.outcome}`}
+    }
+    if (task.status==='done' && task.completed_feedback_event_id)
+      return {ready:true,token:`completed:${taskId}:${task.completed_feedback_event_id}`}
+    const activity=this.occurrences.completedActivity(userId,taskId,created)
+    return activity ? {ready:true,token:`activity:${activity}`} : waiting
+  }
   /** Tasks newest first, optionally filtered by goal (ownership-checked) and status. */
   listTasks(userId: string, filter: TaskFilter = {}, cursor: PageCursor = { limit: 50 }): Page<TaskRow> {
     const limit = pageLimit(cursor.limit)
     if (filter.goalId !== undefined) this.assertGoalOwner(userId, filter.goalId)
     const conditions = ['user_id = ?', 'NOT EXISTS (SELECT 1 FROM meta WHERE key=?||user_task.goal_id)'], values: unknown[] = [userId, GOAL_DELETED_PREFIX]
     if (filter.goalId !== undefined) { conditions.push('goal_id = ?'); values.push(filter.goalId) }
-    if (filter.automatic) conditions.push(`status!='cancelled' AND EXISTS (SELECT 1 FROM task_trigger r
-      WHERE r.task_id=user_task.id AND r.user_id=user_task.user_id AND json_extract(r.definition,'$.actor')='agent')`)
+    if (filter.automatic) {
+      conditions.push(`status!='cancelled' AND EXISTS (SELECT 1 FROM task_trigger r
+        WHERE r.task_id=user_task.id AND r.user_id=user_task.user_id AND json_extract(r.definition,'$.actor')='agent'
+        AND (?=0 OR r.state NOT IN ('settled','cancelled')))`)
+      values.push(filter.status==='open'?1:0)
+    }
     if (filter.history&&!filter.automatic) {
       this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
       const key=decodeKeyCursor(cursor.cursor)
       const rows=this.all(`SELECT * FROM (
         SELECT t.*,o.id AS occurrence_id,COALESCE(json_extract(o.arrangement,'$.scheduled_at'),t.updated_at) AS history_at,
-          COALESCE(o.id,t.id) AS history_id FROM user_task t LEFT JOIN (
+          COALESCE(o.id,t.id) AS history_id FROM user_task t JOIN goal g ON g.id=t.goal_id LEFT JOIN (
             SELECT task_id,id,result,arrangement,NULL AS end_at FROM task_occurrence
             UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_step_day
-            UNION ALL SELECT n.task_id,n.id,n.result,json_object('scheduled_at',n.start_at),n.end_at
-              FROM task_sleep_night n JOIN user_task s ON s.id=n.task_id WHERE s.status='open' OR n.result IN ('completed','missed')
-            UNION ALL SELECT h.task_id,h.id,h.result,json_object('scheduled_at',h.start_at),h.end_at
-              FROM task_health_day h JOIN user_task s ON s.id=h.task_id WHERE s.status='open' OR h.result IN ('completed','missed')
+            UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_sleep_night
+            UNION ALL SELECT task_id,id,result,json_object('scheduled_at',start_at),end_at FROM task_health_day
           ) o ON o.task_id=t.id
         WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?||t.goal_id) AND
-          ((o.id IS NULL AND t.status='done') OR (o.end_at IS NULL AND (o.result IN ('completed','ignored') OR o.result='unconfirmed' AND t.status='open')) OR o.end_at<=?)
+          ((o.id IS NULL AND (t.status IN ('done','cancelled') OR EXISTS (SELECT 1 FROM task_trigger r
+              WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent' AND r.state IN ('settled','cancelled'))))
+           OR o.result IN ('completed','ignored','missed')
+           OR (t.status='open' AND (o.result='unconfirmed' OR
+             (o.end_at<=? AND (g.status!='archived' OR o.end_at<=g.updated_at)))))
       ) WHERE (? IS NULL OR (history_at,history_id)<(?,?)) ORDER BY history_at DESC,history_id DESC LIMIT ?`,
         userId,filter.goalId,filter.goalId,GOAL_DELETED_PREFIX,new Date().toISOString(),key?.[0],key?.[0],key?.[1],limit)
       const items=rows.map(row=>{
@@ -1264,6 +1307,22 @@ export class AlongStore {
     }
   }
 
+  /** A verified in-window walk settles the ordinary manual occurrence, in the same transaction as its receipt. */
+  reconcileWalking(userId:string,scope:{eventId:string}|{taskId:string}) {
+    return this.atomic(()=>{
+      const completed:{taskId:string;revision:number}[]=[]
+      for (const row of matchingWalks(this.db,userId,scope)) {
+        const taskId=String(row.task_id),goalId=String(row.goal_id),evidence=String(row.event_id)
+        const item=this.occurrences.byId(userId,taskId,String(row.occurrence_id))!
+        this.occurrences.settle(item,'completed',evidence)
+        const revision=this.appendTaskRevision({userId,taskId,status:'done',originEventId:evidence})
+        this.appendSync({userId,goalId,taskId,kind:'task_updated',payload:{
+          task_id:taskId,goal_id:goalId,status:'done',revision,occurrence_id:item.id,walking_completion_at:isoTime(String(row.end_at)),walking_completion_event_id:evidence}})
+        completed.push({taskId,revision})
+      }
+      return completed
+    })
+  }
   /** Saves one row per summary type, idempotent per `(user, event, type)`; unknown availability is refused. */
   saveHealthSummary(userId: string, envelope: HealthSummaryEvent, adapter: 'known' | 'pending'): void {
     this.atomic(() => {
@@ -1288,6 +1347,7 @@ export class AlongStore {
             [windowStart,windowEnd,summary.metricVersion].every(at=>Number.isFinite(Date.parse(at)))) {
           const start=new Date(windowStart).toISOString(),end=new Date(windowEnd).toISOString()
           const observedAt=new Date(summary.metricVersion).toISOString()
+          if (summary.type==='workout') this.reconcileWalking(userId,{eventId:envelope.eventId})
           const changes=this.occurrences.health.reconcileHealth(userId,summary.type,observedAt,start,end,zone)
           if (summary.type==='steps'||summary.type==='sleep')
             changes.push(...this.occurrences[summary.type].reconcile(userId,start,end,zone))
