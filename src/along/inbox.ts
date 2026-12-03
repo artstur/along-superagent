@@ -193,16 +193,20 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           if (!redundantAction && (feedbackTask.status!=='open' || occurrence.revision!==feedback.expected_revision ||
               feedbackTask.trigger?.actor!=='user')) return reject('occurrence_changed',envelope.event_id)
           const a=occurrence.arrangement
+          const confirmationEnd=a.confirm_until??a.action_until
           const historical=occurrence.result==='unconfirmed' && feedback.kind==='task.completed'
           if (!redundantAction && !historical && (occurrence.result!=='pending' || receivedAt<a.prepare_at ||
               occurrence.reminderRepeat && !activation.manualActionReady(feedbackTask) ||
-              feedback.kind==='task.completed' && (receivedAt<a.action_at || a.action_until && receivedAt>=a.action_until)))
+              feedback.kind==='task.completed' && (receivedAt<a.action_at || confirmationEnd && receivedAt>=confirmationEnd)))
             return reject('occurrence_action_closed',envelope.event_id)
         }
         if (feedback?.kind==='task.completed' && feedbackTask?.trigger?.actor==='agent') {
           return reject('task_completion_requires_executor',envelope.event_id)
         }
         if(feedback?.kind==='task.completed'&&feedbackTask?.status==='cancelled')return reject('task_cancelled',envelope.event_id)
+        if (feedback?.kind==='task.completed' && !redundantAction && feedbackTask?.status==='open' &&
+            feedbackTask.trigger?.actor==='user' && feedbackTask.trigger.conditions.length &&
+            !activation.manualActionReady(feedbackTask)) return reject('occurrence_action_closed',envelope.event_id)
 
         // e — business writes for the accepted branch; the user row is asserted first (pairing usually created
         // it; direct calls must not strand rows without their owner).

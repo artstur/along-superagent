@@ -54,7 +54,7 @@ export class SuggestionStore {
       slot=[item.id,'route']
     } else {
       new Intl.DateTimeFormat('en',{timeZone:target.timezone})
-      if (target.arrangement.remind_at || target.arrangement.route) throw Error('invalid_suggestion_arrangement')
+      if (target.arrangement.remind_at || target.arrangement.route || target.arrangement.walking_evidence) throw Error('invalid_suggestion_arrangement')
       slot=[sourceTask,target.action_key]
     }
     const key='sug_'+digest([user,goal,...slot])
@@ -158,6 +158,7 @@ export class SuggestionStore {
         if (effect.created) store.appendTaskRevision({userId:user,taskId:task.id,status:'cancelled',originEventId:event})
         else {
           store.occurrences.chooseRoute(item,effect.priorRoute??undefined)
+          if (!effect.priorRoute && item.arrangement.walking_evidence) store.reconcileWalking(user,{taskId:task.id})
           if(target.kind==='route') target.revision=item.revision+1
         }
         store.appendSync({userId:user,goalId:goal,taskId:task.id,kind:'task_updated',payload:{occurrence_id:item.id}})

@@ -171,11 +171,11 @@ export class HealthDayStore {
   }
   reconcile(userId:string,start:string,end:string,zone:string) {
     const days=this.db.prepare(`SELECT d.* FROM ${this.table} d JOIN user_task t ON t.id=d.task_id JOIN goal g ON g.id=t.goal_id
-      WHERE t.user_id=? AND d.start_at=? AND d.end_at=? AND d.timezone=?
-        AND (?='steps' OR (t.status='open' AND g.status='active'))`).all(userId,start,end,zone,this.metric)
+      WHERE t.user_id=? AND d.start_at=? AND d.end_at=? AND (?='steps' OR d.timezone=?)
+        AND t.status='open' AND g.status='active'`).all(userId,start,end,this.metric,zone)
     if (!days.length) return []
     const sample=this.db.prepare(`SELECT event_id,value,context,metric_version FROM health_summary WHERE user_id=? AND type=?
-      AND adapter='known' AND summarizer_version='along-health-v1' AND unit=? AND statistic=? AND timezone=?
+      AND adapter='known' AND summarizer_version='along-health-v1' AND unit=? AND statistic=? AND (type='steps' OR timezone=?)
       AND availability='ok' AND julianday(window_start)=julianday(?) AND julianday(window_end)=julianday(?)
       AND julianday(metric_version)>=julianday(window_start) AND julianday(metric_version)<=julianday(received_at)
       AND (type='steps' OR (json_type(context,'$.latestNightMinutes') IN ('integer','real')

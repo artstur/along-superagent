@@ -42,7 +42,7 @@ export interface TriggerOccurrence {
 }
 export interface TaskTriggerView {
   version:1;kind:TaskTriggerInput['kind'];actor:'user'|'agent';capability:TaskCapability;state:TriggerState;
-  label:string;conditions:TaskCondition[];notifyBefore:boolean
+  label:string;conditions:TaskCondition[];notifyBefore:boolean;unmetTaskIds?:string[];conditionsReady?:boolean
 }
 export const TASK_TRIGGER_DDL = `
 CREATE TABLE IF NOT EXISTS task_trigger (

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type { AlongStore, TaskRow, HealthSummaryRow } from './store.ts'
 import type { HealthDispatch } from './health-store.ts'
 import type { TaskCapability, TaskCondition, TriggerOccurrence, TriggerRow } from './task-trigger.ts'
+import { healthSummaryIsCurrent } from './health-facts.ts'
 
 export interface SourceConditionFact {
   state:string;generation:number;revision:number;reference:string;capabilities:readonly string[]
@@ -16,6 +17,23 @@ export interface ActivationHost {
 }
 interface ConditionResult {ready:boolean;token:string;reason?:string}
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,32)
+
+export function readTaskCondition(host:ActivationHost,row:Pick<TriggerRow,'userId'|'goalId'|'taskId'>,c:TaskCondition):ConditionResult {
+  const store=host.store
+  if(c.kind==='source_ready'||c.kind==='source_updated') {
+    const fact=host.source ? host.source(row.userId,row.goalId,c.provider)
+      : store.goalDataSources(row.userId,row.goalId).some(s=>s.provider===c.provider)
+        ? store.sources.queryCurrent(row.userId,row.goalId,c.provider) : undefined
+    if(!fact||fact.state!=='ready'||!fact.capabilities.includes(c.capability))return {ready:false,token:'',reason:'等待数据源连接并授权读取'}
+    return {ready:true,token:`source:${c.provider}:${fact.generation}:${fact.revision}:${fact.reference}`}
+  }
+  if(c.kind==='health_available') {
+    const current=host.currentHealth??healthSummaryIsCurrent
+    const fact=store.latestHealthSummaries(row.userId).find(s=>s.type===c.type&&s.adapter==='known'&&s.availability==='ok'&&current(s))
+    return fact?{ready:true,token:`health:${fact.id}:${fact.metricVersion}`}:{ready:false,token:'',reason:'等待所需健康摘要'}
+  }
+  return store.taskCompletionCondition(row.userId,row.goalId,row.taskId,c.task_id)
+}
 
 /** Reads trusted conditions, persists one logical occurrence and lets HealthFollowup dispatch it normally. */
 export class TaskActivation {
@@ -39,35 +57,11 @@ export class TaskActivation {
   private conditions(row:TriggerRow):ConditionResult {
     const tokens:string[]=[]
     for(const condition of row.definition.conditions??[]) {
-      const result=this.condition(row,condition)
+      const result=readTaskCondition(this.host,row,condition)
       if(!result.ready)return result
       tokens.push(result.token)
     }
     return {ready:true,token:digest(tokens)}
-  }
-  private condition(row:TriggerRow,c:TaskCondition):ConditionResult {
-    const store=this.host.store
-    if(c.kind==='source_ready'||c.kind==='source_updated') {
-      const fact=this.host.source?.(row.userId,row.goalId,c.provider)
-      if(!fact||fact.state!=='ready'||!fact.capabilities.includes(c.capability))return {ready:false,token:'',reason:'等待数据源连接并授权读取'}
-      return {ready:true,token:`source:${c.provider}:${fact.generation}:${fact.revision}:${fact.reference}`}
-    }
-    if(c.kind==='health_available') {
-      const fact=store.latestHealthSummaries(row.userId).find(s=>s.type===c.type&&s.adapter==='known'&&s.availability==='ok'&&(!this.host.currentHealth||this.host.currentHealth(s)))
-      return fact?{ready:true,token:`health:${fact.id}:${fact.metricVersion}`}:{ready:false,token:'',reason:'等待所需健康摘要'}
-    }
-    const task=store.getTask(row.userId,c.task_id)
-    if(!task||task.goalId!==row.goalId||task.status==='cancelled')return {ready:false,token:'',reason:'等待前置任务完成'}
-    const reminder=task.occurrence?.reminderRepeat?store.occurrences.latestReminderCompletion(row.userId,task.id):undefined
-    const completed=task.occurrence?.reminderRepeat?(reminder&&{id:String(reminder.id),completionEventId:String(reminder.event_id),
-      completedAt:String(reminder.completed_at),createdAt:String(reminder.completed_at),outcome:'completed'}):store.triggers.dependencyFact(row.userId,task.id)
-    const dependent=store.getTask(row.userId,row.taskId)
-    if(completed&&store.health.daily(task.id)&&dependent&&Date.parse(completed.completedAt??completed.createdAt)<Date.parse(dependent.createdAt))
-      return {ready:false,token:'',reason:'等待前置周期任务本次完成'}
-    if(completed)return {ready:true,token:`completed:${completed.id}:${completed.completionEventId??completed.outcome}`}
-    return task.status==='done'&&task.completedFeedbackEventId
-      ?{ready:true,token:`completed:${task.id}:${task.completedFeedbackEventId}`}
-      :{ready:false,token:'',reason:'等待前置任务完成'}
   }
   /** Evaluates current state as well as new events, so an already-ready source can unlock a newly created task. */
   prepare(now=new Date().toISOString()):void {

@@ -443,12 +443,7 @@ export class Runtime extends Service implements SourceHost {
       paused: () => this.paused(), closing: () => this.closing() })
     const healthFollowup = new HealthFollowup({ store: alongStore, repo: this.store, engine: () => this.engine,
       settings: () => this.store.settings(), paused: () => this.paused(), closing: () => this.closing(),
-      available: capability => capability!=='research'||researchCapability(researchWeb(this.ctx)).configured,
-      source: (userId,goalId,provider) => {
-        if(!alongStore.goalDataSources(userId,goalId).some(s=>s.provider===provider))return undefined
-        const fact=alongStore.sources.queryCurrent(userId,goalId,provider)
-        return fact?{state:fact.state,generation:fact.generation,revision:fact.revision,reference:fact.reference,capabilities:fact.capabilities}:undefined
-      } })
+      available: capability => capability!=='research'||researchCapability(researchWeb(this.ctx)).configured })
     return {
       service: new AlongService(alongStore, { inbox: createInbox(alongStore,healthFollowup.activation), changeset: createChangeSetModule(alongStore,{available:capability=>capability!=='research'||researchCapability(researchWeb(this.ctx)).configured}), taskReviews:healthFollowup }),
       worklink, runrecord, memory, maintenance, healthFollowup,

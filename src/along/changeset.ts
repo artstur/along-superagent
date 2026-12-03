@@ -21,6 +21,7 @@ import { LINK } from './goal-event-link.ts'
 import { routeInstruction, recurringChoice } from './task-suggestion.ts'
 import { sleepMandate, sleepTarget, stepMandate } from './task-health-day.ts'
 import { HEALTH_RULE, healthRuleMandate } from './task-health-rule.ts'
+import { supportsWalkingEvidence } from './walking-evidence.ts'
 import { ARRANGEMENT, recurringOccurrence, weeklyActivity } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
 import { z } from 'zod'
@@ -500,11 +501,15 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
           existing && (existing.status!=='open' || existing.occurrence && !['pending','unconfirmed'].includes((target??existing.occurrence).result))))
         return refuse('invalid','arrangement_requires_current_chat')
       if (fields.arrangement) {
+        try { new Intl.DateTimeFormat('en',{timeZone:message!.timezone}) }
+        catch { return refuse('invalid','invalid_timezone') }
+        if (fields.arrangement.walking_evidence && (!userMessage?.timezone || weekly || existing?.occurrence?.weekly ||
+            (fields.arrangement.route ?? (target??existing?.occurrence)?.arrangement.route) || trigger.conditions?.length || !supportsWalkingEvidence(fields.arrangement, userMessage.text,
+              userMessage.receivedAt, userMessage.timezone, fields.content??existing?.content??'')))
+          return refuse('invalid','walking_evidence_requires_matching_activity')
         const route=fields.arrangement.route
         if(route && route!==(target??existing?.occurrence)?.arrangement.route && !message!.text.includes(route))
           return refuse('invalid','route_requires_current_user_choice')
-        try { new Intl.DateTimeFormat('en',{timeZone:message!.timezone}) }
-        catch { return refuse('invalid','invalid_timezone') }
       }
     }
     if(trigger) {
@@ -719,6 +724,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
     ticketId: scope.ticketId, assignmentId: scope.assignmentId, reason: input.reason, ops: input.ops,
     derivedFromChangeset: input.derived_from_changeset })
 
+  const walkingTasks=new Set<string>()
   const touchedTasks: { task_id: string; occurrence_id?:string; task_client_id?: string; revision: number; status: TaskRow['status'] }[] = []
   const current = createOp === undefined ? store.currentGoalRevision(goalId!) : undefined
   let title = snapshot !== undefined ? snapshot.title : current?.title
@@ -789,15 +795,16 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         eventId: message.eventId, zone: message.timezone!, wallTime: op.scheduled_at! })
       if(op.trigger)store.triggers.put(store.assertTaskOwner(scope.userId,task.id),op.trigger,input.input_version)
       if (op.decision_context) store.issues.bind(task.id,op.decision_context.occurrence_id,op.decision_context.subject)
-      if (op.daily_steps) store.occurrences.steps.start(scope.userId,task.id,message!.timezone!,op.daily_steps.target,message!.eventId,new Date().toISOString(),op.daily_steps.repeat)
-      else if (op.daily_sleep) store.occurrences.sleep.start(scope.userId,task.id,message!.timezone!,sleepTarget(op.daily_sleep.before),message!.eventId,new Date().toISOString())
-      else if (op.health_rule) store.occurrences.health.start(scope.userId,task.id,message!.timezone!,op.health_rule,message!.eventId,new Date().toISOString(),op.health_rule.repeat)
+      if (op.daily_steps) store.occurrences.steps.start(scope.userId,task.id,message!.timezone!,op.daily_steps.target,message!.eventId,message!.receivedAt,op.daily_steps.repeat)
+      else if (op.daily_sleep) store.occurrences.sleep.start(scope.userId,task.id,message!.timezone!,sleepTarget(op.daily_sleep.before),message!.eventId,message!.receivedAt)
+      else if (op.health_rule) store.occurrences.health.start(scope.userId,task.id,message!.timezone!,op.health_rule,message!.eventId,message!.receivedAt,op.health_rule.repeat)
       else if (op.weekly_activity && op.arrangement) store.occurrences.planWeekly(task.id,message!.timezone!,op.arrangement,message!.eventId,new Date().toISOString())
       else if (op.arrangement) store.occurrences.planOnce(scope.userId,task.id,op.arrangement,message!.timezone!)
       if(op.route_delegation) {
         const scopeKey=op.weekly_activity&&recurringChoice(message!.text,op.route_delegation)?'weekly':store.occurrences.projected(task.id)[0]!.id
         store.suggestions.grant(task.id,scopeKey,message!.eventId,op.route_delegation,true)
       }
+      if (op.arrangement?.walking_evidence) walkingTasks.add(task.id)
       touchedTasks.push({ task_id: task.id, revision, status: 'open',
         ...(op.task_client_id !== undefined ? { task_client_id: op.task_client_id } : {}) })
     } else if (op.op === 'task.update') {
@@ -834,6 +841,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         if (item.revision!==op.fields.occurrence_ref.revision) throw Error('occurrence_changed')
         store.occurrences.reschedule(item,{...op.fields.arrangement,route:op.fields.arrangement.route??item.arrangement.route},message!.timezone!)
       } else if (op.fields.arrangement) store.occurrences.planOnce(scope.userId,task.id,{...op.fields.arrangement,route:op.fields.arrangement.route??prior.occurrence?.arrangement.route},message!.timezone!)
+      if (op.fields.arrangement?.walking_evidence) walkingTasks.add(op.task_id)
       touchedTasks.push({ task_id: op.task_id, revision, status, ...(op.fields.occurrence_ref?{occurrence_id:op.fields.occurrence_ref.id}:{}) })
     } else if (op.op==='task.occurrence_action') {
       const task=store.assertTaskOwner(scope.userId,op.task_id)
@@ -877,6 +885,14 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
   for (const task of touchedTasks) {
     store.appendSync({ userId: scope.userId, kind: 'task_updated', goalId, taskId: task.task_id, changesetId,
       payload: { task_id: task.task_id, goal_id: goalId, status: task.status, revision: task.revision, ...(task.occurrence_id?{occurrence_id:task.occurrence_id}:{}) } })
+  }
+  // A valid observation may predate the model's commit. Recheck only newly configured
+  // walking tasks after all operations have landed, including cancellations and reschedules.
+  for (const taskId of walkingTasks) {
+    for (const settled of store.reconcileWalking(scope.userId,{taskId})) {
+      const task=touchedTasks.findLast(row=>row.task_id===settled.taskId)
+      if (task) { task.status='done';task.revision=settled.revision }
+    }
   }
   if (reminderNotes.length && userMessage) {
     const root=store.conversationRoot(scope.userId,userMessage.eventId)

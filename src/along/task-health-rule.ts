@@ -29,7 +29,7 @@ type Row = Record<string,SQLOutputValue>
 const low = /不超过|至多|最多|低于或等于|小于或等于|以下|不高于|at most|no more than|<=|≤/i
 const high = /至少|不少于|不低于|以上|达到|睡足|睡够|满|at least|>=|≥/i
 const records = /记录|称|测|一次|一回|做.*(?:健身|训练|锻炼)|record|measure|weigh/i
-const namedWorkout = /跑步|骑行|游泳|瑜伽|徒步|登山|力量|HIIT|cycling|swim|running|yoga|strength/i
+const namedWorkout = /散步|步行|快走|walking|跑步|骑行|游泳|瑜伽|徒步|登山|力量|HIIT|cycling|swim|running|yoga|strength/i
 
 export function healthRuleMandate(text:string, rule:HealthRule) {
   const {evidence,metric,repeat,comparison,target}=rule
@@ -77,7 +77,7 @@ export function observeHealthRule(db:DatabaseSync,userId:string,rule:HealthRule,
     return row&&numericObservation(row,true)
   }
   if (workout) return workoutObservation(db,common,args,rule,start,end,zone)
-  const row=db.prepare(common+` AND timezone=? AND julianday(window_start)=julianday(?) AND julianday(window_end)=julianday(?)
+  const row=db.prepare(common+` AND (type='steps' OR timezone=?) AND julianday(window_start)=julianday(?) AND julianday(window_end)=julianday(?)
     ORDER BY julianday(metric_version) DESC,received_at DESC,rowid DESC LIMIT 1`).get(...args,zone,start,end)
   return row&&numericObservation(row,Date.parse(String(row.metric_version))>=Date.parse(end))
 }
