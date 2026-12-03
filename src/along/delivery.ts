@@ -10,10 +10,9 @@
  * from the accepted Inbox row — thread naming re-resolved through the worklink-owned wiring
  * (`src/sources/along.ts` `alongThreads`) with the store-backed association context, since delivery time is
  * when intake actually routes — and awaits `receive` to completion before advancing anything
- * (`src/sources/host.ts` receive contract). `'stored'` and `'duplicate'` are both delivered; `'filtered'` is
- * terminal (the Source scope refused — retrying could never succeed, so the row is closed with the scope's
- * reason); anything thrown is a failed attempt with exponential backoff owned by the store, turning `failed`
- * after 12 attempts with a slow 10-minute cadence and a one-time user-visible failure sync (§2.2.3).
+ * (`src/sources/host.ts` receive contract). A duplicate keeps the disposition saved by the first intake.
+ * A scope refusal closes the row with the original reason. Thrown errors use the store's exponential backoff.
+ * After 12 attempts the row becomes `failed`, with a 10-minute retry and a one-time failure sync (§2.2.3).
  *
  * Shutdown aborts the timer; claimed-but-unfinished rows keep their lease and expire back into the scan, so
  * restarts continue the delivery (BC-09-04: no data is cleared on a rollback of the link switch either).
@@ -108,13 +107,12 @@ export async function deliverDueDeliveries(store: AlongStore, deps: DeliveryDeps
     const at = isoTime(new Date().toISOString())
     try {
       const result = await deps.receive(triggerForDelivery(store, row))
-      if (result === 'filtered') {
-        // Terminal: the installed Source's scope refused the event — record the reason and
-        // never retry; a user message still gets its one-time explicit failure sync (§2.2.3).
-        store.markDeliveryFiltered(row.triggerId, at, deps.filteredReason(row.triggerId) ?? 'filtered')
+      // Intake and delivery commit in separate databases. Replaying a previously refused trigger
+      // returns 'duplicate', so recover its persisted disposition before acknowledging delivery.
+      const reason = result === 'stored' ? undefined : deps.filteredReason(row.triggerId)
+      if (result === 'filtered' || reason !== undefined) {
+        store.markDeliveryFiltered(row.triggerId, at, reason ?? 'filtered')
       } else {
-        // 'stored' and 'duplicate' both mean delivered — the DSH dedup is the idempotence that makes
-        // at-least-once safe (BC-08-03); the cursor only advances after receive completed.
         store.markDelivered(row.triggerId, at)
       }
     } catch (error) {
