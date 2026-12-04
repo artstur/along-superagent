@@ -233,6 +233,12 @@ it.each([
   ['散步时间已定但强度你可以根据身体情况自动调整。',false,false],
   ['我没有授权你自行更改散步时间。',true,false],
   ['散步时间你可以根据情况自动调整强度。',false,false],
+  ['我没有允许你把散步改到明天晚上七点。',false,false],
+  ['我没说过你可以把散步改到明天晚上七点。',true,false],
+  ['“允许你把散步改到明天晚上七点”是他举的例子。',true,false],
+  ['同事说允许你把散步改到明天晚上七点。',true,false],
+  ['请把散步改到明天晚上七点。',false,true],
+  ['请把散步改到明天晚上七点，别动其他事项。',false,true],
   ['散步时间保持原样，其他细节你可以自行调整。',true,false],
   ['散步的开始时刻请照旧。',true,false],
   ['散步别改时间，只调整动作。',true,false],
@@ -242,7 +248,7 @@ it.each([
   ['你可以根据我的行程自行调整散步的开始时间。',false,true],
 ] as const)('enforces the direct clock grant at both review and commit: %s',async(text,earlier,granted)=>{
   const f=await setup(),match=f.goal('活动安排','散步')
-  const day=new Date(Date.now()+2*86400000).toISOString().slice(0,10),original=day+'T04:00:00.000Z',later=day+'T11:00:00.000Z'
+  const day=new Date(Date.now()+86400000).toISOString().slice(0,10),original=day+'T04:00:00.000Z',later=day+'T11:00:00.000Z'
   f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:original})
   f.store.health.savePlan(match.taskId,{state:'scheduled',source:'agent',repeat:'once',explanation:'已有安排',timezone:'Asia/Shanghai'})
   for(const [i,command] of (earlier?['散步时间你可以根据我的行程自动调整。',text]:[text]).entries()){
