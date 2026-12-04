@@ -93,7 +93,7 @@ MiniMax-M3.1-Flash 在同一套已注册 Worker 工具上跑了以下对照。�
 
 ### 基线和改动边界
 
-起点为 Agent `da144811`、Along `af52ba2a`。基线已有即时保存、当地今天/本周例外、撤回校验、匿名忙碌窗口、出手前重验、900 毫秒语义等待和 SQLite 降级。上文记录的是基线。12 月 3 日台账所列部署与本轮 GitHub 主干分别核验，活跃云的实际包和模型/提示词覆盖配置以环境回执为准。
+起点为 Agent `da144811`、Along `af52ba2a`。基线已有即时保存、当地今天/本周例外、撤回校验、匿名忙碌窗口、出手前重验、900 毫秒语义等待和 SQLite 降级。上文记录的是基线。切换前从活跃云读取的版本为 Agent `936330c4`、Host `9c7a2c9b`、业务库 schema 26；DSH 提示词覆盖修订为 0，Along 覆盖项为空。业务库由一个进程持写。固定对照使用较新的 GitHub 主干 `da144811`。
 
 | 优先级 | 当前链路与缺口 | 本轮目标 |
 | --- | --- | --- |
@@ -146,6 +146,6 @@ flowchart LR
 | 两轮出差变更都没有自动复评；用户再次请求后才能调整。两轮任务反馈被通用路由拒绝，已有合适安排两轮均静默保持。 | B 两轮都在原授权内调整或给出可行建议，用户补说次数由 2 减至 0。G 两轮各产生一个可操作的同期期次备选，重复来源不多发；J 保持，不新增消息、任务和提醒。 |
 | 10 个全新真实 Python 记忆进程，使用合成 SQLite 陈述及索引引用。每轮同时发两个同账号、一个另一账号的真实查询。冷读 p50 903 毫秒、p95 903 毫秒，同时发起的其他账号读取 p95 4.4 毫秒。每轮后端仅收到一个请求。 | 冷读 p95 ≤1.2 秒，同账号仅一项后端工作，另一个账号仅拿到自己的在效事实。逐轮记录降级，尤其保留超时样本。 |
 
-成本统计采用同一供应商的输入、输出、总 token 和实际模型调用次数。问答时延截至 `along_chat_reply` 成功写入，计划时延截至业务库出现可用变更或建议。无工单的场景记录零次模型调用，无结果不填成功时延。合成账号的确认或追问按实际 Inbox 收据计数。当前用两轮监测决策波动，样本不用于推断全体线上用户的分位数。
+问答对照使用 MiniMax-M3.1-Flash 和真正注册的 Worker 工具，DSH 测试 Host 驱动派单。为使前后可比，两侧预载 goal、scheduling、task 三份仓内 skill。此处 token 是这个回放实际送给供应商的上下文，线上按需加载的调用成本须单独采样。成本统计采用供应商报告的输入、输出、总 token 和实际模型调用次数。问答时延截至 `along_chat_reply` 成功写入，计划时延截至业务库出现可用变更或建议。无工单的场景记录零次模型调用，无结果不填成功时延。合成账号的确认或追问按实际 Inbox 收据计数。当前用两轮监测决策波动，样本不用于推断全体线上用户的分位数。
 
 开发机可从项目根目录复演。先运行 `pnpm build`。分别设置 `ALONG_CONTINUITY_LIVE=1` 或 `ALONG_CONTINUITY_ACTION_LIVE=1`，将 `ALONG_LIVE_MEMORY_ENV_FILE` 指向仅本人可读的测试模型配置，使用 `pnpm exec vitest run tests/along-memory-continuity-live.spec.ts` 或 `pnpm exec vitest run tests/along-memory-action-live.spec.ts`。用 `ALONG_CONTINUITY_ROUNDS`、`ALONG_CONTINUITY_OUTPUT` 固定轮数和输出，候选版启用 `ALONG_CONTINUITY_ASSERT_QUALITY=1`。冷启动用 `node scripts/along-memory-cold-replay.mjs <测试Python> <私有测试配置> <报告路径>`。所有数据和设备事件均为隔离合成数据，无正式用户配对。
