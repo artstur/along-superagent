@@ -82,7 +82,7 @@ export function triggerForDelivery(store: AlongStore, row: DeliveryRow): Trigger
   const payload = isRecord(event.payload) ? event.payload : {}
   const replyTo = event.eventType === 'along.message' && typeof payload.reply_to_message_id === 'string'
     ? payload.reply_to_message_id : undefined
-  const threadId = alongThreads({ event_id: event.eventId, event_type: event.eventType, kind: event.kind,
+  const threadId = event.kind==='task.feedback' && event.goalId ? `goal/${event.goalId}/request/${event.eventId}` : alongThreads({ event_id: event.eventId, event_type: event.eventType, kind: event.kind,
     goal_id: event.goalId, causation_id: event.causationId, ...(replyTo !== undefined ? { reply_to_message_id: replyTo } : {}) },
     row.userId, {
       associatedGoal: (owner, eventId) => store.findInboxEvent(owner, eventId)?.goalId,

@@ -18,7 +18,7 @@ export const SCHEDULE_ADVICE=z.object({
   scheduled_at:z.iso.datetime({offset:true}).describe('Proposed new start of this goal’s activity. No task changes until the user accepts.')
 }).strict()
 type Advice=z.infer<typeof SCHEDULE_ADVICE>
-export type ScheduleProposal=Advice & {kind:'reschedule';memory?:UsedMemoryEvidence[]}
+export type ScheduleProposal=Advice & {kind:'reschedule';memory?:UsedMemoryEvidence[];memoryReview?:string}
 type Window={start:string;end?:string}
 const week=7*24*60*60_000
 const iso=(ms:number)=>new Date(ms).toISOString()
@@ -88,6 +88,10 @@ export class ScheduleCoordination {
     ) SELECT DISTINCT start,end FROM activities WHERE start<? AND ((end IS NULL AND start>=?) OR end>?) ORDER BY start,end`)
       .all(user,goal,omit,GOAL_DELETED_PREFIX,to,from,from)
     return rows.map(r=>({start:String(r.start),...(r.end?{end:String(r.end)}:{})}))
+  }
+  clockOccupied(user:string,goal:string,at:string):boolean {
+    const start=iso(Date.parse(at)),end=iso(Date.parse(at)+1)
+    return this.windows(user,goal,start,end).length>0||this.windows(user,goal,start,end,true).length>0
   }
   read(user:string,goal:string,directEventId?:string) {
     const now=new Date().toISOString(),until=iso(Date.parse(now)+week)
@@ -162,6 +166,8 @@ export class ScheduleCoordination {
     if (!task||task.goalId!==goal||task.status!=='open'||task.trigger?.actor!=='user'||task.trigger.state==='cancelled') return
     const item=this.store.occurrences.byId(user,task.id,input.occurrence_id)
     if (!item||item.revision!==input.revision||item.result!=='pending'||item.reminderRepeat||item.steps||item.sleep||item.health) return
+    const review=input.memoryReview&&this.store.health.get(input.memoryReview)
+    if(input.memoryReview&&(!review||review.userId!==user||review.goalId!==goal||!this.store.memoryReviews.proposalAllowed(review,task.id,input.scheduled_at,input.memory,Date.parse(now))))return
     const original=activityWindow(item),delta=Date.parse(input.scheduled_at)-Date.parse(item.arrangement.scheduled_at)
     const proposed=activityWindow(item,delta),until=iso(Date.parse(now)+week)
     if (!delta||original.start<=now||original.start>=until||proposed.start<=now||(proposed.end??proposed.start)>=until) return
@@ -176,15 +182,16 @@ export class ScheduleCoordination {
       if (proposed.end>=until) return
     }
     const peers=this.windows(user,goal,now,until)
-    if (!peers.some(w=>overlap(original,w))||peers.some(w=>overlap(proposed,w))||
+    if ((!input.memoryReview&&!peers.some(w=>overlap(original,w)))||peers.some(w=>overlap(proposed,w))||
         this.windows(user,goal,now,until,true,item.id).some(w=>overlap(proposed,w))) return
     return {item,combined}
   }
-  suggest(user:string,goal:string,input:Advice,memory?:UsedMemoryEvidence[]) {
+  suggest(user:string,goal:string,input:Advice,memory?:UsedMemoryEvidence[],memoryReview?:string) {
     return this.store.atomic(()=>{
       const now=new Date().toISOString()
       if (input.input_version!==this.store.inputVersion(goal)) return {status:'stale' as const}
-      const proposal:ScheduleProposal={...input,scheduled_at:iso(Date.parse(input.scheduled_at)),kind:'reschedule',...(memory?.length?{memory}:{})}
+      if(memoryReview&&this.store.health.get(memoryReview)?.result)return {status:'stale' as const}
+      const proposal:ScheduleProposal={...input,...(memoryReview?{memoryReview}:{}),scheduled_at:iso(Date.parse(input.scheduled_at)),kind:'reschedule',...(memory?.length?{memory}:{})}
       const current=this.current(user,goal,proposal,now)
       if (!current) return {status:'quiet' as const}
       const {item,combined}=current
@@ -197,7 +204,7 @@ export class ScheduleCoordination {
       const conditions=window.action_until?['活动截止 '+local.format(Date.parse(window.action_until))]:[]
       const reason=combined
         ? `你定过「${combined.rule}」。这次你说「${combined.activity}」，可以按这个约定合并安排。`
-        : '原时段与另一项目标的活动重叠，建议的时段避开了 Along 中已有的安排。'
+        : memoryReview?'按你最新的安排条件，这个时段更合适。接受后只调整本次活动。' : '原时段与另一项目标的活动重叠，建议的时段避开了 Along 中已有的安排。'
       const options=[{id:'move',title:'改到 '+local.format(Date.parse(proposal.scheduled_at)),reason,conditions}]
       const version=Number(prior?.version??0)+1
       this.db.prepare(`INSERT INTO task_suggestion(id,version,user_id,goal_id,task_id,source_event,material,proposal,options,expires_at,state)
@@ -208,10 +215,12 @@ export class ScheduleCoordination {
   }
   /** A changed peer may have no other sync event in the receiving goal. Remove its obsolete card once. */
   reconcile(user:string,now:string) {
-    const rows=this.db.prepare(`SELECT * FROM task_suggestion s WHERE user_id=? AND state='pending' AND json_extract(proposal,'$.kind')='reschedule'
+    const rows=this.db.prepare(`SELECT * FROM task_suggestion s WHERE user_id=? AND state='pending' AND json_extract(proposal,'$.kind') IN ('reschedule','feedback_alternative')
       AND NOT EXISTS(SELECT 1 FROM task_suggestion n WHERE n.id=s.id AND n.version>s.version)`).all(user)
     for (const r of rows) {
-      if (String(r.expires_at)>now && this.current(user,String(r.goal_id),JSON.parse(String(r.proposal)),now)) continue
+      const proposal=JSON.parse(String(r.proposal)),goal=String(r.goal_id)
+      if (String(r.expires_at)>now && (proposal.kind==='feedback_alternative' ?
+          this.store.feedbackAlternatives.current(user,goal,proposal,now) : this.current(user,goal,proposal,now))) continue
       this.db.prepare("UPDATE task_suggestion SET state='expired' WHERE id=? AND version=?").run(r.id!,r.version!)
       this.store.appendSync({userId:user,goalId:String(r.goal_id),taskId:String(r.task_id),kind:'task_updated',
         payload:{suggestion_id:r.id,suggestion_version:r.version}})

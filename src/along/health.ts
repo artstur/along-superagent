@@ -1,6 +1,8 @@
 /** Stage C: facts are durable before this module creates narrowly bound automatic follow-up work. */
+import type {MemoryService} from './memory/service.ts'
+import {MEMORY_REVIEW_FINISH} from './memory/plan-review.ts'
 import { reconcileSourceGoalReviews,sourceReviewCurrent,sourceReviewContext,finishSourceReview,sourceReviewHistoryAlreadyPlanned,SOURCE_REVIEW_FINISH } from './source-goal-review.ts'
-import { recommendation, RECOMMENDATION_INPUT, hikingIntent, recommendationText, recommendationNotice } from './recommendation.ts'
+import { recommendation, actionableRecommendation, RECOMMENDATION_INPUT, hikingIntent, recommendationText, recommendationNotice } from './recommendation.ts'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -113,6 +115,10 @@ export class HealthFollowup {
     return requestTaskReview(this.host.store,identity,body)
   }
   private trigger(d: HealthDispatch): Trigger {
+    if(d.memoryReview)return {id:`along:${d.userId}:${d.eventId}`,source:'along',actor:{source:'along',id:d.userId},human:false,at:d.createdAt,
+      threads:[{source:'along',id:`goal/${d.goalId}/memory-review/${d.eventId}`}],
+      text:'Read along_memory_review_context. Check only the bound pending tasks against current effective evidence, real goal instructions and existing commitments. Keep quietly when the plan already fits. If a future Agent-chosen clock genuinely conflicts, use the narrow ChangeSet and current memory evidence. For a pending human activity, offer a single current-occurrence choice with along_schedule_suggest and its statement evidence IDs when appropriate. Use need_data when original authority or the necessary facts are missing. Finish with along_memory_review_finish. Never post background chat, create a task, infer completion or alert on keep.',
+      meta:{event_type:'along.memory_review',goal_id:d.goalId,health_dispatch:d.eventId}}
     if(d.sourceReview)return {id:`along:${d.userId}:${d.eventId}`,source:'along',actor:{source:'along',id:d.userId},human:false,at:d.createdAt,
       threads:[{source:'along',id:`goal/${d.goalId}/source-review/${d.eventId}`}],
       text:'A newly admitted real source capability became ready for an existing goal. Read along_source_review_context and all original goal/conversation/task pages. Review minimum useful next steps against actual coverage. Preserve old human meaning/status/clock and unrelated typed tasks; never relabel old tasks as calculations. Every open legacy task needs a persisted user trigger: preserve its existing clock as time, otherwise waiting with a real reason and resume condition. Create a separate registered Agent task only when genuinely useful, or record specific need_data. This is metadata-only background planning, never private data read, account performance evidence, user chat, notification or execution. Finish with along_source_review_finish before reporting ready.',
@@ -147,7 +153,7 @@ export class HealthFollowup {
     if(isDeepStrictEqual(t,expected))return d
     // A package upgrade changes guidance, not the identity or authority of a persisted main-v17
     // health work item. Accept only its exact previously shipped text and all identical scope fields.
-    if(!d.dailyReview&&!d.due&&!d.repair&&!d.sourceReview) {
+    if(!d.dailyReview&&!d.due&&!d.repair&&!d.sourceReview&&!d.memoryReview) {
       const prefix=d.reassessment?'Host requested a review of an earlier completed assessment against existing accepted health facts; this is not a new observation or user instruction. ':'Health summaries changed. '
       const legacy=prefix+'Read the bound goal, conversation, tasks, memory and along_health_read. Decide relevance semantically. Keep the user goal unchanged; adjust tasks only when justified. Call along_health_followup with watched types and a reason before reporting ready. Ordinary keep needs no chat or notification.'
       if(t.text===legacy&&isDeepStrictEqual({...t,text:expected.text},expected))return d
@@ -156,6 +162,7 @@ export class HealthFollowup {
   }
   private current(d: HealthDispatch): boolean {
     const store = this.host.store
+    if(d.memoryReview)return !store.memoryReviews.standby&&store.memoryReviews.current(d)
     if(d.sourceReview)return sourceReviewCurrent(store,d)
     if(d.repair)return taskReviewCurrent(store,d)
     if (d.inputVersion !== store.inputVersion(d.goalId)) return false
@@ -180,7 +187,12 @@ export class HealthFollowup {
     return {
       ...base,
       gate: (t, thread, tickets) => {
-        if (t.meta.event_type!=='along.source_ready_review'&&t.meta.event_type!=='along.task_trigger_review'&&t.meta.event_type !== 'along.task_due' && (!['along.health_summary_updated','along.health_reassessment','along.health_daily_review'].includes(String(t.meta.event_type)) || t.meta.health_dispatch === undefined))
+        if (t.source==='along' && t.meta.event_type==='along.message' && t.meta.kind==='task.feedback') {
+          const note=this.host.store.feedbackAlternatives.boundNote(t)
+          return note && this.allowed(note.user,settings) ? {admissible:true,strength:'explicit',
+            basis:{via:'feedback_review',source:'along',scope:t.meta,eventId:note.event,goalId:note.goal}} : {admissible:false,reason:'not_human'}
+        }
+        if (t.meta.event_type!=='along.memory_review'&&t.meta.event_type!=='along.source_ready_review'&&t.meta.event_type!=='along.task_trigger_review'&&t.meta.event_type !== 'along.task_due' && (!['along.health_summary_updated','along.health_reassessment','along.health_daily_review'].includes(String(t.meta.event_type)) || t.meta.health_dispatch === undefined))
           return base.gate(t, thread, tickets)
         const d = this.bound(t),
           g = d && this.host.store.getGoal(d.userId, d.goalId)
@@ -188,17 +200,22 @@ export class HealthFollowup {
           ? {
               admissible: true,
               strength: 'explicit',
-              basis: { via: d.sourceReview?'source_review':d.repair?'task_trigger_review':d.due ? 'task_due' : 'health', source: 'along', scope: t.meta, eventId: d.eventId, goalId: d.goalId }
+              basis: { via: d.memoryReview?'memory_review':d.sourceReview?'source_review':d.repair?'task_trigger_review':d.due ? 'task_due' : 'health', source: 'along', scope: t.meta, eventId: d.eventId, goalId: d.goalId }
             }
           : { admissible: false, reason: 'untrusted_health_followup' }
       },
       revalidate: (m) => {
-        if (m.basis.via !== 'source_review'&&m.basis.via !== 'task_trigger_review'&&m.basis.via !== 'health' && m.basis.via !== 'task_due') return base.revalidate(m)
+        if (m.basis.via==='feedback_review') {
+          const trigger=this.host.repo.triggers.get(`along:${m.actor.id}:${m.basis.eventId}`)
+          const note=trigger && this.host.store.feedbackAlternatives.boundNote(trigger)
+          return m.actor.source==='along' && !!note && note.goal===m.basis.goalId && this.allowed(note.user,settings)
+        }
+        if (m.basis.via !== 'memory_review'&&m.basis.via !== 'source_review'&&m.basis.via !== 'task_trigger_review'&&m.basis.via !== 'health' && m.basis.via !== 'task_due') return base.revalidate(m)
         const d = this.host.store.health.get(m.basis.eventId)
         return (
           !!d &&
           d.goalId === m.basis.goalId && (m.basis.via === 'task_due') === !!d.due &&
-          (m.basis.via==='task_trigger_review')===!!d.repair&&(m.basis.via==='source_review')===!!d.sourceReview&&(!(d.repair||d.sourceReview)||this.current(d))&&
+          (m.basis.via==='memory_review')===!!d.memoryReview&&(m.basis.via==='task_trigger_review')===!!d.repair&&(m.basis.via==='source_review')===!!d.sourceReview&&(!(d.repair||d.sourceReview||d.memoryReview)||this.current(d))&&
           m.actor.source === 'along' &&
           m.actor.id === d.userId &&
           this.allowed(d.userId, settings) &&
@@ -316,17 +333,24 @@ export class HealthFollowup {
   }
   assess(candidate: Candidate): boolean {
     if (candidate.triggers.length !== 1) return false
-    const t = candidate.triggers[0]!,
-      d = this.bound(t)
+    const t = candidate.triggers[0]!
+    const note=this.host.store.feedbackAlternatives.boundNote(t)
+    if (note && this.allowed(note.user)) {
+      this.host.engine().decide(t.id,{evalId:candidate.evalId,kind:'accept',title:'本次任务反馈',name:'activity-feedback',
+        scope:'Read this task’s explicit note and pending occurrence. Offer a feasible substitute through along_feedback_alternative if useful. Otherwise report ready quietly.',
+        reason:'Authenticated task feedback about the current pending occurrence',note:t.text})
+      return true
+    }
+    const d=this.bound(t)
     if (!d || d.result || t.meta.event_type === 'along.health_summary_updated') return false
     this.host.engine().decide(t.id, {
       evalId: candidate.evalId,
       kind: 'accept',
-      title: d.sourceReview?'来源就绪后续评':d.repair?'任务触发修复':d.due ? '到期任务复查' : d.dailyReview?'每日健康计划复评':'健康变化跟进',
-      name: d.sourceReview?'source-goal-review':d.repair?'task-trigger-review':d.due ? 'scheduled-task-review' : d.dailyReview?'daily-health-planning':'health-followup',
-      scope: d.sourceReview?'Review this goal against current accepted source capability metadata. Preserve original human tasks and unrelated typed fields; create only useful separate typed Agent steps or honest need_data. Never read private data, change goals, post chat or execute tasks in this review.':d.repair?'Inspect and repair only this existing task trigger/plan through validated ChangeSets; preserve goal, other tasks, content, status and existing clock. Read original evidence and finish with persisted postconditions. No user chat or execution notification.':d.due ? 'Review the single bound due task under the current user mandate. Never change the goal.' :
+      title: d.memoryReview?'按最新偏好复核待办':d.sourceReview?'来源就绪后续评':d.repair?'任务触发修复':d.due ? '到期任务复查' : d.dailyReview?'每日健康计划复评':'健康变化跟进',
+      name: d.memoryReview?'memory-plan-review':d.sourceReview?'source-goal-review':d.repair?'task-trigger-review':d.due ? 'scheduled-task-review' : d.dailyReview?'daily-health-planning':'health-followup',
+      scope: d.memoryReview?'Review only the bound existing tasks. Reuse original authority, keep silently or minimally adjust a delegated clock.':d.sourceReview?'Review this goal against current accepted source capability metadata. Preserve original human tasks and unrelated typed fields; create only useful separate typed Agent steps or honest need_data. Never read private data, change goals, post chat or execute tasks in this review.':d.repair?'Inspect and repair only this existing task trigger/plan through validated ChangeSets; preserve goal, other tasks, content, status and existing clock. Read original evidence and finish with persisted postconditions. No user chat or execution notification.':d.due ? 'Review the single bound due task under the current user mandate. Never change the goal.' :
         'Evaluate the bound existing goal against current aggregate health data; update user tasks through validated Along tools or keep. Never create, rewrite or archive the goal.',
-      reason: d.sourceReview?'Host-verified new-capability bootstrap for an existing goal':d.repair?'Persisted private task-trigger maintenance request with real same-goal user evidence':d.due ? 'Host-verified scheduled task for an allowed paired user' : 'Host-verified health change for an allowed paired user',
+      reason: d.memoryReview?'A governed memory changed or expired.':d.sourceReview?'Host-verified new-capability bootstrap for an existing goal':d.repair?'Persisted private task-trigger maintenance request with real same-goal user evidence':d.due ? 'Host-verified scheduled task for an allowed paired user' : 'Host-verified health change for an allowed paired user',
       note: t.text
     })
     return true
@@ -334,7 +358,7 @@ export class HealthFollowup {
   forTicket(ticketId: string): HealthDispatch | undefined {
     const ticket = this.host.repo.tickets.get(ticketId),
       t = ticket && this.host.repo.triggers.get(ticket.origin.triggerId)
-    return (ticket?.mandate.basis.via==='source_review'||ticket?.mandate.basis.via==='task_trigger_review'||ticket?.mandate.basis.via === 'health' || ticket?.mandate.basis.via === 'task_due') && t ? this.bound(t) : undefined
+    return (ticket?.mandate.basis.via==='memory_review'||ticket?.mandate.basis.via==='source_review'||ticket?.mandate.basis.via==='task_trigger_review'||ticket?.mandate.basis.via === 'health' || ticket?.mandate.basis.via === 'task_due') && t ? this.bound(t) : undefined
   }
   tick(): void {
     if (this.host.closing() || this.host.paused()) return
@@ -342,7 +366,7 @@ export class HealthFollowup {
     const now = new Date().toISOString()
     store.atomic(()=>{
       for (const user of new Set([...store.links.users(),...store.occurrences.dueUsers(now)])) store.refreshOccurrenceDeadlines(user,now)
-      this.activation.prepare(now);reconcileSourceGoalReviews(store)
+      this.activation.prepare(now);reconcileSourceGoalReviews(store);store.memoryReviews.prepare(now)
       for (const row of store.occurrences.dueReminders(now)) {
         const userId=String(row.user_id),goalId=String(row.goal_id),taskId=String(row.task_id)
         if (!this.allowed(userId)) continue
@@ -387,6 +411,7 @@ export class HealthFollowup {
     // reserve before async admission creates a ticket/work link, so sibling recoveries cannot race.
     const submittedGoals=new Set<string>()
     for (const d of store.health.pending()) {
+      if(d.memoryReview&&store.memoryReviews.standby)continue
       if (!this.allowed(d.userId)) continue
       if(!this.activation.capabilityAvailable(d))continue
       const trigger = this.trigger(d)
@@ -411,7 +436,7 @@ export class HealthFollowup {
       }
       if (!this.current(d)) {
         if (ticket && !ticket.ended && latestAssignment(ticket) && latestAssignment(ticket)!.state !== 'ended') this.host.engine().report(ticket.id, { state: 'dropped', summary: 'Superseded scheduled task.' })
-        if(d.sourceReview)store.health.retireSourceReview(d.eventId);else if(d.repair)store.health.retireRepair(d.eventId);else if(d.due)store.health.retireDue(d.eventId)
+        if(d.memoryReview)store.atomic(()=>store.memoryReviews.retire(d));else if(d.sourceReview)store.health.retireSourceReview(d.eventId);else if(d.repair)store.health.retireRepair(d.eventId);else if(d.due)store.health.retireDue(d.eventId)
         continue
       }
       if (ticket) {
@@ -566,13 +591,21 @@ export class HealthFollowup {
       && s.summarizerVersion === 'along-health-v1' && healthSummaryIsCurrent(s) && Date.parse(s.metricVersion) >= Date.parse(dueAt))
   }
   assertActive(ticketId: string): void {
+    const feedbackTicket=this.host.repo.tickets.get(ticketId)
+    if (feedbackTicket?.mandate.basis.via==='feedback_review') {
+      const trigger=this.host.repo.triggers.get(feedbackTicket.origin.triggerId)
+      if (feedbackTicket.ended || this.host.paused() || this.host.closing() || !this.allowed(feedbackTicket.mandate.actor.id) ||
+          !trigger || !this.host.store.feedbackAlternatives.boundNote(trigger)) throw Error('task feedback is no longer current')
+      return
+    }
     const d = this.forTicket(ticketId)
+    if(feedbackTicket?.mandate.basis.via==='memory_review'&&!d?.memoryReview)throw Error('memory_review_unavailable')
     if (!d) return
     const ticket = this.host.repo.tickets.get(ticketId)
     if (
       !ticket ||
       ticket.ended ||
-      (d.repair||d.sourceReview)&&!this.current(d)||
+      (d.repair||d.sourceReview||d.memoryReview)&&!this.current(d)||
       !this.allowed(d.userId) ||
       this.host.paused() ||
       this.host.closing() ||
@@ -621,6 +654,7 @@ export class HealthFollowup {
   }
   assertReport(ticketId: string, state: string): void {
     const d = this.forTicket(ticketId)
+    if(d?.memoryReview&&state==='ready'&&(!d.result||!this.current(d)))throw new Error('memory review has not been settled against current evidence')
     if(d?.sourceReview&&state==='ready'&&(!d.result||!this.current(d)))throw new Error('source review not complete: read the bound context and persist an honest review outcome first')
     if(d?.repair&&state==='ready'&&(!d.result||d.result.outcome==='ask'||!this.current(d)))throw new Error('task trigger review not complete: persist and verify the actual bound trigger/plan first')
     if (
@@ -659,7 +693,15 @@ export class HealthFollowup {
     store.appendSync({ userId: d.userId, kind: 'task_updated', goalId: d.goalId, taskId: task.id,
       payload: { task_id: task.id, goal_id: d.goalId, status: task.status, revision } })
   }
-  tools(ticketId: string) {
+  tools(ticketId: string,memoryService?:MemoryService) {
+    const memory=this.forTicket(ticketId)?.memoryReview
+    if(memory){
+      const run=<T>(action:(d:HealthDispatch)=>T)=>{this.assertActive(ticketId);return this.host.store.atomic(()=>action(this.forTicket(ticketId)!))}
+      return [
+        alongTool({name:'along_memory_review_context',description:'Read pending task ids and current applicable governed facts. Check the original instructions and obtain memory evidence IDs through the scoped read tools before a write.',schema:z.object({}).strict(),execute:async()=>run(d=>this.host.store.memoryReviews.context(d,ticketId,memoryService))}),
+        alongTool({name:'along_memory_review_finish',description:'Seal a quiet keep, a verified minimum schedule change, or need_data. Records internal review only.',schema:MEMORY_REVIEW_FINISH,execute:async args=>run(d=>this.host.store.memoryReviews.finish(d,args))}),
+      ]
+    }
     if(this.forTicket(ticketId)?.sourceReview)return [
       alongTool({name:'along_source_review_context',description:'Read this existing goal, original tasks/conversation and accepted source capability coverage. Follow remaining conversation/task pages. Ready metadata is not private data. Only the declared legacy trigger fields or useful separate Agent tasks may change; no chat, execution or source write.',schema:z.object({}).strict(),execute:async()=>{this.assertActive(ticketId);const d=this.forTicket(ticketId);if(!d?.sourceReview)throw new Error('source review unavailable');return this.host.store.atomic(()=>sourceReviewContext(this.host.store,d))}}),
       alongTool({name:'along_source_review_finish',description:'Seal this background planning review with keep/revise/need_data after current-state read-back. need_data names missing facts/capabilities and settles only this review, never the actual goal/task. No health baseline, message, notification or execution count is written.',schema:SOURCE_REVIEW_FINISH,execute:async args=>{this.assertActive(ticketId);const d=this.forTicket(ticketId);if(!d?.sourceReview)throw new Error('source review unavailable');return this.host.store.atomic(()=>finishSourceReview(this.host.store,d,args))}}),
@@ -737,17 +779,20 @@ export class HealthFollowup {
               const destination=store.getTask(d.userId,proposal.task_id)
               return destination?.goalId===d.goalId && hikingIntent(destination.content)
             })
-            const structured=args.recommendation?recommendation(store.research,{userId:d.userId,goalId:d.goalId,ticketId,
+            const researched=args.recommendation?recommendation(store.research,{userId:d.userId,goalId:d.goalId,ticketId,
               ...(hiking?{requiredKind:'hiking' as const}:{})},args.recommendation):undefined
+            let structured=researched
             if(args.proposals) {
               if (!structured || !d.due || args.outcome==='ask' || definition?.actor!=='agent' || definition.capability!=='research') throw Error('proposal_requires_verified_research')
-              for (const proposal of args.proposals) store.suggestions.publish(store,d.userId,d.goalId,d.due.taskId,'followup_'+d.eventId,structured,proposal)
+              const evidence=structured
+              const declined=args.proposals.map(proposal=>store.suggestions.publish(store,d.userId,d.goalId,d.due!.taskId,'followup_'+d.eventId,evidence,proposal))
+              structured=actionableRecommendation(evidence,declined)
             }
             if(args.text&&args.text.length>1200&&!structured&&!calculation&&!historyReport)throw new Error('long task result text requires actual verified research or calculation evidence; reminder text remains bounded')
             if(definition?.actor==='agent'&&definition.capability==='research'&&args.outcome!=='ask'&&!structured?.sources.length&&!historyReport)
               throw new Error('research execution requires actual verified sources; report failed or blocked, not completion')
             const resultText=calculation?calculationResultText(calculation.calculation,privateCalculation):historyReport?okxHistoryResultText(historyReport,args.text!):args.text
-            const completeResultText=resultText?recommendationText(structured,resultText):undefined
+            const completeResultText=resultText?recommendationText(structured,structured && structured!==researched?structured.summary:resultText):undefined
             if(completeResultText&&completeResultText.length>MAX_TASK_RESULT_TEXT)throw new Error('Complete verified task result exceeds 16000 characters; reduce qualitative explanation while preserving verified facts')
             const presentation=d.due&&resultText&&args.outcome!=='ask'
               ?structured?recommendationPresentation(structured):calculation||historyReport?textPresentation(resultText):args.presentation??textPresentation(resultText)
@@ -755,7 +800,7 @@ export class HealthFollowup {
             const priorSources=JSON.stringify(store.goalDataSources(d.userId,d.goalId))
             if (d.due && args.outcome!=='ask') {
               const at=new Date().toISOString()
-              if (structured) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,structured,at)
+              if (researched) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,researched,at)
               else if (historyReport||calculation) store.issues.recovered(store,d.userId,d.goalId,d.due.taskId,at)
             }
             store.health.finish(d, args)
