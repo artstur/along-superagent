@@ -29,6 +29,25 @@ export function relevantStatements(rows:GovernedMemory[],terms:string[]):Governe
   return rows.map(row=>({row, score:relevance(row.topic+' '+row.content,terms)}))
     .filter(x=>x.score>0).sort((a,b)=>b.score-a.score || b.row.sourceSeq-a.row.sourceSeq).map(x=>x.row)
 }
+
+// Rank the original quotation as a guardrail. This does not turn a candidate or an inferred dislike into an effective rule.
+const limitsChoice = /不要|不能|不得|不可以|不可|拒绝|不再|绝不|避免|排除|禁止|不接受|不允许|不希望|不想|不喜欢|只(?:能|可|做|接受|在)|必须|至少|最多|仅限|\b(?:never|avoid|except|cannot|can't|must|only|no|not|don't|without)\b/iu
+const family=(record:GovernedMemory)=>JSON.stringify([record.goalId,record.topic])
+export const isLimit=(row:GovernedMemory)=>row.category==='temporary' || limitsChoice.test(row.content)
+
+/** Keep the bounded decision window from filling with newer ordinary preferences about the same activity. */
+export function decisionWindow(ranked:GovernedMemory[], active:GovernedMemory[], history:GovernedMemory[], goalId:string|undefined, limit:number) {
+  const corrected=new Set(history.filter(row=>row.status==='superseded').map(family))
+  const important=(row:GovernedMemory)=>isLimit(row) || corrected.has(family(row))
+  const relevant=new Set(ranked)
+  // A goal-scoped explicit constraint remains a candidate for that goal even when the task uses a pronoun.
+  if (goalId) for (const row of active) if (row.goalId===goalId && important(row)) relevant.add(row)
+  const required:GovernedMemory[]=[],ordinary:GovernedMemory[]=[]
+  for (const row of relevant) (important(row)?required:ordinary).push(row)
+  const ordered=[...required,...ordinary]
+  return {items:ordered.slice(0,limit),remaining:Math.max(0,ordered.length-limit),remainingConstraints:Math.max(0,required.length-limit),
+    nextTopics:[...new Set(required.slice(limit).map(row=>row.topic))].slice(0,4)}
+}
 const observationNames:Record<string,string>={
   sleep:'睡眠 入睡 作息 sleep',workout:'运动 训练 健身 散步 锻炼 workout',steps:'步数 步行 steps',
   weight:'体重 称重 weight',active_energy:'活动消耗 热量 能量 active energy',

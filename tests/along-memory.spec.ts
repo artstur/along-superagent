@@ -771,3 +771,18 @@ it('persists the last ordinary recall across restart, requires a fresh read afte
   service.releaseMemoryReads(scope.ticketId)
   expect(store.memory.trackedTickets()).toEqual([])
 })
+it('keeps earlier decision evidence current across targeted follow-up searches that return different facts',async()=>{
+  const scope={userId:USER,goalId:GOAL,ticketId:'narrow_followup'}
+  const a=message('散步时避开清晨'),b=message('冰箱温度设为五度')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(a.id,a.text,{topic:'散步'}),candidate(b.id,b.text,{topic:'冰箱'})]})
+  await service.runBatch(USER)
+  const initial=service.context(scope,[],{query:'散步'}).memories
+  expect(initial.map(row=>row.content)).toEqual([a.text])
+  expect((await service.search(scope,'冰箱')).memories.map(row=>row.content)).toEqual([b.text])
+  service.forget(scope,initial[0]!.id)
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(true)
+  await service.search(scope,'冰箱')
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(true)
+  service.context(scope,[],{query:'散步'})
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(false)
+})
