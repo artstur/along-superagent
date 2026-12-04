@@ -144,7 +144,8 @@ export class SuggestionStore {
       if (!item) return 'suggestion_target_changed'
       if (decision==='accepted') {
         const {route,...clock}=item.arrangement
-        store.occurrences.reschedule(item,{...clock,title:target.title,detail:target.detail},item.timezone)
+        store.occurrences.reschedule(item,{...clock,title:target.title,detail:target.detail,
+          ...(target.duration_minutes?{action_until:new Date(Date.parse(clock.action_at)+target.duration_minutes*60000).toISOString()}:{})},item.timezone)
         taskId=item.taskId;occurrenceId=item.id
         effect={taskId,occurrenceId,revision:item.revision+1,priorArrangement:item.arrangement}
       }
