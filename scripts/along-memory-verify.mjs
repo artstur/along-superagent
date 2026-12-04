@@ -44,6 +44,7 @@ try {
   let active = store.memory.effective(userId)
   assert.equal(active.length, 1, 'only the explicit long-term preference may be active')
   assert.equal(active[0].content, source.text)
+  const originalId = active[0].id
   proof.assertions.push('explicit-vs-temporary-goal-quoted-hypothetical-negated-assistant')
   const search = await measured('semanticRecall', () => service.search({ userId, goalId: otherGoal }, '适合安排什么时候运动？'))
   assert.equal(search.degraded, false); assert.equal(search.memories[0]?.id, active[0].id)
@@ -52,7 +53,11 @@ try {
   assert.equal((await measured('correctionBatch', () => service.runBatch(userId))).status, 'done')
   active = store.memory.effective(userId)
   assert.equal(active.length, 1, 'the corrected preference must have one effective version')
-  assert.equal(active[0].content, correction.text)
+  // Extraction may copy the full user correction or its complete factual clause.
+  assert.ok([correction.text, '以后都在早上运动。'].includes(active[0].content))
+  assert.ok(active[0].sourceMessageIds.includes(correction.id))
+  const original = store.memory.memories(userId).find(row => row.id === originalId)
+  assert.equal(original?.status, 'superseded')
   proof.assertions.push('explicit-correction-supersedes-old')
   proof.modelRequestsBeforeReopen = await backend.stats(userId)
   const memoryId = active[0].id
