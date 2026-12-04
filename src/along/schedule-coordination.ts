@@ -160,8 +160,7 @@ export class ScheduleCoordination {
   current(user:string,goal:string,input:ScheduleProposal,now:string) {
     if(input.memory?.some(m=>m.taskWindow && m.taskWindow.taskId!==input.task_id))return
     if (this.store.getGoal(user,goal)?.status!=='active' || this.store.isGoalDeleted(goal) ||
-        input.input_version!==this.store.inputVersion(goal) ||
-        input.memory?.length && !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},input.memory,input.scheduled_at)) return
+        input.input_version!==this.store.inputVersion(goal)) return
     const task=this.store.getTask(user,input.task_id)
     if (!task||task.goalId!==goal||task.status!=='open'||task.trigger?.actor!=='user'||task.trigger.state==='cancelled') return
     const item=this.store.occurrences.byId(user,task.id,input.occurrence_id)
@@ -170,6 +169,10 @@ export class ScheduleCoordination {
     if(input.memoryReview&&(!review||review.userId!==user||review.goalId!==goal||!this.store.memoryReviews.proposalAllowed(review,task.id,input.scheduled_at,input.memory,Date.parse(now))))return
     const original=activityWindow(item),delta=Date.parse(input.scheduled_at)-Date.parse(item.arrangement.scheduled_at)
     const proposed=activityWindow(item,delta),until=iso(Date.parse(now)+week)
+    if(input.memory?.length){
+      for(const time of new Set([item.arrangement.scheduled_at,original.start,input.scheduled_at,proposed.start]))
+        if(!isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},input.memory,time))return
+    }
     if (!delta||original.start<=now||original.start>=until||proposed.start<=now||(proposed.end??proposed.start)>=until) return
     const direct=this.directInput(user,goal)
     const noSeparate=/(?:不能|不再|不想|不要|没(?:有)?时间|没(?:有)?空|别)(?:再)?(?:另外|单独|专门|额外)|no (?:additional|separate|extra) time|can(?:not|'t) (?:fit in|make time for) (?:a |an )?(?:separate|extra)/iu

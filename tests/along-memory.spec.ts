@@ -40,6 +40,22 @@ function candidate(id: string, quote: string, extra: Partial<MemoryCandidate> = 
 }
 const effective = () => store.memory.effective(USER)
 
+it.each([
+  ['我不喜欢游泳。','我不喜欢游泳。','explicit','candidate'],
+  ['我不喜欢游泳。','喜欢游泳。','explicit',undefined],
+  ['以后训练绝不安排在清早。','安排在清早。','explicit',undefined],
+  ['以后训练绝不安排在清早。','以后训练绝不安排在清早。','negated','active'],
+  ['请记住以后别给我安排游泳。','请记住以后别给我安排游泳。','explicit','active'],
+] as const)('governs negative quotations against the original clause: %s / %s',async(text,quote,assertion,status)=>{
+  const source=message(text)
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(source.id,quote,{assertion})]})
+  await service.runBatch(USER)
+  const rows=store.memory.memories(USER)
+  if(!status){expect(rows).toEqual([]);return}
+  expect(rows).toEqual([expect.objectContaining({content:quote,status,assertion:status==='candidate'?'negated':'explicit'})])
+  expect(effective()).toHaveLength(status==='active'?1:0)
+})
+
 describe('long-term memory evidence and scope (BC-04-01..07/13)', () => {
   it('keeps settled preferences while a reset invalidates old context and a late extraction', async () => {
     const preference = message('工作日晚上八点后不要提醒我', GOAL)
