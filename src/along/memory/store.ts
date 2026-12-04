@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { GOAL_DELETED_PREFIX } from '../schema.ts'
 import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus, UsedMemoryEvidence } from './model.ts'
+import {signalMemoryChange} from './plan-review.ts'
 import { validateMemoryRepair } from './repair.ts'
 
 const hash = (value: string): string => createHash('sha256').update(value.normalize('NFKC').trim()).digest('hex')
@@ -307,6 +308,7 @@ export class MemoryStore {
     this.run(`INSERT INTO memory_detail(memory_id,topic,goal_id,category,assertion,source_ids,source_seq,backend_ids,content_hash)
       VALUES(?,?,?,?,?,?,?,?,?)`, id, candidate.topic, candidate.goalId ?? null, candidate.category, candidate.assertion,
       JSON.stringify(candidate.sourceMessageIds), sourceSeq, JSON.stringify(backendIds), hash(candidate.quote))
+    if(status==='active')signalMemoryChange(this.db,id,status,candidate.expiresAt)
     return this.memories(userId).find(memory => memory.id === id)!
   }
   setStatus(userId: string, id: string, status: MemoryStatus): void {
@@ -316,6 +318,7 @@ export class MemoryStore {
     const now = stamp()
     this.run('INSERT INTO memory_revision(memory_id,revision,content,status,created_at) VALUES(?,?,?,?,?)', id, memory.revision + 1, memory.content, status, now)
     this.run('UPDATE memory SET status=?,current_revision=current_revision+1,updated_at=? WHERE id=? AND user_id=?', status, now, id, userId)
+    if(memory.status==='active'||status==='active')signalMemoryChange(this.db,id,status,status==='active'?memory.expiresAt:undefined)
   }
   /** Administrative repair shares this store's writer and records the exact reviewed plan once. */
   applyRepair(input: unknown) {

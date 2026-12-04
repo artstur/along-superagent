@@ -20,6 +20,7 @@ import type { LocationObservation } from './location.ts'
 import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
 import { MemoryDocument } from './memory/document.ts'
+import {MemoryPlanReviews} from './memory/plan-review.ts'
 import { MemoryStore } from './memory/store.ts'
 import { activateHandoffCheckpoint, applyHandoffSourceHolds, assertHandoffImportable, exportHandoffData, importHandoffData,
   sourceHandoffStatus as readSourceHandoffStatus, type SourceHandoffStatus, type HandoffExportInput, type HandoffManifest, type HandoffTargetReceipt, type PersonalHandoff } from './handoff.ts'
@@ -215,6 +216,7 @@ const jsonOrUndefined = (value: unknown): string | null => value === undefined ?
  * so a second process cannot open the same database (single writer).
  */
 export class AlongStore {
+  readonly memoryReviews:MemoryPlanReviews
   private readonly db: DatabaseSync
   private readonly dataDirectory: string
   /** Memory persistence shares this store's handle, savepoints and lifetime. */
@@ -248,7 +250,8 @@ export class AlongStore {
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
       this.memoryDocument = new MemoryDocument(this, this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
-      this.health = new HealthStore(this.db)
+      this.memoryReviews=new MemoryPlanReviews(this,this.db)
+      this.health = new HealthStore(this.db,eventId=>this.memoryReviews.get(eventId))
       this.research = new ResearchStore(this.db)
       this.issues=new TaskIssueStore(this.db)
       this.links=new GoalEventLinks(this.db)
