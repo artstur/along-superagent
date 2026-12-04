@@ -1,5 +1,7 @@
 import {afterEach, expect, it, vi} from 'vitest'
-import {mkdtempSync, rmSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {standbyMemoryReview} from '../src/along/memory/plan-review.ts'
+import {mkdtempSync, rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
@@ -206,4 +208,14 @@ it('binds the original one-off alternative to the named activity and exactly 19:
   expect(await update('2026-12-05T11:00:00Z')).toMatchObject({status:'invalid',reason:'memory_review_only_specified_clock'})
   expect(await update('2026-12-04T11:00:00Z')).toMatchObject({status:'applied'})
   expect(f.store.getTask(userId,match.taskId)?.scheduledAt).toBe('2026-12-04T11:00:00Z')
+})
+it('holds every bundle during staging then pins only the rollback build across ordinary upgrades',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'along-review-marker-'));directories.push(dir)
+  const file=join(dir,'along.sqlite'),marker=join(dir,'memory-review-active-bundle')
+  const bundles=['bridge','active','later'].map(name=>{const path=join(dir,name+'.mjs'),body='export const release='+JSON.stringify(name)
+    writeFileSync(path,body);return {path,sha:createHash('sha256').update(body).digest('hex')}})
+  writeFileSync(marker,'standby\n')
+  expect(bundles.map(b=>standbyMemoryReview(file,b.path))).toEqual([true,true,true])
+  writeFileSync(marker,'fallback '+bundles[0]!.sha+'\n')
+  expect(bundles.map(b=>standbyMemoryReview(file,b.path))).toEqual([true,false,false])
 })
