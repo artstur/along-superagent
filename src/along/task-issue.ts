@@ -34,8 +34,24 @@ export class TaskIssueStore {
       const written=this.db.prepare('UPDATE task_decision_context SET dispatch_id=?,reason=?,observed_at=? WHERE task_id=? AND (observed_at IS NULL OR observed_at<=?)').run(dispatch,'未取得完整有效的天气依据',at,task,at)
       if(written.changes) store.appendSync({userId:user,goalId:goal,taskId:task,kind:'task_updated',payload:{task_id:task,execution_failure:{reason:'未取得完整有效的天气依据',at}}})
     } else if (result.status==='ready' || checks.length && checks.every(c=>c.status!=='unknown') && context?.subject==='weather') {
-      this.recovered(store,user,goal,task,at)
+      this.settled(store,user,goal,task,dispatch,at)
     }
+  }
+  /** A dispatch that ends with a durable result clears only the failures it can outrank. */
+  settled(store:AlongStore,user:string,goal:string,task:string,dispatch:string,at:string) {
+    const row=this.db.prepare('SELECT dispatch_id FROM task_decision_context WHERE task_id=? AND reason IS NOT NULL').get(task)
+    if(!row) return
+    const failed=row.dispatch_id===null||row.dispatch_id===undefined?'':String(row.dispatch_id)
+    // The same dispatch retrying into a durable result recovers in place; a receipt without dispatch scope keeps the time guard.
+    if(!failed||failed===dispatch) { this.recovered(store,user,goal,task,at); return }
+    // An older dispatch finishing late must never erase a newer failure.
+    const failedAt=this.dispatchedAt(failed),settledAt=this.dispatchedAt(dispatch)
+    if(failedAt&&settledAt&&failedAt<settledAt) this.recovered(store,user,goal,task,at)
+  }
+  private dispatchedAt(dispatch:string):string|undefined {
+    const row=this.db.prepare('SELECT created_at FROM task_trigger_occurrence WHERE dispatch_event_id=? ORDER BY created_at DESC LIMIT 1').get(dispatch)
+      ??this.db.prepare('SELECT created_at FROM health_dispatch WHERE event_id=?').get(dispatch)
+    return row&&row.created_at!==null&&row.created_at!==undefined?String(row.created_at):undefined
   }
   recovered(store:AlongStore,user:string,goal:string,task:string,at:string) {
     const changed=this.db.prepare("UPDATE task_decision_context SET reason=NULL,observed_at=? WHERE task_id=? AND reason IS NOT NULL AND observed_at<=?").run(at,task,at)
