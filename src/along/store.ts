@@ -10,6 +10,7 @@
  */
 import { DatabaseSync, type SQLInputValue, type StatementResultingChanges } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
+import { AlongContinuity } from './continuity.ts'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isoTime } from '../core/model.ts'
@@ -217,6 +218,7 @@ const jsonOrUndefined = (value: unknown): string | null => value === undefined ?
  * so a second process cannot open the same database (single writer).
  */
 export class AlongStore {
+  readonly continuity:AlongContinuity
   readonly memoryReviews:MemoryPlanReviews
   private readonly db: DatabaseSync
   private readonly dataDirectory: string
@@ -253,6 +255,7 @@ export class AlongStore {
       if(v26)openV26StandbyReads(this.db)
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
       this.memoryDocument = new MemoryDocument(this, this.db)
+      this.continuity=new AlongContinuity(this,this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
       this.memoryReviews=new MemoryPlanReviews(this,this.db,standby)
       this.health = new HealthStore(this.db,eventId=>this.memoryReviews.get(eventId))

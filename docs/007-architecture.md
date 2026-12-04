@@ -485,6 +485,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 `src/sources/github.ts`, `src/sources/feishu.ts` and `src/sources/along.ts` are the Source plugin entries, built by `tsdown.config.ts` and exported as `./github-watch`, `./feishu-watch` and `./along-source`. The bundle inserts the Runtime and the three Source plugins, with Feishu and Along disabled by default. Along can run without GitHub when its stored Source is enabled and GitHub is not enabled.
 
 | `src/along/api.ts` | Authenticated loopback API for the Along business service |
+| `src/along/continuity.ts` | Durable original-request execution/recovery and revision-bound result seen projections |
 | `src/along/changeset.ts` | Validated, versioned and idempotent automatic goal/task changes |
 | `src/along/delivery.ts` | Persistent inbox delivery pump and restart-safe retry |
 | `src/along/envelope.ts` | Strict Along event schemas and canonical payload hashing |
@@ -581,6 +582,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | `tests/along-bridge-verify.spec.ts` | Along phase-A contract and integration verification: bridge-verify |
 | `tests/along-bridge.spec.ts` | Along phase-A contract and integration verification: bridge |
+| `tests/along-continuity-runtime.spec.ts` | Registered API/Runtime request lifecycle, same-ticket recovery and original authority |
+| `tests/along-continuity-results.spec.ts` | Durable result discovery, exact result seen, restart and invalidation boundaries |
 | `tests/along-changeset-verify.spec.ts` | Along phase-A contract and integration verification: changeset-verify |
 | `tests/along-changeset.spec.ts` | Along phase-A contract and integration verification: changeset |
 | `tests/along-inbox-verify.spec.ts` | Along phase-A contract and integration verification: inbox-verify |
