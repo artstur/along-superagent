@@ -89,15 +89,21 @@ function mentionsClockPermission(text:string):boolean {
 function directClockInstruction(text:string,clause:string,taskName:string):boolean {
   const offset=text.indexOf(clause)
   if(offset<0||text.indexOf(clause,offset+clause.length)>=0)return false
-  const parts=(value:string)=>value.split(/[。；;.!！\n，,]/u).map(part=>part.trim()).filter(Boolean)
-  for(const context of parts(text.slice(0,offset))){
+  // A complete personal statement may precede a new instruction. A comma, colon,
+  // semicolon, or an explicit introduction to quoted content does not change its speaker.
+  const before=text.slice(0,offset),after=text.slice(offset+clause.length)
+  if(/(?:如下|[：:])\s*[。.!！]\s*$/u.test(before))return false
+  const sentenceStart=before.split(/[。.!！]/u).at(-1)??''
+  const sentenceEnd=after.split(/[。.!！]/u)[0]??''
+  const parts=(value:string)=>value.split(/[；;\n，,]/u).map(part=>part.trim()).filter(Boolean)
+  for(const context of parts(sentenceStart)){
     if(/^(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)$/u.test(context))continue
     const request=/^(?:今天|今日|明天|明日)?(?:请|帮我)?(?:安排|计划)(?:一次|本次|这次)?(.+)$/u.exec(context)
     const usual=/^我(?:通常|平时|一般|习惯|喜欢|偏好)(?:在)?(?:午休|早上|上午|中午|下午|晚上|饭后|晚饭后)(?:时|后)?(.+)$/u.exec(context)
     const activity=(request??usual)?.[1]
     if(!activity||activity.length<2||!taskName.includes(activity))return false
   }
-  return parts(text.slice(offset+clause.length)).every(tail=>
+  return parts(sentenceEnd).every(tail=>
     /^(?:其他(?:事项|任务|安排)(?:保持|保留|维持)(?:现状|原(?:来|定)?(?:的)?安排|不变)|(?:别动|不要改动|不要调整)其他(?:事项|任务|安排)|谢谢)$/u.test(tail))
 }
 
@@ -168,7 +174,7 @@ export class MemoryPlanReviews {
       const text=String(row.text)
       if(!this.store.memory.contextAllowed(task.userId,String(row.id),text,task.goalId))continue
       if(restrictsClock(text,task.content)||/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?(?:给我)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(text))return
-      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text)){if(mentionsClockPermission(text))return;continue}
+      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」『』‘’"\x60]|\b(?:if|example|whether|hypothetically)\b/iu.test(text)){if(mentionsClockPermission(text))return;continue}
       for(const sentence of text.split(/[。；;.!！\n]/u).reverse()){
         // Scope this common contingency to a currently unsuitable time. Other conditions
         // need a separately grounded mandate, so leave the schedule available for a proposal.
