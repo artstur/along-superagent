@@ -727,6 +727,9 @@ it('updates linked progress once and retracts it when the original event is corr
   const inbox=createInbox(db)
   expect(inbox.acceptEvent({event_id:'link_chat',schema_version:'1',goal_id:target,event_type:'along.user_message',occurred_at:new Date().toISOString(),
     timezone:o.timezone,payload:{event_type:'along.user_message',text}},who).status).toBe('accepted')
+  expect(db.links.namedSources(db,who.userId,target,'link_chat')).toEqual([expect.objectContaining({task_id:t.id,
+    occurrences:expect.arrayContaining([expect.objectContaining({id:o.id})])})])
+  expect(db.links.namedSources(db,who.userId,target)).toEqual([])
   expect(createChangeSetModule(db).commitChangeSet({idempotency_key:'link',goal_id:target,base_revision:1,input_version:db.inputVersion(target),reason:'关联进度',
     ops:[{op:'goal.link_event',link:{evidence:text,source_task_id:t.id,source:{kind:'occurrence',id:o.id}}}]},{userId:who.userId,allowedGoalId:target,triggerEventId:'link_chat'}).status).toBe('applied')
   vi.setSystemTime(new Date('2026-11-28T01:15Z'))

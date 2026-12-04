@@ -1,33 +1,24 @@
 /** Opt-in real inference against isolated Runtime/SQLite/tools. Never uses a formal phone or cloud workspace. */
 import { expect,it,vi } from 'vitest'
-import { readFileSync,writeFileSync,mkdirSync,statSync } from 'node:fs'
+import { readFileSync,writeFileSync,mkdirSync } from 'node:fs'
 import { resolve,dirname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { startRuntime,type Host } from './fixtures/host.ts'
 import { alongKind } from '../src/sources/along.ts'
 import { composeAlongPrompt } from '../src/app/along-prompts.ts'
 import { defaultPrompts } from '../src/app/prompts.ts'
+import {liveProvider} from './fixtures/along-live-provider.ts'
 import { bundledSkills } from '../src/app/skill-files.ts'
 
 const enabled=process.env.ALONG_LIVE_HEALTH_EVAL==='1'
 it.skipIf(!enabled)('uses actual model decisions on synthetic health scenarios and saves only scoped durable outcomes',async()=>{
- const envPath=process.env.ALONG_LIVE_HEALTH_ENV_FILE
- if(!envPath)throw new Error('Provide an existing owner-only test provider env file; never put credentials in arguments or fixtures')
- if((statSync(envPath).mode&0o077)!==0)throw new Error('Test credential file must be owner-only')
- const env:Record<string,string>={}
- for(const line of readFileSync(envPath,'utf8').split('\n')) {
-  const match=/^(MEMORY_LLM_[A-Z_]+)=(.*)$/.exec(line)
-  if(match)env[match[1]!]=match[2]!.trim().replace(/^(['"])(.*)\1$/,'$2')
- }
- const base=new URL(env.MEMORY_LLM_BASE_URL!),key=env.MEMORY_LLM_API_KEY,model=env.MEMORY_LLM_MODEL
- if(base.protocol!=='https:'||base.search||base.username||base.password||!key||!model)throw new Error('Test model configuration is incomplete or unsafe')
- const endpoint=base.href.replace(/\/$/,'')+'/chat/completions'
+ const provider=liveProvider(process.env.ALONG_LIVE_HEALTH_ENV_FILE)
  const fixture=JSON.parse(readFileSync(new URL('./fixtures/proactive-health-quality.json',import.meta.url),'utf8'))
  const system=composeAlongPrompt(defaultPrompts(),{role:'worker',via:'health'})+'\n\n'+
    [bundledSkills.alongGoal,bundledSkills.alongTask,bundledSkills.alongHealth,bundledSkills.alongScheduling]
      .map(skill=>'## Loaded skill '+skill.name+'\n'+skill.content).join('\n\n')
  const output=resolve(process.env.ALONG_LIVE_HEALTH_OUTPUT??'.artifacts/proactive-health-live.json')
- const report:any={kind:'real-model-isolated-runtime-fixtures',model,apiHost:base.hostname,promptSha256:createHash('sha256').update(system).digest('hex'),
+ const report:any={kind:'real-model-isolated-runtime-fixtures',model:provider.model,apiHost:provider.apiHost,promptSha256:createHash('sha256').update(system).digest('hex'),
    boundary:'Actual inference + current registered Along tools/SQLite; fixture DSH transport. Not a production phone, notification delivery, cloud deployment or complete DSH adapter validation.',cases:[]}
  mkdirSync(dirname(output),{recursive:true})
  const save=()=>writeFileSync(output,JSON.stringify(report,null,2)+'\n',{mode:0o600})
@@ -80,15 +71,9 @@ it.skipIf(!enabled)('uses actual model decisions on synthetic health scenarios a
     const messages:any[]=[{role:'system',content:system},{role:'user',content:host.runtime.store.triggers.get(ticket.origin.triggerId)!.text+
       '\nThis is an isolated synthetic acceptance scenario; tools and read data are authoritative. Execute the useful minimum review through the registered tools and finish it durably; do not send personal chat or invent observations. Only the test runtime is connected. The source timezone/current planning time is '+fixture.now+'.'}]
     for(let turn=0;turn<9;turn++) {
-      const payload:any={model,messages,tools,tool_choice:'auto',stream:false,[env.MEMORY_LLM_OUTPUT_TOKEN_PARAMETER??'max_tokens']:3000}
-      if(env.MEMORY_LLM_OMIT_TEMPERATURE!=='true')payload.temperature=0.2
-      if(env.MEMORY_LLM_EXTRA_BODY)Object.assign(payload,JSON.parse(env.MEMORY_LLM_EXTRA_BODY))
-      const response=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(60000)})
       result.requests++
-      if(!response.ok)throw new Error('model_http_'+response.status)
-      const data:any=await response.json(),message=data.choices?.[0]?.message
-      result.usage.push(data.usage??{})
-      if(!message)throw new Error('model_missing_message')
+      const {message,usage}=await provider.infer(messages,tools)
+      result.usage.push(usage??{})
       messages.push({role:'assistant',content:message.content??null,...(message.tool_calls?{tool_calls:message.tool_calls}:{})})
       if(!message.tool_calls?.length){result.finalText=message.content;break}
       for(const call of message.tool_calls) {

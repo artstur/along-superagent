@@ -58,6 +58,12 @@ try {
   const memoryId = active[0].id
   await service.close(); store.close()
   store = new AlongStore(path); backend = new HyMemoryBackend(config); service = new MemoryService(store, backend)
+  const coldWorker = await measured('reopenWorkerRecall', () =>
+    service.search({ userId, goalId: otherGoal, ticketId: 'synthetic_next_session' }, '运动时间偏好'))
+  assert.equal(coldWorker.memories[0]?.id, memoryId)
+  assert.ok(coldWorker.memories[0]?.evidence_id)
+  proof.coldWorkerDegraded = coldWorker.degraded
+  proof.assertions.push('cold-worker-uses-current-scoped-evidence-while-index-starts')
   const reopened = await measured('reopenRecall', () => service.search({ userId }, '运动时间偏好'))
   assert.equal(reopened.memories[0]?.id, memoryId)
   proof.assertions.push('sdk-and-governance-reopen')

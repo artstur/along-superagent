@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
-import { MemoryService } from '../src/along/memory/service.ts'
+import { MemoryService, isCurrentMemoryEvidence } from '../src/along/memory/service.ts'
 import { memoryTools } from '../src/along/memory/tools.ts'
 import type { ExtractionInput, ExtractionResult, MemoryBackend, MemoryCandidate } from '../src/along/memory/model.ts'
 import { MemoryBackendError } from '../src/along/memory/model.ts'
@@ -686,4 +686,88 @@ describe('user-facing memory document', () => {
     expect(recalled.degraded).toBe(false)
     expect(recalled.memories.map(item=>item.content)).toEqual([newer.text,extra.text])
   })
+})
+
+it('checks a temporary exception against the original local week, invalidates outstanding evidence and restores the standing preference',async()=>{
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+    vi.setSystemTime(new Date('2026-12-04T05:00:00.000Z'))
+    const standing=message('以后散步尽量安排在晚饭前')
+    response=()=>({backendIds:['sdk-node'],candidates:[candidate(standing.id,standing.text,{topic:'散步时段'})]})
+    await service.runBatch(USER)
+    const scope={userId:USER,goalId:SECOND,ticketId:'existing_ticket'}
+    const old=(await service.search(scope,'散步')).memories[0]!
+    const used=service.verifyEvidence(scope,scope.ticketId,[old.evidence_id!])!
+    expect(isCurrentMemoryEvidence(store,scope,used)).toBe(true)
+    const input=store.appendMessage({userId:USER,eventId:'trip',role:'user',direction:'inbound',timezone:'Asia/Shanghai',text:'这周出差，散步改到午休后'})
+    store.linkMessageToGoals(input.id,[GOAL],'direct')
+    response=()=>({backendIds:['exception'],candidates:[candidate(input.id,input.text,{topic:'散步时段',category:'temporary',backendIds:['exception']})]})
+    await service.runBatch(USER)
+    expect(store.memory.memories(USER).find(x=>x.id===old.id)?.status).toBe('active')
+    expect(service.verifyEvidence(scope,scope.ticketId,[old.evidence_id!])).toBeUndefined()
+    expect(isCurrentMemoryEvidence(store,scope,used)).toBe(false)
+    const current=(await service.search(scope,'散步')).memories
+    expect(current).toMatchObject([{category:'temporary',expiresAt:'2026-12-06T16:00:00.000Z',content:input.text,evidence_id:expect.stringMatching(/^me_/)}])
+    expect(store.memoryDocument.read(USER).sections.flatMap(x=>x.paragraphs)).not.toContain(input.text)
+    const temporaryUsed=service.verifyEvidence(scope,scope.ticketId,[current[0]!.evidence_id!])!
+    vi.setSystemTime(new Date('2026-12-06T16:00:00.000Z'))
+    expect(isCurrentMemoryEvidence(store,scope,temporaryUsed)).toBe(false)
+    expect(service.verifyEvidence(scope,scope.ticketId,[current[0]!.evidence_id!])).toBeUndefined()
+    expect((await service.search(scope,'散步')).memories).toMatchObject([{id:old.id,content:standing.text}])
+  } finally {vi.useRealTimers()}
+})
+
+it('applies an explicitly goal-specific override only to its bound goal; an undated exception cannot replace a durable fact',async()=>{
+  const base=message('平时请在下午散步')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(base.id,base.text,{topic:'散步时段'})]})
+  await service.runBatch(USER)
+  const special=store.appendMessage({userId:USER,eventId:'scoped_trip',role:'user',direction:'inbound',timezone:'Asia/Shanghai',text:'本周这个目标的散步改到午休后。'})
+  store.linkMessageToGoals(special.id,[GOAL],'direct')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(special.id,special.text,{topic:'散步时段',category:'temporary',goalId:GOAL})]})
+  await service.runBatch(USER)
+  expect(store.memory.effective(USER,GOAL).map(x=>x.content)).toEqual([special.text])
+  expect(store.memory.effective(USER,SECOND).map(x=>x.content)).toEqual([base.text])
+  const one=message('这次散步晚一点',SECOND)
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(one.id,one.text,{topic:'散步时段',category:'temporary',goalId:SECOND,expiresAt:'2099-01-01T00:00:00Z'})]})
+  await service.runBatch(USER)
+  expect(store.memory.effective(USER,SECOND).map(x=>x.content)).toEqual([base.text])
+})
+
+it('filters offline recall and clarification by topic before pagination, and never gives a historical record actionable evidence',async()=>{
+  const hike=message('徒步请选轻松路线'),meal=message('每周喜欢烤面包')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(hike.id,hike.text,{topic:'徒步路线'}),candidate(meal.id,meal.text,{topic:'烘焙偏好'})]})
+  await service.runBatch(USER)
+  const old=effective().find(x=>x.topic==='烘焙偏好')!
+  const shared=await service.search({userId:USER},'徒步路线')
+  expect(shared).toMatchObject({degraded:false,memories:[{content:hike.text}]})
+  const conflict=message('烘焙时想换成可颂')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(conflict.id,conflict.text,{topic:old.topic,conflictsWith:[old.id]})]});await service.runBatch(USER)
+  vi.mocked(backend.search).mockRejectedValue(new Error('backend offline'))
+  const scope={userId:USER,ticketId:'hiking'}
+  const trail=await service.search(scope,'徒步路线',1)
+  expect(trail).toMatchObject({degraded:true,needsClarification:false,history:[],memories:[{content:hike.text,evidence_id:expect.any(String)}]})
+  const food=await service.search(scope,'烘焙')
+  expect(food.memories).toEqual([]);expect(food.needsClarification).toBe(true)
+  expect(food.history).toHaveLength(2);expect(food.history.every(x=>!('evidence_id' in x))).toBe(true)
+})
+
+it('persists the last ordinary recall across restart, requires a fresh read after withdrawal and releases a finished ticket',async()=>{
+  const scope={userId:USER,goalId:GOAL,ticketId:'resumable'}
+  message('以后散步尽量安排在午休');await service.runBatch(USER)
+  const memory=service.context(scope,[],{query:'散步'}).memories[0]!
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(false)
+  service.forget(scope,memory.id)
+  await service.close();store.close();store=new AlongStore(path);service=new MemoryService(store,backend)
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(true)
+  expect(service.needsMemoryRefresh({...scope,goalId:SECOND},scope.ticketId)).toBe(false)
+  expect(service.needsMemoryRefresh(scope,'other_ticket')).toBe(false)
+  expect(service.context(scope,[],{query:'散步'}).memories).toEqual([])
+  expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(false)
+  const second=message('我长期喜欢轻松徒步')
+  response=()=>({backendIds:['sdk-node'],candidates:[candidate(second.id,second.text)]})
+  await service.runBatch(USER)
+  await service.search(scope,'徒步')
+  expect(store.memory.trackedTickets()).toContain(scope.ticketId)
+  service.releaseMemoryReads(scope.ticketId)
+  expect(store.memory.trackedTickets()).toEqual([])
 })

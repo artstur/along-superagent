@@ -34,6 +34,7 @@ import { TaskIssueStore } from './task-issue.ts'
 import { GoalEventLinks } from './goal-event-link.ts'
 import { healthProgressInvalidated, sameProgressText, type GoalProgress, type GoalProgressEvidence } from './goal-progress.ts'
 import { SuggestionStore } from './task-suggestion.ts'
+import { ScheduleCoordination } from './schedule-coordination.ts'
 import { matchingWalks } from './walking-evidence.ts'
 import { TaskOccurrenceStore, type ManualOccurrence } from './task-occurrence.ts'
 import { TaskTriggerStore, type TaskTriggerView } from './task-trigger.ts'
@@ -224,6 +225,7 @@ export class AlongStore {
   readonly research: ResearchStore
   readonly issues:TaskIssueStore
   readonly links:GoalEventLinks
+  readonly coordination:ScheduleCoordination
   readonly suggestions:SuggestionStore
   readonly occurrences: TaskOccurrenceStore
   readonly triggers: TaskTriggerStore
@@ -250,7 +252,8 @@ export class AlongStore {
       this.research = new ResearchStore(this.db)
       this.issues=new TaskIssueStore(this.db)
       this.links=new GoalEventLinks(this.db)
-      this.suggestions=new SuggestionStore(this.db)
+      this.coordination=new ScheduleCoordination(this,this.db)
+      this.suggestions=new SuggestionStore(this.db,this.coordination)
       this.occurrences = new TaskOccurrenceStore(this.db)
       this.triggers = new TaskTriggerStore(this.db)
       this.calculations = new CalculationStore(this.db)
@@ -806,6 +809,7 @@ export class AlongStore {
             ...(row.id?{occurrence_id:row.id}:{}),...(row.legacy_event_id?{legacy_completion_event_id:row.legacy_event_id}:{})}})
       }
       this.links.reconcile(this,userId)
+      this.coordination.reconcile(userId,now)
     })
   }
 

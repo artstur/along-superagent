@@ -148,7 +148,7 @@ export function supportsWeeklyActivity(message:string,quote:string,action:string
   return !days.length || days.every(value=>value===day)
 }
 
-function number(text:string):number {
+export function scheduleNumber(text:string):number {
   if (/^\d+$/.test(text)) return Number(text)
   const n=(s:string)=>'零一二三四五六七八九'.indexOf(s.replace('两','二'))
   const [a,b]=text.split('十')
@@ -170,10 +170,10 @@ function clockInQuote(quote:string,time:string,zone:string,action:string,agentEx
   if (clocks.length!==1 || !agentExecution&&(quote.match(/提醒|叫我|通知|闹钟|remind|alert|notif/gi)??[]).length!==1) return false
   for (const r of quote.matchAll(/(?:^|[^\d])(\d{1,2})[:：](\d{2})(?!\d)/g)) if (Number(r[1])===h && Number(r[2])===m && directlyReminds(r)) return true
   for (const r of quote.matchAll(/(凌晨|早上|上午|中午|下午|傍晚|晚上|晚间|晚)?\s*([零一二两三四五六七八九十\d]+)[点时](?:([零一二两三四五六七八九十\d]+)分|(半))?/g)) {
-    let hour=number(r[2]!)
+    let hour=scheduleNumber(r[2]!)
     if (/下午|傍晚|晚|中午/.test(r[1]??'') && hour<12) hour+=12
     if (r[1]==='凌晨' && hour===12) hour=0
-    if (hour===h && (r[4]?30:r[3]?number(r[3]):0)===m && directlyReminds(r)) return true
+    if (hour===h && (r[4]?30:r[3]?scheduleNumber(r[3]):0)===m && directlyReminds(r)) return true
   }
   return false
 }
