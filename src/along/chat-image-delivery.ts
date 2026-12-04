@@ -21,7 +21,8 @@ import type { AlongStore } from './store.ts'
 
 /** Terminal reasons an image never reaches a model; each is recorded on the original message. */
 export type ChatImageDeliveryFailure =
-  | 'attachment_unavailable' | 'attachment_service_missing' | 'model_image_unsupported' | 'attachment_rejected'
+  | 'attachment_unavailable' | 'attachment_service_missing' | 'model_route_unresolved'
+  | 'model_image_unsupported' | 'attachment_rejected'
 
 /** A terminal image delivery failure carrying only its stable code; the Worker must not retry it. */
 export class ChatImageDeliveryError extends Error {
@@ -56,14 +57,17 @@ export async function resolveChatImage(store: AlongStore, agent: Agent, trigger:
   if (staged === undefined) return fail('attachment_unavailable')
   const attachments = agent.ctx.get('attachments')
   if (!attachments) return fail('attachment_service_missing')
-  const route = agent.session.requestHeader()?.config
-  const provider = route?.provider ?? agent.options.provider
-  const model = route?.model ?? agent.options.model
+  // The gate must read the very selection the next step will infer with, not an earlier approximation of it.
+  // `agent.model.current()` is that source: a recorded choice wins over the last request header, which in turn
+  // wins over the Agent's live options. Reading the header first made a brand-new Worker — no header yet — fall
+  // back to the global default and refuse an image its own role model accepts, before inference ever ran.
+  const selection = agent.model.current()
   const llm = agent.ctx.get('llm')
-  if (!llm || !provider || !model) return fail('attachment_service_missing')
+  if (!llm) return fail('attachment_service_missing')
+  if (!selection) return fail('model_route_unresolved')
   signal.throwIfAborted()
   let info
-  try { info = await llm.resolveModelInfo(provider, model, signal) } catch { return fail('model_image_unsupported') }
+  try { info = await llm.resolveModelInfo(selection.provider, selection.model, signal) } catch { return fail('model_image_unsupported') }
   if (!info.inputModalities?.includes('image')) return fail('model_image_unsupported')
   signal.throwIfAborted()
   try {
