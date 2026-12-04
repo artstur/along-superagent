@@ -24,6 +24,7 @@ import { HEALTH_RULE, healthRuleMandate } from './task-health-rule.ts'
 import { supportsWalkingEvidence } from './walking-evidence.ts'
 import { ARRANGEMENT, recurringOccurrence, weeklyActivity } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
+import { isCurrentMemoryEvidence } from './memory/service.ts'
 import { z } from 'zod'
 import { healthSnapshotSuperseded, healthFactTypes } from './health-facts.ts'
 import { healthLocalDate, healthTimezone } from './health-daily.ts'
@@ -316,6 +317,22 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
 
   if (!store.isWorkspaceWorkCurrent(scope.userId, scope.triggerEventId, scope.allowedGoalId))
     return refuse('conflicted', 'conflicted_input')
+  // A fact can be true today and expire before a proposed clock. Task-bound evidence also belongs to its original task.
+  if(scope.memoryEvidence?.length)for(const op of input.ops){
+    const plan=op.op==='task.create'?op:op.op==='task.update'?op.fields:undefined
+    if(scope.memoryEvidence.some(e=>e.taskWindow && (!('task_id' in op) || op.task_id!==e.taskWindow.taskId || plan?.scheduled_at===null)))
+      return refuse('invalid','memory_evidence_unavailable')
+    const times=new Set([plan?.scheduled_at,plan?.arrangement?.scheduled_at,plan?.arrangement?.action_at])
+    if(op.op==='task.update' && (plan?.scheduled_at || plan?.arrangement)){
+      const prior=store.getTask(scope.userId,op.task_id)
+      const ref=op.fields.occurrence_ref
+      const slot=ref?store.occurrences.byId(scope.userId,op.task_id,ref.id):prior?.occurrence
+      if(!ref)times.add(prior?.scheduledAt)
+      if(slot){times.add(slot.arrangement.scheduled_at);times.add(slot.arrangement.action_at)}
+    }
+    for(const time of times)if(time&&!isCurrentMemoryEvidence(store,{userId:scope.userId,goalId:scope.allowedGoalId},scope.memoryEvidence,time))
+      return refuse('invalid','memory_evidence_unavailable')
+  }
   const health = scope.triggerEventId === undefined ? undefined : store.health.get(scope.triggerEventId)
   if (health && (health.userId !== scope.userId || health.goalId !== scope.allowedGoalId
     || health.inputVersion !== store.inputVersion(health.goalId))) return refuse('conflicted', 'conflicted_input')

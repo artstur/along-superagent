@@ -96,3 +96,21 @@ it('offline errors release the slot immediately; an explicit non-Worker caller r
   expect(Date.now()-start).toBe(13_000)
   expect(search).toHaveBeenCalledTimes(2)
 })
+it('shares the decision deadline and rebuilds a scoped fallback from SQLite while the optional index is cold',async()=>{
+  seed(first,'平时留在午休锻炼')
+  const msg=store.appendMessage({userId:first.userId,eventId:'weekday',text:'更乐意周二进行',role:'user',direction:'inbound'})
+  const scoped=store.memory.save(first.userId,{quote:msg.text,topic:'时间窗口',goalId:first.goalId,category:'preference',
+    assertion:'explicit',sourceMessageIds:[msg.id],backendIds:[],replaces:[],conflictsWith:[]},msg.seq,[],'active')
+  const foreign=seed(second,'严禁清早占用时间')
+  const late=deferred<string[]>(),search=vi.fn(()=>late.promise)
+  backend(search)
+  const query='活动如何排',a=service.decisionHints(first,query),b=service.decisionHints(first,query)
+  await vi.advanceTimersByTimeAsync(INTERACTIVE_RECALL_WAIT_MS)
+  for (const hints of await Promise.all([a,b])) {
+    const result=service.context(first,[],{query,hints})
+    expect(result.recall?.degraded).toBe(true)
+    expect(result.memories.map(row=>row.id)).toEqual([scoped.id])
+  }
+  expect(search).toHaveBeenCalledTimes(1)
+  late.resolve(foreign.backendIds)
+})

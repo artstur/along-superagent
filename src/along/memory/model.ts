@@ -27,6 +27,7 @@ export interface UsedMemoryEvidence {
   kind: 'statement' | 'feedback' | 'observation'
   sourceIds: string[]
   fingerprint: string
+  taskWindow?:{taskId:string;scheduledAt:string}
 }
 export interface MemoryOperation {
   id: string; userId: string; sourceIds: string[]; status: 'pending' | 'done'; attempts: number
