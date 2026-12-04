@@ -273,7 +273,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         return {goals:[{goal_id:goal.id,status:goal.status}],...store.coordination.read(userId,goalId),
           named_sources:store.links.namedSources(store,userId,goalId,triggerEventId),next_cursor:null}
       }}),
-    alongTool({name:'along_feedback_alternative',description:'Offer a feasible substitute for ONE pending human activity at its original time after the current direct user input or task feedback explicitly reports that this occasion is infeasible. Read its occurrence and constraints. The user decides. Stay quiet when a cause is unresolved without a feasible alternative, they declined or completed, said to leave it, or simply did not respond. Never infer a lasting preference.',
+    alongTool({name:'along_feedback_alternative',description:'Offer a feasible substitute for ONE pending human activity at its original time after the current direct user input or task feedback explicitly reports that this occasion is infeasible. Read its occurrence and constraints. The user decides. Read input_version from the goal or task list. A stale result saved no proposal; reread the bound context and retry only if still appropriate. Only suggestion_pending:true confirms an offered choice. Stay quiet when a cause is unresolved without a feasible alternative, they declined or completed, said to leave it, or simply did not respond. Never infer a lasting preference.',
       schema:FEEDBACK_ALTERNATIVE.extend({memory_evidence:MEMORY_EVIDENCE}).strict(),execute:async args=>store.atomic(()=>{
         const bound=scope()
         if (!bound.allowedGoalId || !bound.triggerEventId) return {status:'quiet'}
@@ -398,7 +398,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
       execute: async args => {
         const bound = scope()
         const page = store.listTasks(bound.userId, { goalId: bound.allowedGoalId, status: args.status,history:args.history }, { limit: 100,cursor:args.cursor })
-        return { tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
+        return { ...(bound.allowedGoalId?{input_version:store.inputVersion(bound.allowedGoalId)}:{}),tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
       },
     }),
     alongTool({

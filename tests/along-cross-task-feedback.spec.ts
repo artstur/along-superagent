@@ -293,9 +293,14 @@ it('admits an authenticated activity note into a restricted Worker, records the 
     const worker='worker-'+ticket()!.id
     await vi.waitFor(()=>expect(h.tools.has(worker)).toBe(true),{timeout:5000})
     expect([...h.tools.get(worker)!.keys()].sort()).toEqual(['along_conversation_read','along_feedback_alternative','along_goal_read','along_memory_search','along_task_list','orchestrator_report'].sort())
-    const out=await h.runTool(worker,'along_feedback_alternative',{task_id:taskId,occurrence_id:occurrence.id,revision:occurrence.revision,
-      input_version:db.inputVersion(goalId),title:'在室内散步',detail:'在原定时段改走室内通道'})
-    expect(out).toMatchObject({status:'suggested'})
+    const advice={task_id:taskId,occurrence_id:occurrence.id,revision:occurrence.revision,title:'在室内散步',detail:'在原定时段改走室内通道'}
+    const stale=await h.runTool(worker,'along_feedback_alternative',{...advice,input_version:db.inputVersion(goalId)+1})
+    expect(stale).toMatchObject({status:'stale',reason:'input_version_changed',suggestion_pending:false})
+    expect(db.goalDetail(userId,goalId).suggestions).toEqual([])
+    const snapshot=await h.runTool(worker,'along_task_list',{})
+    expect(snapshot).toMatchObject({input_version:db.inputVersion(goalId),tasks:[{occurrence:{id:occurrence.id,revision:occurrence.revision}}]})
+    const out=await h.runTool(worker,'along_feedback_alternative',{...advice,input_version:snapshot.input_version})
+    expect(out).toMatchObject({status:'suggested',suggestion_pending:true})
     expect(await h.runTool(worker,'orchestrator_report',{state:'ready',summary:'本期备选已保存'})).toMatchObject({notification:'internal_only'})
     expect(submit('current_weather')).toMatchObject({status:'duplicate'})
     expect(submit('second_note')).toMatchObject({status:'accepted'})
