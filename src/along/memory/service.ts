@@ -27,6 +27,33 @@ const fingerprint = (item: MemoryEntry) => digest(item.kind === 'feedback'
   : item)
 
 const shortWindow=/(?:今天|今日|本周|这周|这个星期|本星期|\btoday\b|\bthis week\b)/iu
+// A bare dislike is a candidate. An explicit ongoing instruction about future scheduling has different authority.
+const negativePreference=/(?:不(?:太|大|怎么|再|那么)?(?:喜欢|喜爱|偏好|爱好)|没(?:有)?(?:那么)?喜欢|\b(?:do not|don['’]t|never)\s+(?:really\s+)?(?:like|enjoy|prefer)\b|\bdislike\b)/iu
+const futureLimit=/(?:以后|今后|从今|长期|每次|from now on|going forward).{0,80}(?:绝不|不要|别|不(?:能|得|再)|避免|never|do not|don['’]t).{0,20}(?:安排|排在|排到|提醒|推荐|通知|发送|加入|添加|schedule|remind|recommend|send|include)/iu
+const negation=/不|没|别|避免|禁止|\b(?:not|never|don['’]t|avoid)\b/iu
+function sourceAssertion(candidate:MemoryCandidate,sources:MemorySource[]):MemoryCandidate['assertion']|undefined {
+  const quote=candidate.quote.trim()
+  let bare=false,direct=false
+  for(const {text} of sources){
+    // Inspect the whole original clause so a substring cannot turn “不喜欢” into “喜欢”.
+    for(let offset=text.indexOf(quote);offset>=0;offset=text.indexOf(quote,offset+quote.length)){
+      const prefix=text.slice(0,offset).split(/[。！？!?；;，,\n]/u).at(-1)??''
+      const suffix=/[。.!！]$/u.test(quote)?'':text.slice(offset+quote.length).split(/[。！？!?；;，,\n]/u)[0]??''
+      const clause=prefix+quote+suffix
+      if(futureLimit.test(clause) && !negation.test(quote))return
+      if(negativePreference.test(clause)){
+        if(!negativePreference.test(quote))return
+        bare=true
+      }
+      if(!prefix.trim() && !suffix.replace(/[。.!！]/gu,'').trim() && futureLimit.test(quote) &&
+        !/[“”「」"？?]|假设|如果|比如|例如|他说|她说|据说|\b(?:suppose|example|if)\b/iu.test(text))direct=true
+    }
+  }
+  if(bare&&!direct&&candidate.assertion==='explicit')return 'negated'
+  if(futureLimit.test(quote)&&!direct&&candidate.assertion==='explicit')return 'negated'
+  if(direct&&candidate.assertion==='negated')return 'explicit'
+  return candidate.assertion
+}
 function temporaryExpiry(quote:string, source:MemorySource):string|undefined {
   if (!source.timezone || !source.receivedAt || !shortWindow.test(quote)) return
   // A qualified part of a day or an additional relative limit cannot be widened to the whole week.
@@ -64,6 +91,10 @@ export function isCurrentMemoryEvidence(store:AlongStore,scope:Scope,used:UsedMe
   const statements=store.memory.effective(scope.userId,scope.goalId).map(statement)
   const derived=scope.goalId && used.some(item=>item.kind!=='statement') ? derivedMemories(store,scope.userId,scope.goalId,Date.now()) : []
   const current=new Map<string,MemoryEntry>([...statements,...derived].map(row=>[row.id,row]))
+  const time=proposedAt ? Date.parse(proposedAt) : undefined
+  if(time!==undefined && !Number.isFinite(time))return false
+  const proposed=time!==undefined && used.some(item=>item.kind==='statement'&&!item.taskWindow)
+    ? new Map(store.memory.effective(scope.userId,scope.goalId,Math.max(Date.now(),time)).map(row=>[row.id,statement(row)])) : undefined
   const windows=new Map<string,ReturnType<typeof windowEvidence>>()
   const at=(item:UsedMemoryEvidence,window:TaskWindow,time?:string)=>{
     const key=JSON.stringify([window,time])
@@ -71,7 +102,7 @@ export function isCurrentMemoryEvidence(store:AlongStore,scope:Scope,used:UsedMe
     return evidenceMatches(windows.get(key)!.get(item.id),item)
   }
   return used.every(item=>{
-    if(!item.taskWindow)return evidenceMatches(current.get(item.id),item)
+    if(!item.taskWindow)return evidenceMatches(current.get(item.id),item) && (item.kind!=='statement' || !proposed || evidenceMatches(proposed.get(item.id),item))
     return at(item,item.taskWindow) && (!proposedAt || at(item,item.taskWindow,proposedAt))
   })
 }
@@ -231,6 +262,9 @@ export class MemoryService {
     // Return the user's actual words as content: an LLM cannot smuggle invented facts into an otherwise valid quote.
     const matching = verified.filter(source => source.text.includes(candidate.quote))
     if (!matching.length) return false
+    const assertion=sourceAssertion(candidate,matching)
+    if(!assertion)return false
+    if(assertion!==candidate.assertion)candidate={...candidate,assertion}
     if (candidate.assertion === 'explicit' && /[?？]\s*$/.test(candidate.quote)) return false
     if (verified.some(source => source.feedbackGoalId !== undefined && source.feedbackGoalId !== candidate.goalId)) return false
     if (candidate.goalId !== undefined && !verified.every(source => source.goalIds.includes(candidate.goalId!))) return false
