@@ -150,6 +150,22 @@ function direct(event:string,goalId:string,text:string) {
     occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.user_message',text}},identity).status).toBe('accepted')
 }
 const comboRule='通勤听满二十分钟的课程也计入当天学习'
+it('adds local times to anonymous windows only for the current direct goal chat with a trusted timezone',()=>{
+  const other=activity(peer,15,17),point=activity(peer,19)
+  direct('timing',goal,'明天有哪些已经占用的时间？')
+  const overview=store.coordination.read(user,goal,'timing')
+  expect(overview).toMatchObject({timezone:'Asia/Shanghai',busy:[
+    {start:at(15),end:at(17),local_start:expect.stringContaining('2026-12-04 23:00'),local_end:expect.stringContaining('2026-12-05 01:00')},
+    {start:at(19),local_start:expect.stringContaining('2026-12-05 03:00')}]})
+  expect(overview.busy[1]).not.toHaveProperty('local_end')
+  for(const word of [peer,other.taskId,point.taskId,'私密'])expect(JSON.stringify(overview)).not.toContain(word)
+  direct('new_direct',goal,'换一个问题')
+  for(const eventId of [undefined,'timing','new_other_goal']) {
+    const fallback=store.coordination.read(user,goal,eventId)
+    expect(fallback).not.toHaveProperty('timezone')
+    expect(fallback.busy).toEqual([{start:at(15),end:at(17)},{start:at(19)}])
+  }
+})
 const comboActivity='今天地铁上有三十分钟可以听课'
 it('explains how a real activity can satisfy the goal without writing a completion or moving either task',()=>{
   const target=activity(goal,10,11),other=activity(peer,10,12)

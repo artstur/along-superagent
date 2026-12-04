@@ -52,6 +52,8 @@ it('actual Along Worker decoration selects only its business contract and regist
  expect(h.section.complete).toBe(true)
  expect(text).toContain('ALONG_OVERRIDE_SENTINEL')
  expect(text).toContain('Use Simplified Chinese for every direct reply or clarification sent via along_chat_reply, including the first reply')
+ expect(text).toContain('Persist direct answers via along_chat_reply before ending (status replied)')
+ expect(text).toContain('Background work stays out of chat')
  for(const forbidden of ['REPOSITORY_SCOPE_SENTINEL','REPOSITORY_DELIVERY_SENTINEL','REPOSITORY_ROLE_SENTINEL','REPOSITORY_CUSTOM_SKILL','SHADOW_BUILTIN','Use gh for ALL','DSH_SUPERAGENT_DIR'])expect(text).not.toContain(forbidden)
  expect(h.host.environment).not.toHaveBeenCalled()
  for(const skill of alongSkills){

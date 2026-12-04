@@ -24,6 +24,7 @@ import { HEALTH_RULE, healthRuleMandate } from './task-health-rule.ts'
 import { supportsWalkingEvidence } from './walking-evidence.ts'
 import { ARRANGEMENT, recurringOccurrence, weeklyActivity } from './task-occurrence.ts'
 import { isResearchTaskContent } from './recommendation.ts'
+import { isCurrentMemoryEvidence } from './memory/service.ts'
 import { z } from 'zod'
 import { healthSnapshotSuperseded, healthFactTypes } from './health-facts.ts'
 import { healthLocalDate, healthTimezone } from './health-daily.ts'
@@ -316,6 +317,14 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
 
   if (!store.isWorkspaceWorkCurrent(scope.userId, scope.triggerEventId, scope.allowedGoalId))
     return refuse('conflicted', 'conflicted_input')
+  // Future evidence belongs to one task; moving it must recheck the same fact at the proposed time.
+  for(const evidence of scope.memoryEvidence??[]){
+    const window=evidence.taskWindow
+    if(window && input.ops.some(op=>!('task_id' in op) || op.task_id!==window.taskId ||
+      op.op==='task.update' && op.fields.scheduled_at!==undefined && (!op.fields.scheduled_at ||
+        !isCurrentMemoryEvidence(store,{userId:scope.userId,goalId:scope.allowedGoalId},[evidence],op.fields.scheduled_at))))
+      return refuse('invalid','memory_evidence_unavailable')
+  }
   const health = scope.triggerEventId === undefined ? undefined : store.health.get(scope.triggerEventId)
   if (health && (health.userId !== scope.userId || health.goalId !== scope.allowedGoalId
     || health.inputVersion !== store.inputVersion(health.goalId))) return refuse('conflicted', 'conflicted_input')
