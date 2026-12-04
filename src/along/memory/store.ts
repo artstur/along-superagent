@@ -77,8 +77,18 @@ export class MemoryStore {
   }
   trackedTickets():string[] { return this.rows('SELECT DISTINCT ticket_id FROM memory_ticket_read').map(r=>String(r.ticket_id)) }
   releaseTicket(ticketId:string):void { this.run('DELETE FROM memory_ticket_read WHERE ticket_id=?',ticketId) }
+  /** Cheap negative lookup. A positive result still requires the full governed source checks before SDK access. */
+  hasIndexedCandidate(userId:string,goalId?:string):boolean {
+    return !!this.rows(`SELECT 1 FROM memory m JOIN memory_detail d ON d.memory_id=m.id
+      WHERE m.user_id=? AND m.status='active' AND (d.goal_id IS NULL OR d.goal_id=?) AND json_array_length(d.backend_ids)>0 LIMIT 1`,
+      userId,goalId??null).length
+  }
   /** Rechecks all filters at read time, including after a slow SDK search returns. */
   effective(userId: string, goalId?: string, now = Date.now()): GovernedMemory[] {
+    return this.recallView(userId,goalId,now).active
+  }
+  /** A standing statement can locate its current exception by topic. Only active rows may leave the service. */
+  recallView(userId:string,goalId?:string,now=Date.now()) {
     if (goalId !== undefined) this.assertGoal(userId, goalId)
     const eligible=this.currentRows(userId,now,{goalId})
     const overrides=new Map<string,GovernedMemory>()
@@ -87,7 +97,8 @@ export class MemoryStore {
       if (!prior || row.goalId!==undefined && prior.goalId===undefined ||
           row.goalId===prior.goalId && row.sourceSeq>prior.sourceSeq) overrides.set(row.topic,row)
     }
-    return eligible.filter(row=>!overrides.has(row.topic) || overrides.get(row.topic)?.id===row.id)
+    const active=eligible.filter(row=>!overrides.has(row.topic) || overrides.get(row.topic)?.id===row.id)
+    return {eligible,active,overrides}
   }
   /** Same effective statement filters as planning, across the user's currently active goals. */
   documentFacts(userId: string, now: number) {
