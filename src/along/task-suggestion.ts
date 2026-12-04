@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { ARRANGEMENT } from './task-occurrence.ts'
+import { shiftedActivity, type ScheduleCoordination, type ScheduleProposal } from './schedule-coordination.ts'
 import type { AlongStore } from './store.ts'
 import type { Recommendation } from './recommendation.ts'
 
@@ -36,7 +37,7 @@ export function routeInstruction(text:string,quote:string) {
 }
 /** Version verified options and commit a scoped user decision with its occurrence effect. */
 export class SuggestionStore {
-  constructor(private readonly db:DatabaseSync) {}
+  constructor(private readonly db:DatabaseSync,private readonly coordination:ScheduleCoordination) {}
   grant(task:string,scope:string,event:string,quote:string,delegated:boolean) {
     this.db.prepare(`INSERT INTO task_route_mandate VALUES(?,?,?,?,?) ON CONFLICT(task_id,scope) DO UPDATE SET
       event_id=excluded.event_id,quote=excluded.quote,delegated=excluded.delegated`).run(task,scope,event,quote,Number(delegated))
@@ -96,10 +97,14 @@ export class SuggestionStore {
       AND (json_extract(s.proposal,'$.kind')='create' OR EXISTS (
         SELECT 1 FROM task_occurrence o JOIN user_task a ON a.id=o.task_id WHERE a.user_id=s.user_id AND a.goal_id=s.goal_id AND a.status='open'
         AND o.id=json_extract(s.proposal,'$.occurrence_id') AND o.revision=json_extract(s.proposal,'$.revision') AND o.result='pending'))`)
-      .all(user,goal,now).map(row=>{
-        const target=JSON.parse(String(row.proposal)) as Proposal
+      .all(user,goal,now).filter(row=>{
+        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
+        return target.kind!=='reschedule'||Boolean(this.coordination.current(user,goal,target,now))
+      }).map(row=>{
+        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
         return {id:String(row.id),version:Number(row.version),sourceTaskId:String(row.task_id),expiresAt:String(row.expires_at),
-          ...(target.kind==='route'?{occurrenceId:target.occurrence_id}:{title:target.arrangement.title,detail:target.arrangement.detail,scheduledAt:target.arrangement.scheduled_at,timezone:target.timezone}),options:JSON.parse(String(row.options)) as Option[]}
+          ...(target.kind==='reschedule'?{kind:'reschedule' as const}:{}),
+          ...(target.kind!=='create'?{occurrenceId:target.occurrence_id}:{title:target.arrangement.title,detail:target.arrangement.detail,scheduledAt:target.arrangement.scheduled_at,timezone:target.timezone}),options:JSON.parse(String(row.options)) as Option[]}
       })
   }
   decide(store:AlongStore,user:string,goal:string,sourceTask:string,key:string,version:number,decision:'accepted'|'ignored',
@@ -109,11 +114,19 @@ export class SuggestionStore {
     if(!row || row.version!==version || store.getGoal(user,goal)?.status!=='active' || store.getTask(user,sourceTask)?.status==='cancelled') return 'suggestion_changed'
     if(row.state===decision && (row.option_id??undefined)===optionId) return 'duplicate'
     if(row.state!=='pending' || Date.parse(String(row.expires_at))<=Date.parse(now)) return 'suggestion_expired_or_replaced'
-    const target=JSON.parse(String(row.proposal)) as Proposal
+    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
     const option=(JSON.parse(String(row.options)) as Option[]).find(o=>o.id===optionId)
     if(decision==='accepted' && !option) return 'invalid_suggestion_option'
     let taskId:string|undefined,occurrenceId:string|undefined,effect:Record<string,unknown>|undefined
-    if(target.kind==='route') {
+    if (target.kind==='reschedule') {
+      const item=this.coordination.current(user,goal,target,now)?.item
+      if (!item) return 'suggestion_target_changed'
+      if (decision==='accepted') {
+        store.occurrences.reschedule(item,shiftedActivity(item,target.scheduled_at),item.timezone)
+        taskId=item.taskId;occurrenceId=item.id
+        effect={taskId,occurrenceId,revision:item.revision+1,priorArrangement:item.arrangement}
+      }
+    } else if(target.kind==='route') {
       const task=store.getTask(user,target.task_id),item=store.occurrences.byId(user,target.task_id,target.occurrence_id)
       if(task?.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || !item || item.steps || item.sleep || item.health ||
         item.result!=='pending' || item.revision!==target.revision || Date.parse(item.arrangement.confirm_until??'')<=Date.parse(now)) return 'suggestion_target_changed'
@@ -146,7 +159,7 @@ export class SuggestionStore {
   correct(store:AlongStore,user:string,goal:string,key:string,version:number,original:string,event:string,now:string) {
     const row=this.db.prepare('SELECT s.*, (SELECT MAX(n.version) FROM task_suggestion n WHERE n.id=s.id) AS latest FROM task_suggestion s WHERE user_id=? AND goal_id=? AND id=? AND version=?').get(user,goal,key,version)
     if (!row || row.corrected_by || row.decision_event!==original || row.state==='ignored' && (row.latest!==version || String(row.expires_at)<=now) || !['accepted','ignored'].includes(String(row.state))) return false
-    const target=JSON.parse(String(row.proposal)) as Proposal
+    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
     const effect=row.effect && JSON.parse(String(row.effect))
     let restorable=true
     if (effect) {
@@ -156,7 +169,11 @@ export class SuggestionStore {
         (!effect.created || task.currentRevision===effect.taskRevision)
       if (restorable && item) {
         if (effect.created) store.appendTaskRevision({userId:user,taskId:task.id,status:'cancelled',originEventId:event})
-        else {
+        else if (target.kind==='reschedule') {
+          store.occurrences.reschedule(item,ARRANGEMENT.parse(effect.priorArrangement),item.timezone)
+          if (effect.priorArrangement.walking_evidence) store.reconcileWalking(user,{taskId:task.id})
+          target.revision=item.revision+1
+        } else {
           store.occurrences.chooseRoute(item,effect.priorRoute??undefined)
           if (!effect.priorRoute && item.arrangement.walking_evidence) store.reconcileWalking(user,{taskId:task.id})
           if(target.kind==='route') target.revision=item.revision+1

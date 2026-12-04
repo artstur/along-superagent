@@ -431,6 +431,11 @@ export class Runtime extends Service implements SourceHost {
         clearUser: async () => { throw new Error('memory backend unavailable') }, close: async () => {},
       })
     const report = (error: unknown) => { this.ctx.logger.warn('along: %s', String(error)) }
+    // An interrupted terminal event can leave a snapshot. Keep live workers' reads across a host restart.
+    for (const id of alongStore.memory.trackedTickets()) {
+      const ticket=this.store.tickets.get(id)
+      if (!ticket || ticket.ended) memory.releaseMemoryReads(id)
+    }
     const worklink = createWorkLink({ store: alongStore, repo: this.store, report })
     const runrecord = createRunRecord({ store: alongStore, repo: this.store,
       prompts: sessionId => this.store.get(KV.sessions.prompts(sessionId)), report })
@@ -453,6 +458,7 @@ export class Runtime extends Service implements SourceHost {
         // Committed events only (§2.7.2): the orchestrator store's afterCommit drops them on a rollback.
         this.store.afterCommit(() => {
           worklink.onDomainEvent(event); runrecord.onDomainEvent(event)
+          if (event.type==='ticket.ended') memory.releaseMemoryReads(event.data.ticketId)
           if ('ticketId' in event.data) maintenance.record(event.data.ticketId,
             'assignmentId' in event.data ? event.data.assignmentId : undefined)
         })

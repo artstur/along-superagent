@@ -127,16 +127,19 @@ function rehash(packet: PersonalHandoff): PersonalHandoff {
   return packet
 }
 
-describe('personal schema-26 data continuity', () => {
+describe('personal schema-27 data continuity', () => {
   it('preserves every table, original identities, chat classification, cadence, receipts and sequence high water', () => {
     const source = fixture(), target = new AlongStore(join(dir, 'target', 'along.sqlite'))
     try {
       source.setUserNickname({ userId: USER, deviceId: DEVICE }, '当前昵称', 0)
       source.memoryDocument.queue(USER, new Date(NOW))
       source.memory.startBackfill(USER, 0)
+      source.memory.recordTicketRead('pending_read',USER,undefined,0,[{id:'synthetic',kind:'statement',sourceIds:['synthetic_source'],fingerprint:'synthetic_digest'}])
+      expect(()=>source.exportPersonalHandoff(INPUT)).toThrow('handoff_business_not_drained')
+      source.memory.releaseTicket('pending_read')
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(63)
-      expect(packet.manifest.tables.every(table => table.rowCount > 0)).toBe(true)
+      expect(packet.manifest.tables).toHaveLength(64)
+      expect(packet.manifest.tables.every(table => table.name==='memory_ticket_read' ? table.rowCount===0 : table.rowCount>0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
       expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
@@ -318,11 +321,12 @@ describe('personal schema-26 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
-  it.each([18,19,20,21,22,23,24,25])('imports schema %i and verifies its original receipt digest',version=>{
+  it.each([18,19,20,21,22,23,24,25,26])('imports schema %i and verifies its original receipt digest',version=>{
     const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
     try {
       const packet=source.exportPersonalHandoff(INPUT)
-      const excluded = ['memory_backfill','memory_document']
+      const excluded = ['memory_ticket_read']
+      if (version < 26) excluded.push('memory_backfill','memory_document')
       if (version < 25) excluded.push('okx_memory_window')
       if (version < 24) excluded.push('task_health_day')
       if (version < 23) excluded.push('task_sleep_night')
@@ -351,7 +355,7 @@ describe('personal schema-26 data continuity', () => {
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
       expect(header.schemaVersion).toBe(18)
-      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['memory_backfill','memory_document','okx_memory_window','task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['memory_ticket_read','memory_backfill','memory_document','okx_memory_window','task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())

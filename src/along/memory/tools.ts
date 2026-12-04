@@ -5,7 +5,8 @@ import { z } from 'zod'
 import type { MemoryService } from './service.ts'
 
 export interface MemoryScope { userId: string; goalId?: string; ticketId?: string }
-export function memoryTools(service: MemoryService, scopeFor: () => MemoryScope | undefined): Tool[] {
+export function memoryTools(service: MemoryService, scopeFor: () => MemoryScope | undefined,
+  authorizeForget?: (id:string) => boolean): Tool[] {
   const scope = (): MemoryScope => {
     const value = scopeFor()
     if (!value) throw new Error('no host-bound memory scope')
@@ -26,7 +27,11 @@ export function memoryTools(service: MemoryService, scopeFor: () => MemoryScope 
     alongTool({ name: 'along_memory_forget',
       description: 'Immediately withdraw a memory the user has explicitly asked to forget. Use its id from along_memory_list or along_memory_search. Do not infer a forgetting request. SDK cleanup runs later and cannot delay text withdrawal. Never pass user_id or goal_id.',
       schema: z.object({ memory_id: z.string().min(1).max(128) }).strict(),
-      execute: async args => service.forget(scope(), args.memory_id),
+      execute: async args => {
+        const bound = scope()
+        if (authorizeForget && !authorizeForget(args.memory_id)) throw new Error('forget request not found in current user chat')
+        return service.forget(bound, args.memory_id)
+      },
     }),
   ]
 }

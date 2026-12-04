@@ -2,13 +2,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { GOAL_DELETED_PREFIX } from '../schema.ts'
-import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus } from './model.ts'
+import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus, UsedMemoryEvidence } from './model.ts'
 import { validateMemoryRepair } from './repair.ts'
 
 const hash = (value: string): string => createHash('sha256').update(value.normalize('NFKC').trim()).digest('hex')
 type Row = Record<string, SQLInputValue>
 const list = (value: SQLInputValue | undefined): string[] => JSON.parse(String(value)) as string[]
 const stamp = (): string => new Date().toISOString()
+const memoryRows = `SELECT mem.*, d.*, r.content FROM memory mem JOIN memory_detail d ON d.memory_id=mem.id
+  JOIN memory_revision r ON r.memory_id=mem.id AND r.revision=mem.current_revision`
 const deletedSource = `SELECT 1 FROM message_goal_link l JOIN meta d ON d.key='${GOAL_DELETED_PREFIX}'||l.goal_id WHERE l.user_id=m.user_id AND l.message_id=m.id`
 
 // Accepted feedback earns a goal-scoped source while its recorded action is effective.
@@ -43,31 +45,62 @@ export class MemoryStore {
       assertion: String(row.assertion) as GovernedMemory['assertion'] }
   }
   memories(userId: string): GovernedMemory[] {
-    return this.rows(`SELECT m.*, d.*, r.content FROM memory m JOIN memory_detail d ON d.memory_id=m.id
-      JOIN memory_revision r ON r.memory_id=m.id AND r.revision=m.current_revision WHERE m.user_id=? ORDER BY m.created_at,m.id`, userId)
+    return this.rows(`${memoryRows} WHERE mem.user_id=? ORDER BY mem.created_at,mem.id`, userId)
       .map(row => this.memory(row))
   }
+  history(userId:string,goalId:string|undefined,now:number):GovernedMemory[] {
+    return this.rows(`${memoryRows} WHERE mem.user_id=? AND (d.goal_id IS NULL OR d.goal_id=?)
+      AND (mem.status!='active' OR julianday(mem.expires_at)<=julianday(?)) ORDER BY d.source_seq DESC,mem.current_revision DESC`,
+      userId,goalId??null,new Date(now).toISOString()).map(row=>this.memory(row))
+  }
+  recordTicketRead(ticketId:string,userId:string,goalId:string|undefined,version:number,statements:UsedMemoryEvidence[]):void {
+    if (!statements.length) {
+      this.run('DELETE FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')
+      return
+    }
+    this.run(`INSERT INTO memory_ticket_read(ticket_id,user_id,goal_id,workspace_version,statements)
+      SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM work_link WHERE ticket_id=? AND ended_at IS NOT NULL)
+      ON CONFLICT(ticket_id,user_id,goal_id) DO UPDATE SET workspace_version=excluded.workspace_version,statements=excluded.statements
+      WHERE workspace_version!=excluded.workspace_version OR statements!=excluded.statements`,
+      ticketId,userId,goalId??'',version,JSON.stringify(statements),ticketId)
+  }
+  ticketRead(ticketId:string,userId:string,goalId?:string):{version:number;statements:UsedMemoryEvidence[]}|undefined {
+    const row=this.rows('SELECT workspace_version,statements FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')[0]
+    return row ? {version:Number(row.workspace_version),statements:JSON.parse(String(row.statements))} : undefined
+  }
+  trackedTickets():string[] { return this.rows('SELECT DISTINCT ticket_id FROM memory_ticket_read').map(r=>String(r.ticket_id)) }
+  releaseTicket(ticketId:string):void { this.run('DELETE FROM memory_ticket_read WHERE ticket_id=?',ticketId) }
   /** Rechecks all filters at read time, including after a slow SDK search returns. */
   effective(userId: string, goalId?: string, now = Date.now()): GovernedMemory[] {
     if (goalId !== undefined) this.assertGoal(userId, goalId)
-    return this.memories(userId).filter(memory => (memory.goalId === undefined || memory.goalId === goalId)
-      && this.isEffective(userId, memory, now))
+    const eligible=this.currentRows(userId,now,{goalId})
+    const overrides=new Map<string,GovernedMemory>()
+    for (const row of eligible) if (row.category==='temporary') {
+      const prior=overrides.get(row.topic)
+      if (!prior || row.goalId!==undefined && prior.goalId===undefined ||
+          row.goalId===prior.goalId && row.sourceSeq>prior.sourceSeq) overrides.set(row.topic,row)
+    }
+    return eligible.filter(row=>!overrides.has(row.topic) || overrides.get(row.topic)?.id===row.id)
   }
   /** Same effective statement filters as planning, across the user's currently active goals. */
-  documentFacts(userId: string, now: number): GovernedMemory[] {
+  documentFacts(userId: string, now: number) {
     const active = new Set(this.rows(`SELECT id FROM goal WHERE user_id=? AND status='active'
       AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?||goal.id)`, userId, GOAL_DELETED_PREFIX).map(row => String(row.id)))
-    const invalidFeedback = new Set(this.rows(`SELECT m.id FROM message m
-      JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
-      ${feedbackTask}
-      WHERE m.user_id=? AND e.event_type='along.message' AND NOT COALESCE((e.status='accepted' AND ${effectiveFeedback}),0)`,
-      userId).map(row => String(row.id)))
-    return this.memories(userId).filter(item => item.assertion === 'explicit' && this.isEffective(userId, item, now)
-      && (item.goalId === undefined || active.has(item.goalId)) && !item.sourceMessageIds.some(id => invalidFeedback.has(id)))
+    return this.currentRows(userId,now).filter((item):item is GovernedMemory & {category:'fact'|'preference'}=>
+      item.category!=='temporary' && item.assertion==='explicit' && (item.goalId===undefined || active.has(item.goalId)))
   }
-  private isEffective(userId: string, memory: GovernedMemory, now: number): boolean {
-    return memory.status === 'active' && (memory.expiresAt === undefined || Date.parse(memory.expiresAt) > now)
-      && !memory.sourceMessageIds.some(id => this.blocked(userId, id))
+  private currentRows(userId:string,now:number,scope?:{goalId?:string}):GovernedMemory[] {
+    // Check source eligibility in a single statement; the message/suppression lookups use their primary keys.
+    return this.rows(`${memoryRows} WHERE mem.user_id=? AND mem.status='active'
+      ${scope?'AND (d.goal_id IS NULL OR d.goal_id=?)':''}
+      AND (mem.expires_at IS NULL OR julianday(mem.expires_at)>julianday(?))
+      AND NOT EXISTS(SELECT 1 FROM json_each(d.source_ids) src WHERE
+        EXISTS(SELECT 1 FROM memory_blocked_source b WHERE b.user_id=mem.user_id AND b.message_id=src.value)
+        OR EXISTS(SELECT 1 FROM message_audience_audit a WHERE a.user_id=mem.user_id AND a.message_id=src.value)
+        OR EXISTS(SELECT 1 FROM message m JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id
+          ${feedbackTask} WHERE m.user_id=mem.user_id AND m.id=src.value AND e.event_type='along.message'
+          AND NOT COALESCE((e.status='accepted' AND ${effectiveFeedback}),0)))
+      ORDER BY mem.created_at,mem.id`,userId,...(scope?[scope.goalId??null]:[]),new Date(now).toISOString()).map(row=>this.memory(row))
   }
   assertGoal(userId: string, goalId: string): void {
     if (this.rows('SELECT id FROM goal WHERE user_id=? AND id=? AND NOT EXISTS(SELECT 1 FROM meta WHERE key=?||goal.id)',
@@ -77,10 +110,14 @@ export class MemoryStore {
     return this.rows("SELECT 1 FROM memory_blocked_source WHERE user_id=? AND message_id=? UNION ALL SELECT 1 FROM message_audience_audit WHERE user_id=? AND message_id=? LIMIT 1", userId, messageId, userId, messageId).length > 0
   }
   /** Only current-workspace messages with eligible evidence can enter the planner's chat context. */
-  contextAllowed(userId: string, messageId: string, text: string): boolean {
-    const row = this.rows(`SELECT seq,text FROM message m WHERE user_id=? AND id=? AND NOT EXISTS(${deletedSource})`, userId, messageId)[0]
+  contextAllowed(userId: string, messageId: string, text: string, goalId?:string): boolean {
+    const row = this.rows(`SELECT seq,text,role FROM message m WHERE user_id=? AND id=? AND NOT EXISTS(${deletedSource})`, userId, messageId)[0]
     if (!row || row.text !== text || Number(row.seq) <= this.workspaceCutoff(userId) || this.blocked(userId, messageId)) return false
-    return true
+    // A verbatim acknowledgement would otherwise reintroduce the withdrawn words as ordinary chat.
+    return row.role!=='assistant' || !this.rows(`SELECT 1 FROM memory mem
+      JOIN memory_revision r ON r.memory_id=mem.id AND r.revision=mem.current_revision
+      WHERE mem.user_id=? AND mem.status='withdrawn' AND (mem.scope IS NULL OR mem.scope=?)
+      AND length(rtrim(r.content,'。！？.!?'))>0 AND instr(?,rtrim(r.content,'。！？.!?'))>0 LIMIT 1`,userId,goalId??null,text).length
   }
   private workspaceCutoff(userId: string): number {
     const row = this.rows("SELECT json_extract(value,'$.messageSeq') AS seq FROM meta WHERE key=?", `workspace_reset:${userId}`)[0]
@@ -127,7 +164,7 @@ export class MemoryStore {
       && (item.expiresAt === undefined || Date.parse(item.expiresAt) > Date.now())) : []
     return rows.map(row => ({
       // After a withdrawal, old history is not re-sent wholesale. Only unchanged governed quotes can rebuild its projection.
-      id: String(row.id), text: Number(row.seq) > Math.max(cutoff, workspaceCutoff) ? String(row.text)
+      id: String(row.id), receivedAt:String(row.received_at), ...(typeof row.timezone==='string'?{timezone:row.timezone}:{}), text: Number(row.seq) > Math.max(cutoff, workspaceCutoff) ? String(row.text)
         : [...new Set(kept.filter(item => (Number(row.seq) > workspaceCutoff || item.goalId === undefined) &&
           item.sourceMessageIds.includes(String(row.id))).map(item => item.content))].join('\n'), seq: Number(row.seq),
       ...(typeof row.feedback_goal === 'string' ? { feedbackGoalId: row.feedback_goal } : {}),

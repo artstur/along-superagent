@@ -140,6 +140,37 @@ it('separates explicit standing notes from completion, temporary reasons and mix
   })
 })
 
+it('keeps two unanswered reminders unconfirmed and treats explicit dismissals as observations only',async()=>{
+  await fixture(async({store,service,scope,create})=>{
+    store.appendGoalRevision({...scope,title:'散步',status:'active'})
+    const tasks=[create(),create()]
+    for(const [index,taskId] of tasks.entries()){
+      const at=new Date(Date.now()+(index+1)*86_400_000).toISOString()
+      store.occurrences.planOnce(userId,taskId,{title:'散步',detail:'按时散步',prepare_at:at,action_at:at,scheduled_at:at,remind_at:at,
+        confirm_until:new Date(Date.parse(at)+3600_000).toISOString()},zone)
+    }
+    vi.setSystemTime(Date.now()+3*86_400_000)
+    expect(store.occurrences.expire(userId,new Date().toISOString())).toHaveLength(2)
+    for(const row of store.listTasks(userId,{goalId:scope.goalId,history:true}).items)expect(row.occurrence?.result).toBe('unconfirmed')
+    expect(service.list(scope).items).toEqual([])
+    const inbox=createInbox(store)
+    for(const [index,taskId] of [create(),create()].entries()) {
+      const at=new Date(Date.now()-(index+1)*3600_000).toISOString()
+      store.triggers.put(store.assertTaskOwner(userId,taskId),{kind:'immediate',actor:'user',capability:'reminder'},1)
+      store.occurrences.planOnce(userId,taskId,{title:'散步',detail:'按时散步',prepare_at:at,scheduled_at:at,action_at:at},zone)
+      const occurrence=store.getTask(userId,taskId)!.occurrence!
+      const event=feedbackEvent('dismissed_'+index,taskId)
+      expect(inbox.acceptEvent({...event,goal_id:scope.goalId,kind:'task.ignored',payload:{...event.payload,kind:'task.ignored',
+        occurrence_id:occurrence.id,expected_revision:occurrence.revision}},{userId,deviceId})).toMatchObject({status:'accepted'})
+    }
+    const observed=group(service,scope)
+    expect(observed).toMatchObject({sampleCount:2,data:{counts:{'task.ignored':2}}})
+    expect(observed?.data).not.toHaveProperty('reusablePreference')
+    expect(await service.runBatch(userId)).toMatchObject({status:'idle'})
+    expect(store.memory.effective(userId)).toEqual([])
+  })
+})
+
 it('excludes task-level withdrawals and keeps an activity withdrawal across new task IDs and reopening', async () => {
   await fixture(async ({ service, path, scope, create, send }) => {
     const first = create()
