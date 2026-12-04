@@ -185,7 +185,7 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
             (accepted?changed.arrangement.title===card.options[0]!.title:changed.arrangement.title===original.arrangement.title)
         }
         const followingDay=store.memory.effective(userId,active.goal,Date.parse('2026-12-05T03:00:00.000Z')).map(m=>m.content)
-        row.observed={beforeReplay,afterReplay:cards.length,ids:cards.map(x=>x.id),choiceReceipt,substitutionVerified,
+        row.observed={beforeReplay,afterReplay:cards.length,projected:cards,choiceReceipt,substitutionVerified,
           offeredOptions:cards.flatMap(s=>s.options.map(o=>({title:o.title,reason:o.reason}))),followingDay}
       } else {
         chat(h,'travel_preference',exception)
