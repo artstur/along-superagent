@@ -197,10 +197,12 @@ export class ScheduleCoordination {
   }
   /** A changed peer may have no other sync event in the receiving goal. Remove its obsolete card once. */
   reconcile(user:string,now:string) {
-    const rows=this.db.prepare(`SELECT * FROM task_suggestion s WHERE user_id=? AND state='pending' AND json_extract(proposal,'$.kind')='reschedule'
+    const rows=this.db.prepare(`SELECT * FROM task_suggestion s WHERE user_id=? AND state='pending' AND json_extract(proposal,'$.kind') IN ('reschedule','feedback_alternative')
       AND NOT EXISTS(SELECT 1 FROM task_suggestion n WHERE n.id=s.id AND n.version>s.version)`).all(user)
     for (const r of rows) {
-      if (String(r.expires_at)>now && this.current(user,String(r.goal_id),JSON.parse(String(r.proposal)),now)) continue
+      const proposal=JSON.parse(String(r.proposal)),goal=String(r.goal_id)
+      if (String(r.expires_at)>now && (proposal.kind==='feedback_alternative' ?
+          this.store.feedbackAlternatives.current(user,goal,proposal,now) : this.current(user,goal,proposal,now))) continue
       this.db.prepare("UPDATE task_suggestion SET state='expired' WHERE id=? AND version=?").run(r.id!,r.version!)
       this.store.appendSync({userId:user,goalId:String(r.goal_id),taskId:String(r.task_id),kind:'task_updated',
         payload:{suggestion_id:r.id,suggestion_version:r.version}})

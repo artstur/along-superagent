@@ -3,9 +3,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach,beforeEach,it,expect,vi } from 'vitest'
+import { alongTools } from '../src/along/tools.ts'
 import { AlongStore } from '../src/along/store.ts'
 import { EventEnvelopeSchema } from '../src/along/envelope.ts'
-import { recommendation } from '../src/along/recommendation.ts'
+import { actionableRecommendation, recommendation } from '../src/along/recommendation.ts'
 import { civilDayBounds, civilMinutesAfter } from '../src/along/task-schedule.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
@@ -675,6 +676,103 @@ function choose(task:string,suggestion:string,version:number,id:string,accept=tr
   return {schema_version:'1',event_id:id,event_type:'along.message',kind,goal_id:goalId,task_id:task,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
     payload:{event_type:'along.message',kind,task_id:task,suggestion_id:suggestion,suggestion_version:version,...(accept?{option_id:'lake'}:{})}}
 }
+function note(task:string,event:string,text:string) {
+  return createInbox(db).acceptEvent({schema_version:'1',event_id:event,event_type:'along.message',kind:'task.feedback',
+    occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.message',kind:'task.feedback',task_id:task,note:text}},who)
+}
+function alternative(task:ReturnType<typeof plan>,event:string,bound={userId:who.userId,allowedGoalId:goalId}) {
+  const tool=alongTools({service:{alongStore:db,commitChangeSet:createChangeSetModule(db).commitChangeSet},
+    scopeFor:()=>({...bound,triggerEventId:event})},'feedback_isolated').find(t=>t.name==='along_feedback_alternative')!
+  return tool.execute({task_id:task.id,occurrence_id:task.occurrence!.id,revision:task.occurrence!.revision,
+    input_version:db.inputVersion(goalId),title:'室内拉伸',detail:'在原时段做室内拉伸'},new AbortController().signal)
+}
+it('offers one reversible alternative for this activity after an explicit note, even with only payload task scope',async()=>{
+  const task=plan(),original=task.occurrence!
+  expect(note(task.id,'rain','这次因为下雨，不能去徒步了').status).toBe('accepted')
+  expect(db.findInboxEvent(who.userId,'rain')).toMatchObject({goalId,taskId:task.id})
+  const offered=await alternative(task,'rain') as {status:string,id:string,version:number}
+  expect(offered.status).toBe('suggested')
+  expect(await alternative(task,'rain')).toMatchObject({status:'unchanged'})
+  db.close();db=new AlongStore(join(dir,'along.sqlite'))
+  const card=db.goalDetail(who.userId,goalId).suggestions![0]!
+  expect(card).toMatchObject({sourceTaskId:task.id,options:[{id:'alternative',title:'室内拉伸'}]})
+  expect(db.getTask(who.userId,task.id)?.occurrence).toEqual(original)
+  const accept=choose(task.id,card.id,card.version,'use_alternative')
+  expect(createInbox(db).acceptEvent({...accept,payload:{...accept.payload,option_id:'alternative'}},who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:original.id,revision:2,result:'pending',
+    arrangement:{title:'室内拉伸',scheduled_at:original.arrangement.scheduled_at}})
+  expect(db.goalDetail(who.userId,goalId).tasks).toHaveLength(1)
+  chat('undo_substitute','误点了刚才的建议，请撤销')
+  expect(change('undo_substitute',[{op:'suggestion.undo',suggestion_id:card.id,suggestion_version:card.version,
+    original_event_id:'use_alternative',evidence:'误点了刚才的建议'}]).status).toBe('applied')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:original.id,arrangement:original.arrangement})
+})
+it('binds a direct report to its own goal, rechecks a changed cause before click, and keeps background sync silent',async()=>{
+  const task=plan()
+  chat('direct_rain','这次因下雨不去，换个室内活动')
+  const result=await alternative(task,'direct_rain') as {id:string,version:number}
+  expect(result).toMatchObject({version:1})
+  expect(await alternative(task,'direct_rain',{userId:'foreign',allowedGoalId:goalId})).toMatchObject({status:'quiet'})
+  expect(await alternative(task,'direct_rain',{userId:who.userId,allowedGoalId:'other'})).toMatchObject({status:'quiet'})
+  expect(note(task.id,'cleared','不用换了，按原计划').status).toBe('accepted')
+  const click=choose(task.id,result.id,result.version,'late')
+  expect(createInbox(db).acceptEvent({...click,payload:{...click.payload,option_id:'alternative'}},who).status).toBe('rejected')
+  expect(db.goalDetail(who.userId,goalId).suggestions).toEqual([])
+  const sync=db.syncPage(who.userId,0,100).items
+  expect(sync.filter(i=>(i.payload as {notification?:unknown}).notification)).toEqual([])
+  expect(sync.filter(i=>i.kind==='message')).toHaveLength(2) // original instruction and direct user report
+  const cursor=sync.at(-1)!.seq
+  expect(await alternative(task,'direct_rain')).toMatchObject({status:'quiet'})
+  expect(db.syncPage(who.userId,cursor,100).items).toEqual([])
+})
+it('accepts a morning report before preparation and does not attach an earlier report to an activity created later',async()=>{
+  vi.setSystemTime(new Date('2026-11-28T00:00:00Z'))
+  chat('early','今天下雨，午后的徒步不能去了')
+  const task=db.insertTask({...who,goalId,content:'午后徒步'})
+  db.triggers.put(task,{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待活动'},db.inputVersion(goalId))
+  db.occurrences.planOnce(who.userId,task.id,{title:'午后徒步',detail:'到公园走一圈',prepare_at:'2026-11-28T13:00:00+08:00',
+    scheduled_at:'2026-11-28T14:00:00+08:00',action_at:'2026-11-28T14:00:00+08:00',action_until:'2026-11-28T15:00:00+08:00'},'Asia/Shanghai')
+  const current=db.getTask(who.userId,task.id)!
+  expect(await alternative(current,'early')).toMatchObject({status:'quiet'})
+  chat('morning','今天下雨，午后的徒步不能去了，原时段改室内吧')
+  expect(await alternative(current,'morning')).toMatchObject({status:'suggested'})
+  const card=db.goalDetail(who.userId,goalId).suggestions![0]!
+  expect(card).toMatchObject({sourceTaskId:task.id,scheduledAt:current.occurrence!.arrangement.scheduled_at,timezone:'Asia/Shanghai'})
+  expect(card).not.toHaveProperty('occurrenceId') // existing before-preparation actionable card wire contract
+  const accept=choose(task.id,card.id,card.version,'early_accept')
+  expect(createInbox(db).acceptEvent({...accept,payload:{...accept.payload,option_id:'alternative'}},who).status).toBe('accepted')
+  expect(db.getTask(who.userId,task.id)?.occurrence).toMatchObject({id:current.occurrence!.id,arrangement:{title:'室内拉伸',
+    scheduled_at:current.occurrence!.arrangement.scheduled_at}})
+})
+it('reports the actual activity as unknown after a confirmation window expires without user evidence',async()=>{
+  const task=plan()
+  vi.setSystemTime(new Date('2026-11-29T04:00:00Z'))
+  db.refreshOccurrenceDeadlines(who.userId,new Date().toISOString())
+  const list=alongTools({service:{alongStore:db,commitChangeSet:createChangeSetModule(db).commitChangeSet},
+    scopeFor:()=>({userId:who.userId,allowedGoalId:goalId})},'read_history').find(t=>t.name==='along_task_list')!
+  expect(await list.execute({history:true},new AbortController().signal)).toMatchObject({tasks:[
+    {task_id:task.id,occurrence:{id:task.occurrence!.id,result:'unconfirmed',activity_performed:'unknown'}}]})
+})
+it('keeps silent on a corrected note, a declined fallback, a completion and absent feedback',async()=>{
+  const task=plan(),inbox=createInbox(db)
+  expect(await alternative(task,'unknown')).toMatchObject({status:'quiet'})
+  note(task.id,'rain','下雨这次没法去徒步')
+  const {id,version}=await alternative(task,'rain') as {id:string,version:number}
+  expect(inbox.acceptEvent(choose(task.id,id,version,'no_alternative',false),who).status).toBe('accepted')
+  note(task.id,'rain_again','下雨这次没法去徒步')
+  expect(await alternative(task,'rain_again')).toMatchObject({status:'unchanged'})
+  note(task.id,'explained_again','这次雨太大，去不了')
+  expect(await alternative(task,'explained_again')).toMatchObject({status:'unchanged'})
+  note(task.id,'fixed','雨停了，原计划照常')
+  expect(await alternative(task,'fixed')).toMatchObject({status:'quiet'})
+  expect(await alternative(task,'rain')).toMatchObject({status:'quiet'})
+  const old=choose(task.id,id,version,'old_choice')
+  expect(inbox.acceptEvent({...old,payload:{...old.payload,option_id:'alternative'}},who).status).toBe('rejected')
+  vi.setSystemTime(new Date('2026-11-28T02:00:00Z'))
+  expect(inbox.acceptEvent(action(task.id,task.occurrence!.id,1,'completed'),who).status).toBe('accepted')
+  expect(await alternative(task,'rain')).toMatchObject({status:'quiet'})
+  expect(db.goalDetail(who.userId,goalId).suggestions).toEqual([])
+})
 it('binds option decisions to verified versions, replays once, and reverses only the accepted route',()=>{
   const task=plan(),o=task.occurrence!,auto=research(),inbox=createInbox(db)
   const target={kind:'route' as const,task_id:task.id,occurrence_id:o.id,revision:o.revision}
@@ -685,6 +783,13 @@ it('binds option decisions to verified versions, replays once, and reverses only
   expect(s.options).toMatchObject([{id:'lake',title:'湖边 B 线'}])
   expect(inbox.acceptEvent(choose(auto.id,s.id,1,'ignore',false),who).status).toBe('accepted')
   publish('verified2')
+  expect(query()).toEqual([])
+  const regenerated=verified()
+  regenerated.options[0]!.id='new_generated_id'
+  const declined=db.suggestions.publish(db,who.userId,goalId,auto.id,'regenerated',regenerated,target)
+  expect(declined).toEqual(['new_generated_id'])
+  expect(actionableRecommendation(regenerated,[declined])).toMatchObject({status:'unavailable',options:[]})
+  expect(regenerated.options[0]?.status).toBe('recommended') // persisted research authority is independent
   expect(query()).toEqual([])
   publish('verified3','海边 C 线')
   expect(query()[0]?.version).toBe(2)
