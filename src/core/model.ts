@@ -116,8 +116,8 @@ interface Received { source?: string; scope?: Record<string, unknown>; row?: str
 export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
   /** Host-verified durable scheduled work; never a synthetic human message. */
   | { via: 'scheduled'; scheduleId: string; addressed?: never }
-  /** Host-verified standing health follow-up authorization, not a human utterance. */
-  | { via: 'health' | 'task_due' | 'task_trigger_review' | 'source_review' | 'memory_review'; eventId: string; goalId: string; addressed?: never }
+  /** Host-verified purpose-bound Along work backed by its own durable source. */
+  | { via: 'health' | 'task_due' | 'task_trigger_review' | 'source_review' | 'feedback_review' | 'memory_review'; eventId: string; goalId: string; addressed?: never }
   | { via: 'addressed'; addressed: 'mention' | 'direct' }
   | { via: 'followup'; authority?: string }
   | { via: 'admission'; cell: AdmissionCell; addressed?: 'mention' | 'direct'; observation?: { mode: AcceptMode } }

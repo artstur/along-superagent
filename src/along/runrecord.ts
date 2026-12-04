@@ -142,7 +142,7 @@ export function createRunRecord(deps: RunRecordDeps) {
     const via=repo.tickets.get(ticketId)?.mandate.basis.via
     // Automatic reports may contain private source/health context. RunRecord is the private audit;
     // only the separately validated task result is a mobile delivery, never this model summary.
-    if(via&&['health','task_due','task_trigger_review','source_review','memory_review','scheduled'].includes(via))return
+    if(via&&['health','task_due','task_trigger_review','source_review','feedback_review','memory_review','scheduled'].includes(via))return
     const eventId = outboundEventId(ticketId, assignmentId)
     store.atomic(() => {
       const id = `msg:${userId}:${eventId}`
