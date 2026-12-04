@@ -60,6 +60,69 @@ const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value))
 const stateOf=(rows:GovernedMemory[])=>digest(rows.map(row=>[row.id,row.revision,row.sourceMessageIds]).sort())
 export const MEMORY_REVIEW_FINISH=z.object({outcome:z.enum(['keep','revise','suggest','need_data']),reason:z.string().trim().min(2).max(400)}).strict()
 
+const timeField=/^(?:的)?(?:开始|提醒|执行|活动)?(?:时间|时刻|时段)\s*/u
+const permission=/^(?:你可以|允许你|请你?|由你|交给你|你来)[^，,。；;否不别勿]{0,24}(?:调整|移动|调动|改动|重排|更改)\s*$/u
+const lockedClock=/^(?:请|还是|仍然?|务必|继续|保持|要|先|都|就|照常|一律){0,4}(?:不变|原样|照旧|固定|已定|(?:按|照)(?:照)?原(?:来|定|先)?(?:的)?(?:计划|安排|时间|时刻)|(?:不(?:要|用|许|能|得|准)?|别|勿)(?:再|随意|自动|自行)?(?:调整|调动|改动|更改|移动|改|动|挪))/u
+const forbidsMoving=/(?:不(?:要|用|许|能|得|准)?|别|勿|禁止)(?:再|随意|自动|自行)?(?:调整|调动|更改|改动|移动|改|动|挪)[^，,。；;]{0,18}$/u
+
+function restrictsClock(text:string,taskName:string):boolean {
+  if(/(?:keep|leave) (?:the |its |my )?(?:start )?time (?:as is|unchanged|fixed)|(?:do not|don't|never) (?:move|reschedule|change the time)/iu.test(text))return true
+  return text.split(/[。；;.!！\n，,]/u).some(clause=>{
+    for(const clock of clause.matchAll(/时间|时刻|时段|几点/gu)){
+      const before=clause.slice(0,clock.index),after=clause.slice(clock.index+clock[0].length).trim()
+      if(lockedClock.test(after)||forbidsMoving.test(before)||/(?:没(?:有)?|从未|不曾|不再)(?:允许|授权|同意|要求)你/u.test(clause))return true
+    }
+    const only=/(?:只|仅)(?:允许|可以|能|可)?(?:你)?(?:自行|自动|直接)?(?:调整|更改|改动|改)(.+)$/u.exec(clause)
+    return !!only && text.includes(taskName) && !/(?:时间|时刻|时段|几点)/u.test(only[1]!)
+  })
+}
+
+const datedMove=/(?:改|调(?:整)?|移(?:动)?|挪)[^，,。；;！？!?]{0,32}?(?:到|至|为)[^。；;！？!?]{0,32}(?:点|时|[:：]|今[天晚早]|明[天晚早]|后天|周[一二三四五六日天]|早上|上午|晚上|中午|下午|\d{4}-\d{2}-\d{2})/u
+function mentionsClockPermission(text:string):boolean {
+  return /你可以|允许你|请你?|由你|交给你|你来|you may|you can|please/iu.test(text) &&
+    (datedMove.test(text)||/(?:时间|时刻|时段|time).*(?:调整|改动|重排|更改)|(?:调整|改动|重排|更改).*(?:时间|时刻|时段)|reschedule/iu.test(text))
+}
+
+/** A permission cannot be detached from its speaker by splitting on a comma or quote.
+ * A composite direct request may introduce the same activity, its usual time and the
+ * timing contingency, then explicitly preserve other work. Unknown framing stays a proposal. */
+function directClockInstruction(text:string,clause:string,taskName:string):boolean {
+  const offset=text.indexOf(clause)
+  if(offset<0||text.indexOf(clause,offset+clause.length)>=0)return false
+  // A complete personal statement may precede a new instruction. A comma, colon,
+  // semicolon, or an explicit introduction to quoted content does not change its speaker.
+  const before=text.slice(0,offset),after=text.slice(offset+clause.length)
+  if(/(?:如下|[：:])\s*[。.!！]\s*$/u.test(before))return false
+  const sentenceStart=before.split(/[。.!！]/u).at(-1)??''
+  const sentenceEnd=after.split(/[。.!！]/u)[0]??''
+  const parts=(value:string)=>value.split(/[；;\n，,]/u).map(part=>part.trim()).filter(Boolean)
+  for(const context of parts(sentenceStart)){
+    if(/^(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)$/u.test(context))continue
+    const request=/^(?:今天|今日|明天|明日)?(?:请|帮我)?(?:安排|计划)(?:一次|本次|这次)?(.+)$/u.exec(context)
+    const usual=/^我(?:通常|平时|一般|习惯|喜欢|偏好)(?:在)?(?:午休|早上|上午|中午|下午|晚上|饭后|晚饭后)(?:时|后)?(.+)$/u.exec(context)
+    const activity=(request??usual)?.[1]
+    if(!activity||activity.length<2||!taskName.includes(activity))return false
+  }
+  return parts(sentenceEnd).every(tail=>
+    /^(?:其他(?:事项|任务|安排)(?:保持|保留|维持)(?:现状|原(?:来|定)?(?:的)?安排|不变)|(?:别动|不要改动|不要调整)其他(?:事项|任务|安排)|谢谢)$/u.test(tail))
+}
+
+/** The clock must be the object of the permission; a grant for another field is independent. */
+function delegatesClock(clause:string,taskName:string):boolean {
+  const index=clause.indexOf(taskName)
+  if(index<0)return false
+  const before=clause.slice(0,index).trim(),after=clause.slice(index+taskName.length).trim()
+  const field=timeField.exec(after)
+  if(field){
+    const rest=after.slice(field[0].length)
+    if(!rest && permission.test(before))return true
+    if(permission.test(rest) && /^(?:本次|这次|今天|今日)?$/u.test(before))return true
+  }
+  // “Reschedule” names the field on its own. The task must be the complete object.
+  if(/^(?:as needed)?$/iu.test(after) && /^(?:you may|you can|please)\s+(?:automatically\s+)?reschedule(?: as needed)?(?:\s+the)?$/iu.test(before))return true
+  return /^(?:改期|重新排期)$/u.test(after) && /^(?:你可以|允许你|请你?)(?:自行|自动|直接)?(?:给|把|将)?$/u.test(before)
+}
+
 /** Reuses the existing health dispatch outbox and Worker lifetime for narrowly scoped planning work. */
 export class MemoryPlanReviews {
   private seedExpiry=true
@@ -93,6 +156,11 @@ export class MemoryPlanReviews {
     if(slots.length&&!pending.length)return
     return {id:task.id,revision:task.currentRevision,occurrences:digest(pending.map(row=>[row.id,row.revision]))}
   }
+  private identifiesTask(task:TaskRow,name:string):boolean {
+    const peers=this.db.prepare("SELECT id FROM user_task WHERE user_id=? AND goal_id=? AND status='open' AND instr(content,?)>0 LIMIT 2")
+      .all(task.userId,task.goalId,name)
+    return peers.length===1&&peers[0]!.id===task.id
+  }
   private clockGrant(task:TaskRow):ClockGrant|undefined {
     if(task.reminderPlan?.state!=='scheduled'||task.reminderPlan.source!=='agent')return
     // Anchor a grant in actual direct instructions. The clock chosen by an earlier Agent only
@@ -100,26 +168,24 @@ export class MemoryPlanReviews {
     const rows=this.db.prepare(`SELECT m.text,m.id,m.timezone,COALESCE(m.occurred_at,m.received_at) AS at FROM message m
       JOIN message_goal_link l ON l.message_id=m.id AND l.user_id=m.user_id
       JOIN event_inbox e ON e.event_id=m.event_id AND e.user_id=m.user_id AND e.event_type='along.user_message' AND e.status='accepted'
-      WHERE m.user_id=? AND l.goal_id=? AND m.role='user' AND m.audience='conversation' AND m.direction='inbound'
+      WHERE m.user_id=? AND l.goal_id=? AND l.relation='direct' AND m.role='user' AND m.audience='conversation' AND m.direction='inbound'
       ORDER BY m.seq DESC LIMIT 40`).all(task.userId,task.goalId)
     for(const row of rows){
       const text=String(row.text)
       if(!this.store.memory.contextAllowed(task.userId,String(row.id),text,task.goalId))continue
-      if(/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?(?:给我)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(text))return
-      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text))continue
+      if(restrictsClock(text,task.content)||/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?(?:给我)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(text))return
+      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」『』‘’"\x60]|\b(?:if|example|whether|hypothetically)\b/iu.test(text)){if(mentionsClockPermission(text))return;continue}
       for(const sentence of text.split(/[。；;.!！\n]/u).reverse()){
         // Scope this common contingency to a currently unsuitable time. Other conditions
         // need a separately grounded mandate, so leave the schedule available for a proposal.
         const normalized=sentence.replace(/(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)[，,]/gu,'')
         if(/若|如果|只有|除非|[“”「」]/u.test(normalized))continue
         for(const clause of normalized.split(/[，,]/u).reverse()){
-          const fixed=/(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
+          const fixed=/^\s*(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
           if(fixed){
             const action=(fixed[1]??fixed[2])!.trim()
-            if(action.length<2||!task.content.includes(action)||!row.timezone)continue
-            const peers=this.db.prepare("SELECT id FROM user_task WHERE user_id=? AND goal_id=? AND status='open' AND instr(content,?)>0 LIMIT 2")
-              .all(task.userId,task.goalId,action)
-            if(peers.length!==1||peers[0]!.id!==task.id)continue
+            if(action.length<2||!task.content.includes(action))continue
+            if(!row.timezone||!this.identifiesTask(task,action)||!directClockInstruction(text,clause.trim(),task.content))return
             const timezone=String(row.timezone),relative=fixed[3]!,base=healthLocalDate(String(row.at),timezone)
             const localDate=relative.includes('-')?relative:new Date(Date.parse(base+'T00:00:00Z')+(/后天/.test(relative)?2:/明/.test(relative)?1:0)*86400000).toISOString().slice(0,10)
             let hour=scheduleNumber(fixed[5]!)
@@ -129,20 +195,27 @@ export class MemoryPlanReviews {
             if(hour>=0&&hour<24&&minute>=0&&minute<60)return {kind:'specified',localDate,clock:[hour,minute].map(v=>String(v).padStart(2,'0')).join(':'),timezone}
             continue
           }
-          if(clause.includes(task.content)&&/(?:你可以|允许你|请你?|由你|交给你|你来).{0,22}(?:自动|自行|随时|按.{0,8}(?:变化|安排)).{0,8}(?:调整|改动|重排|改期)|(?:you may|you can|please).{0,22}(?:automatically reschedule|reschedule as needed)/iu.test(clause))return {kind:'delegated'}
+          if(delegatesClock(clause,task.content)){
+            if(!this.identifiesTask(task,task.content)||!directClockInstruction(text,clause.trim(),task.content))return
+            return {kind:'delegated'}
+          }
         }
       }
+      // A new apparent permission with unverified attribution cannot reactivate an older grant.
+      if(mentionsClockPermission(text))return
     }
   }
-  private availabilityBound(userId:string,goalId:string,id:string,now:number):number|undefined {
+  private planningWindow(userId:string,goalId:string,id:string,goalScoped:boolean,now:number):number|undefined {
     const fact=this.store.memory.effective(userId,goalId,now).find(m=>m.id===id)
-    if(!fact||fact.category!=='temporary'||!fact.expiresAt)return
-    // A window of personal availability can apply across completely different activity names.
-    // Restrict this fallback to time-bounded, human activities inside its actual horizon.
+    const horizon=now+7*86400000
+    // The persisted pointer keeps its goal when a fact expires or is withdrawn. Only
+    // current governed facts are ever returned to the Worker, including any standing replacement.
+    if(goalScoped)return Math.min(horizon,fact?.expiresAt?Date.parse(fact.expiresAt):horizon)
+    if(fact?.category!=='temporary'||!fact.expiresAt)return
     return /(?:只|才|没|不).{0,18}(?:有空|有时间|抽得出时间)(?:[。.!！]?$)|(?:only (?:free|available)|unavailable)\b/iu.test(fact.content.trim())
-      ?Math.min(Date.parse(fact.expiresAt),now+7*86400000):undefined
+      ? Math.min(Date.parse(fact.expiresAt),horizon) : undefined
   }
-  private candidates(userId:string,goalId:string,topic:string,id:string,now:number):TaskRef[] {
+  private candidates(userId:string,goalId:string,topic:string,id:string,goalScoped:boolean,now:number):TaskRef[] {
     const store=this.store
     const tasks=this.db.prepare("SELECT id FROM user_task WHERE user_id=? AND goal_id=? AND status='open' ORDER BY id").all(userId,goalId)
     const title=store.currentGoalRevision(goalId)?.title??''
@@ -155,17 +228,22 @@ export class MemoryPlanReviews {
       json_each(r.tasks) t WHERE d.user_id=? AND d.goal_id=? AND EXISTS(SELECT 1 FROM json_each(r.signals) s WHERE json_extract(s.value,'$.id')=?)`).all(userId,goalId,id)
     for(const row of reviewed)prior.add(String(row.task))
     const terms=new Set(memoryTerms(topic))
-    const until=this.availabilityBound(userId,goalId,id,now),timed:{at:number;ref:TaskRef}[]=[]
+    const until=this.planningWindow(userId,goalId,id,goalScoped,now),timed:{at:number;ref:TaskRef}[]=[]
     const result:TaskRef[]=[]
     for(const row of tasks){
       const task=store.getTask(userId,String(row.id))!,ref=this.taskRef(task)
       if(!ref)continue
       const text=task.content+(tasks.length===1?' '+title:'')
       if(prior.has(task.id)||memoryTerms(text).some(term=>terms.has(term))){result.push(ref);continue}
-      if(until===undefined||task.trigger?.actor!=='user')continue
-      const slots=[task.occurrence,...task.additionalOccurrences??[]].filter(o=>o?.result==='pending'&&!o.steps&&!o.sleep&&!o.health)
-      const at=Math.min(...slots.map(o=>Date.parse(o!.arrangement.action_at??o!.arrangement.scheduled_at)))
-      if(at>=now&&at<until)timed.push({at,ref})
+      if(until===undefined||task.trigger?.state==='cancelled')continue
+      const occurrences=[task.occurrence,...task.additionalOccurrences??[]].filter(o=>o!==undefined)
+      const times=task.trigger?.actor==='user' ? occurrences.filter(o=>o.result==='pending'&&!o.steps&&!o.sleep&&!o.health)
+        .map(o=>Date.parse(o.arrangement.action_at??o.arrangement.scheduled_at)) : []
+      // Legacy Agent plans can have a task clock without a structured human occurrence.
+      // Admission enables a private read. A separate field-specific mandate governs any write.
+      if(goalScoped&&!occurrences.length&&task.scheduledAt)times.push(Date.parse(task.scheduledAt))
+      const at=Math.min(...times.filter(t=>t>=now&&t<until))
+      if(Number.isFinite(at))timed.push({at,ref})
     }
     return [...result,...timed.sort((a,b)=>a.at-b.at).slice(0,8).map(item=>item.ref)]
   }
@@ -184,7 +262,7 @@ export class MemoryPlanReviews {
       for(const goal of goals){
         const goalId=String(goal.id)
         if(this.store.isGoalDeleted(goalId))continue
-        const tasks=this.candidates(userId,goalId,String(row.topic),id,Date.parse(now))
+        const tasks=this.candidates(userId,goalId,String(row.topic),id,row.goal_id===goalId,Date.parse(now))
         if(!tasks.length)continue
         const batch=batches.get(goalId)??{userId,signals:[],tasks:new Map<string,TaskRef>()}
         batch.signals.push({id,generation:Number(row.generation),reason:String(row.reason)})
@@ -220,11 +298,11 @@ export class MemoryPlanReviews {
     if(this.standby||!review||review.superseded||this.store.inputVersion(d.goalId)!==d.inputVersion||this.store.getGoal(d.userId,d.goalId)?.status!=='active'||this.store.isGoalDeleted(d.goalId))return false
     if(review.effectiveState!==stateOf(this.facts(d.userId,d.goalId,review.signals,now)))return false
     // A second relevant topic can arrive between a Worker read and the next pump.
-    const changes=this.db.prepare(`SELECT s.memory_id,s.generation,d.topic FROM memory_plan_signal s JOIN memory m ON m.id=s.memory_id
+    const changes=this.db.prepare(`SELECT s.memory_id,s.generation,d.topic,d.goal_id FROM memory_plan_signal s JOIN memory m ON m.id=s.memory_id
       JOIN memory_detail d ON d.memory_id=m.id WHERE s.dirty=1 AND m.user_id=? AND (d.goal_id IS NULL OR d.goal_id=?)`).all(d.userId,d.goalId)
     for(const change of changes){
       if(review.signals.some(s=>s.id===change.memory_id&&s.generation===change.generation))continue
-      if(this.candidates(d.userId,d.goalId,String(change.topic),String(change.memory_id),now).some(task=>review.tasks.some(ref=>ref.id===task.id)))return false
+      if(this.candidates(d.userId,d.goalId,String(change.topic),String(change.memory_id),change.goal_id===d.goalId,now).some(task=>review.tasks.some(ref=>ref.id===task.id)))return false
     }
     return review.tasks.every(ref=>{
       const task=this.store.getTask(d.userId,ref.id),current=task&&this.taskRef(task)
