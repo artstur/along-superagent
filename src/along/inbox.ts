@@ -163,6 +163,9 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           }
           return { status: 'rejected', event_id: envelope.event_id, reason: externalReason(existing.rejectReason ?? 'invalid_envelope') }
         }
+        // Preserve legacy accepted receipts for two owned but inconsistent bindings. Such a report has no unambiguous Worker scope.
+        const ambiguousFeedback=feedback?.kind==='task.feedback' && feedbackTask &&
+          (envelope.goal_id && envelope.goal_id!==feedbackTask.goalId || envelope.task_id && envelope.task_id!==feedbackTask.id)
         const action=feedback?.kind==='task.completed'||feedback?.kind==='task.ignored'
         if (action && feedbackTask && store.occurrences.requiresData(feedbackTask.id)) return reject('task_completion_requires_data',envelope.event_id)
         if (action && feedbackTask && (feedback.occurrence_id || feedbackTask.occurrence ||
@@ -211,7 +214,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
         // e — business writes for the accepted branch; the user row is asserted first (pairing usually created
         // it; direct calls must not strand rows without their owner).
         store.assertUser(identity.userId, identity.deviceId)
-        let goalId = envelope.goal_id
+        let goalId = envelope.goal_id ?? (feedback?.kind==='task.feedback' ? feedbackTask?.goalId : undefined)
         let conversationRoot: string | undefined
         if (envelope.payload.event_type === 'along.user_message' && envelope.causation_id !== undefined) {
           try {
@@ -305,14 +308,20 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
 
         // f — queue for delivery with the stable Trigger id (§4.6; DSH dedupes on it), except the D15 kind:
         // authorization.changed is never delivered, so its row carries no trigger id at all.
-        const deliver = !redundantAction && envelope.kind !== 'authorization.changed' && envelope.event_type !== 'along.health_summary_updated'
+        let repeatedNote=false
+        if (goalId && envelope.payload.event_type==='along.user_message') {
+          store.feedbackAlternatives.capture(identity.userId,goalId,envelope.event_id,envelope.payload.text,envelope.occurred_at)
+        } else if (goalId && feedback?.kind==='task.feedback' && feedback.note?.trim() && feedbackTask && !ambiguousFeedback) {
+          repeatedNote=store.feedbackAlternatives.capture(identity.userId,goalId,envelope.event_id,feedback.note,envelope.occurred_at,feedbackTask.id)==='duplicate'
+        }
+        const deliver = !redundantAction && !ambiguousFeedback && !repeatedNote && envelope.kind !== 'authorization.changed' && envelope.event_type !== 'along.health_summary_updated'
         const triggerId = deliver ? `along:${identity.userId}:${envelope.event_id}` : undefined
         if (deliver) store.enqueueDelivery(identity.userId, envelope.event_id, triggerId!)
 
         // g — the Inbox row commits with the business rows; only now is the persistent receipt returned.
         store.saveInboxEvent({ userId: identity.userId, eventId: envelope.event_id, schemaVersion: envelope.schema_version,
           eventType: envelope.event_type, deviceId: identity.deviceId, kind: envelope.kind, goalId,
-          taskId: envelope.task_id, occurredAt: envelope.occurred_at, receivedAt, timezone: envelope.timezone,
+          taskId: envelope.task_id ?? (feedback?.kind==='task.feedback' ? feedbackTask?.id : undefined), occurredAt: envelope.occurred_at, receivedAt, timezone: envelope.timezone,
           messageId: envelope.message_id, causationId: envelope.causation_id, baseRevision: envelope.base_revision,
           payload: envelope.payload, payloadHash: payloadHash(envelope), status: 'accepted', triggerId })
         return { status: redundantAction?'duplicate':'accepted', event_id: envelope.event_id, ...(receivedSeq !== undefined ? { received_seq: receivedSeq } : {}) }
