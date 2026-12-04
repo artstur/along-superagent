@@ -67,9 +67,10 @@ export class AlongContinuity {
     const routing=runtime?.routing?.(userId,eventId)
     const changedGoal=goal&&this.db.prepare(`SELECT 1 FROM goal_revision WHERE user_id=? AND goal_id=? AND created_at>?
       AND COALESCE(origin_event_id,'')<>? LIMIT 1`).get(userId,goal,ticket?.createdAt??source.receivedAt,eventId)
+    const currentInput=this.store.isCurrentChatInput(userId,eventId,goal)
     let state:RequestState['state']='queued',reason='accepted_pending_dispatch',resume=false
-    if(answer) {state='answered';reason='direct_reply_persisted'}
-    else if(!this.store.isCurrentChatInput(userId,eventId,goal)) {state='superseded';reason='input_superseded'}
+    if(answer&&(!ticket?.attention||!currentInput)) {state='answered';reason='direct_reply_persisted'}
+    else if(!currentInput) {state='superseded';reason='input_superseded'}
     else if(goal&&(this.store.getGoal(userId,goal)?.status!=='active'||this.store.isGoalDeleted(goal))) {state='stopped';reason='goal_inactive'}
     else if(changedGoal) {state='superseded';reason='goal_revision_changed'}
     else if(scopeChanged) {state='stopped';reason='request_scope_changed'}
