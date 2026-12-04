@@ -113,7 +113,13 @@ it('recovers after restart, invalidates an in-flight read on correction and wake
 it('offers one same-occurrence choice without a peer conflict and removes it when its basis expires',async()=>{
   const f=await setup(),match=f.goal('运动安排','傍晚散步')
   f.goal('日语阅读','整理生词卡片')
-  const task=f.store.getTask(userId,match.taskId)!,future=(hours:number)=>new Date(Date.now()+hours*3600000).toISOString()
+  const future=(hours:number)=>new Date(Date.now()+hours*3600000).toISOString()
+  const direct='傍晚散步的时间只给我建议，先问我。'
+  f.h.runtime.along!.service.acceptEvent({event_id:'suggest_only',schema_version:'1',event_type:'along.user_message',goal_id:match.goalId,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.user_message',text:direct}},{userId,deviceId})
+  f.store.markDelivered('along:'+userId+':suggest_only',new Date().toISOString())
+  f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:future(24)})
+  const task=f.store.getTask(userId,match.taskId)!
   f.store.triggers.put(task,{kind:'waiting',actor:'user',capability:'reminder',resume:'user_input',reason:'等待本次完成记录'},f.store.inputVersion(match.goalId))
   f.store.occurrences.planOnce(userId,task.id,{title:'散步',detail:'轻松散步',scheduled_at:future(24),prepare_at:future(23),action_at:future(24),confirm_until:future(30)},'Asia/Shanghai')
   const item=f.store.getTask(userId,task.id)!.occurrence!
@@ -131,7 +137,7 @@ it('offers one same-occurrence choice without a peer conflict and removes it whe
   expect(await f.h.runTool(session,'along_schedule_suggest',args)).toMatchObject({status:'unchanged'})
   await f.h.runTool(session,'along_memory_review_finish',{outcome:'suggest',reason:'提供本次活动可以选择的晚间时段。'})
   expect(f.store.getTask(userId,task.id)!.occurrence!.revision).toBe(item.revision)
-  expect(f.store.messagesByGoal(userId,match.goalId).items).toHaveLength(0)
+  expect(f.store.messagesByGoal(userId,match.goalId).items.map(m=>m.text)).toEqual([direct])
   f.store.memory.forget(userId,f.store.memory.memories(userId)[0]!.id)
   f.store.atomic(()=>f.store.coordination.reconcile(userId,new Date().toISOString()))
   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)

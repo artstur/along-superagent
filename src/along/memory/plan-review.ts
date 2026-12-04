@@ -83,7 +83,7 @@ export class MemoryPlanReviews {
       ORDER BY m.seq DESC LIMIT 40`).all(task.userId,task.goalId)
     for(const row of rows){
       const text=String(row.text)
-      if(/假如|比如|例如|据说|他说|她说|[“”「」]/u.test(text))continue
+      if(/假如|比如|例如|如果|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text))continue
       if(!this.store.memory.contextAllowed(task.userId,String(row.id),text,task.goalId))continue
       for(const clause of text.split(/[，,。；;!?！？\n]/u).reverse()){
         if(/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(clause))return false
@@ -199,6 +199,8 @@ export class MemoryPlanReviews {
   }
   proposalAllowed(d:HealthDispatch,taskId:string,at:string,evidence:UsedMemoryEvidence[]|undefined,now:number):boolean {
     if(!d.readSnapshot||!d.memoryReview?.tasks.some(ref=>ref.id===taskId)||!this.current(d,now))return false
+    const task=this.store.getTask(d.userId,taskId)
+    if(!task||this.store.taskRevisionOrigin(task.id,task.currentRevision)===d.eventId)return false
     const current=this.facts(d.userId,d.goalId,d.memoryReview.signals,now)
     return !!evidence?.some(e=>e.kind==='statement'&&current.some(f=>f.id===e.id))&&
       current.every(f=>!f.expiresAt||Date.parse(f.expiresAt)>Date.parse(at))
@@ -226,8 +228,10 @@ export class MemoryPlanReviews {
       if(!op||op.op!=='task.update'||!op.task_id||!op.fields||!d.memoryReview.tasks.some(ref=>ref.id===op.task_id)||
         Object.keys(op.fields).some(k=>k!=='scheduled_at'&&k!=='trigger')||op.fields.trigger!==undefined&&op.fields.trigger!=='keep')return 'outside_memory_review'
       const task=this.store.getTask(scope.userId,op.task_id),at=op.fields.scheduled_at,prior=task?.reminderPlan
-      if(!task?.scheduledAt||prior?.state!=='scheduled'||!this.canAdjustClock(task)||typeof at!=='string'||!Number.isFinite(Date.parse(at))||
+      if(!task?.scheduledAt||Date.parse(task.scheduledAt)<=Date.now()||prior?.state!=='scheduled'||!this.canAdjustClock(task)||typeof at!=='string'||!Number.isFinite(Date.parse(at))||
         Date.parse(at)<=Date.now()||Date.parse(at)===Date.parse(task.scheduledAt))return 'memory_review_clock_not_delegated'
+      if(this.store.taskRevisionOrigin(task.id,task.currentRevision)===d.eventId)return 'memory_review_already_adjusted'
+      if(this.db.prepare("SELECT 1 FROM task_suggestion WHERE task_id=? AND json_extract(proposal,'$.memoryReview')=? AND state='pending'").get(task.id,d.eventId))return 'memory_review_choice_pending'
       const sourceClock=this.db.prepare(`SELECT m.timezone FROM task_revision r JOIN changeset c ON c.id=r.basis_changeset AND c.user_id=r.user_id
         JOIN message m ON m.event_id=c.trigger_event_id AND m.user_id=c.user_id AND m.audience='conversation' AND m.role='user'
         WHERE r.task_id=? AND r.scheduled_at IS NOT NULL AND m.timezone IS NOT NULL ORDER BY r.revision DESC LIMIT 1`).get(task.id)
