@@ -1,6 +1,7 @@
 /** Time real concurrent registered-ticket lookups against newly started Hy-Memory owners. */
 import assert from 'node:assert/strict'
-import {mkdtempSync, mkdirSync, writeFileSync} from 'node:fs'
+import {mkdtempSync, mkdirSync, rmSync, writeFileSync} from 'node:fs'
+import {spawnSync} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import {join, dirname, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -10,6 +11,9 @@ import {AlongStore, MemoryService, HyMemoryBackend} from '../lib/along-memory.js
 const project=resolve(dirname(fileURLToPath(import.meta.url)),'..')
 const [python,envFile,output]=process.argv.slice(2)
 assert(python&&envFile&&output,'Pass the existing test Python, private provider env file and report path')
+const checkout = spawnSync('git', ['-C',project,'rev-parse','--show-toplevel','--verify','HEAD'], {encoding:'utf8'})
+const [topLevel, source] = checkout.status === 0 ? checkout.stdout.trim().split('\n') : []
+const provenance = topLevel === project && /^[0-9a-f]{40}$/.test(source ?? '') ? {source} : {}
 const rows=[]
 for(let i=0;i<10;i++){
   const dir=mkdtempSync(join(tmpdir(),'along-cold-comparison-'))
@@ -45,7 +49,8 @@ for(let i=0;i<10;i++){
   }finally{
     await service.close()
     store.close()
+    rmSync(dir,{recursive:true,force:true})
     mkdirSync(dirname(output),{recursive:true})
-    writeFileSync(output,JSON.stringify({kind:'real-sdk-cold-worker-synthetic-index-and-scoped-sqlite',rows},null,2)+'\n',{mode:0o600})
+    writeFileSync(output,JSON.stringify({kind:'real-sdk-cold-worker-synthetic-index-and-scoped-sqlite',...provenance,rows},null,2)+'\n',{mode:0o600})
   }
 }
