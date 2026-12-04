@@ -2,6 +2,33 @@
 
 This is the developer guide to the implementation. It maps the concepts in [001 Domain model](001-domain.md) through [006 Deployment](006-deployment.md) to classes, interfaces and files. Start with the runtime and Engine, then use the module and test tables as a code index.
 
+## Along memory-driven plan review
+
+A governed statement revision and its wake token commit together in `along.sqlite`. The existing follow-up pump groups tokens by account, active goal and affected open task. A temporary exception keeps its expiry instant in the same outbox. Runtime restarts reuse an existing dispatch and Worker. The review records reference identifiers, current evidence state and task revisions. The Worker can keep a plan quietly, adjust a previously delegated clock, or publish one choice for a pending activity. The ChangeSet and suggestion paths recheck the actual current evidence and scope. See [memory review](../src/along/memory/plan-review.ts) and the [registered Worker regression](../tests/along-memory-plan-review.spec.ts).
+
+### Staging a revision against live v26 or v27 data
+
+The compatibility release can serve v26, v27 and v28. In standby, an existing v26 database retains its version and full on-disk table inventory. The connection uses a temporary ticket-read table. An existing open Worker must refresh its memory context after restart. The v27→v28 migration adds two private tables in a single transaction. Standby on a v28 database retains new memory writes and defers new review admission until activation.
+
+Use the existing Compose service and its existing business volume. The trusted operator sets `DB_PATH` to the verified absolute path of the running `along.sqlite` inside the container. Set `MODE_VALUE=standby` before deploying the bridge. The original v26 binary ignores the marker. Run the following as the UID that owns the business database.
+
+```sh
+docker exec -i along-superagent sh -s -- "$DB_PATH" "$MODE_VALUE" <<'SH'
+set -eu
+test -f "$1"
+marker="$(dirname "$1")/memory-review-active-bundle"
+umask 077
+temporary="$(mktemp "$marker.XXXXXX")"
+printf '%s\n' "$2" > "$temporary"
+mv "$temporary" "$marker"
+SH
+```
+
+1. Verify the bridge's actual bundle SHA-256, existing v26/v27 marker, original identifiers and business health. Require the deployer to record this v28-capable release as its successful fallback.
+2. Build and pin the active release. Obtain the SHA-256 of its actual installed `dsh-superagent/lib/index.js`. The active and rollback bundle hashes must differ for automatic selection in the same Compose configuration. If both hashes match, retain standby until a distinct active build is available.
+3. Set `MODE_VALUE="fallback $BRIDGE_BUNDLE_SHA256"` to identify only the verified fallback artifact, and run the same command. Restart the service on the designated active release. The active release and subsequent ordinary releases enable reviews. A rollback to the pinned bridge sees its own hash and immediately selects standby against the same data. Future releases do not need to replace this marker. For a deliberate hold, set the marker to `standby` and restart. The per-process setting `ALONG_MEMORY_REVIEW_STANDBY=1` also forces standby.
+4. On the active release verify the new schema and original task, pairing and reminder identities. On fallback verify v28 remains readable, ordinary business writes persist and no new memory review is admitted. The next active start drains those outstanding revisions. An empty standby destination importing v28 must first be initialized to v28 by an active build.
+
 ## Core classes and glue
 
 Core classes own domain concepts and external boundaries behind small interfaces. Glue translates tool arguments, HTTP requests, Source payloads and DeepSeek Harness events into calls to those classes, then turns results into cards, views and messages.
@@ -413,6 +440,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
 | `src/along/memory/document.ts` | Account memory document, verified prose and correction state |
 | `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
+| `src/along/memory/plan-review.ts` | Durable revisions, expiry wakeups, current task scopes and minimum reschedule authorization |
 | `src/along/memory/recall.ts` | Relevant scoped SQLite statement and observation retrieval |
 | `src/along/memory/interactive-recall.ts` | Bounded wait and single in-flight semantic lookup for interactive memory searches |
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
@@ -559,6 +587,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-inbox.spec.ts` | Along phase-A contract and integration verification: inbox |
 | `tests/along-phaseA-verify.spec.ts` | Along phase-A contract and integration verification: phaseA-verify |
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
+| `tests/along-memory-plan-review.spec.ts` | Registered Worker admission, constrained changes, silent keep, supersession and restart |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
 | `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
 | `tests/along-memory-continuity-live.spec.ts` | Opt-in multi-round real-model comparison of scoped, current facts, expiry, corrections and anonymous scheduling context |

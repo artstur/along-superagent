@@ -6,6 +6,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { ALONG_DDL, ALONG_OLDEST_SCHEMA, ALONG_SCHEMA_VERSION } from './schema.ts'
 import { RESEARCH_DDL } from './research-store.ts'
+import {PLAN_REVIEW_DDL,seedPlanExpiry} from './memory/plan-review.ts'
 import { MEMORY_DDL, MEMORY_DOCUMENT_DDL, MEMORY_TICKET_READ_DDL } from './memory/schema.ts'
 import { HEALTH_DDL, TASK_SCHEDULE_DDL, TASK_TRIGGER_REVIEW_DDL } from './health-schema.ts'
 import { MAINTENANCE_DDL } from './maintenance-schema.ts'
@@ -27,6 +28,18 @@ import { OKX_MEMORY_DDL } from './okx-memory.ts'
 /** Raised when `along.sqlite` cannot be opened or migrated; the caller must abort startup. */
 export class AlongSchemaError extends Error {}
 
+// v26 has no persisted memory read receipts. Its surviving Workers must obtain current evidence
+// after restart. A scope-free fence contains only a ticket id, never user text or facts.
+function fenceLegacyMemoryReads(db:DatabaseSync):void {
+  db.exec(`INSERT OR IGNORE INTO memory_ticket_read(ticket_id,user_id,goal_id,workspace_version,statements)
+    SELECT ticket_id,'','',-1,'[]' FROM work_link WHERE ended_at IS NULL`)
+}
+/** Keep the persistent v26 schema byte-compatible with the previously shipped cold-transfer inventory. */
+export function openV26StandbyReads(db:DatabaseSync):void {
+  db.exec(MEMORY_TICKET_READ_DDL.replace('CREATE TABLE','CREATE TEMP TABLE'))
+  fenceLegacyMemoryReads(db)
+}
+
 /** Reads the stored schema version, or `undefined` for a fresh database without a `meta` table. */
 export function alongSchemaVersion(db: DatabaseSync): number | undefined {
   const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get()
@@ -42,7 +55,8 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
-  27: db => db.exec(MEMORY_TICKET_READ_DDL),
+  28: db => {db.exec(PLAN_REVIEW_DDL);seedPlanExpiry(db)},
+  27: db => {db.exec(MEMORY_TICKET_READ_DDL);fenceLegacyMemoryReads(db)},
   26: db => db.exec(MEMORY_DOCUMENT_DDL),
   25: db => db.exec(OKX_MEMORY_DDL),
   24: db => db.exec(HEALTH_RULE_DAY_DDL),
@@ -105,7 +119,7 @@ const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
  * @throws `AlongSchemaError` when the version is unsupported, or when a migration fails (the transaction is
  * rolled back, so the database file is unchanged); the caller closes the handle.
  */
-export function migrateAlongSchema(db: DatabaseSync): void {
+export function migrateAlongSchema(db: DatabaseSync, requested:26|27|28=ALONG_SCHEMA_VERSION): void {
   const version = alongSchemaVersion(db)
   if (version !== undefined && version > ALONG_SCHEMA_VERSION) {
     throw new AlongSchemaError(`Unsupported along.sqlite schema version ${version}: this build supports up to ${ALONG_SCHEMA_VERSION}`)
@@ -114,15 +128,16 @@ export function migrateAlongSchema(db: DatabaseSync): void {
     throw new AlongSchemaError(`along.sqlite schema ${version} predates schema ${ALONG_OLDEST_SCHEMA}, which this build cannot migrate; ` +
       'restore a backup taken with scripts/along-backup.mjs or start with a new data directory')
   }
-  const migrating = version !== undefined && version < ALONG_SCHEMA_VERSION
+  const targetVersion=Math.max(requested,version??0)
+  const migrating = version !== undefined && version < targetVersion
   try {
     db.exec('BEGIN')
     try {
       db.exec(ALONG_DDL)
-      for (let target = (version ?? 0) + 1; target <= ALONG_SCHEMA_VERSION; target++) MIGRATIONS[target]?.(db)
-      if (version !== ALONG_SCHEMA_VERSION) {
+      for (let target = (version ?? 0) + 1; target <= targetVersion; target++) MIGRATIONS[target]?.(db)
+      if (version !== targetVersion) {
         db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-          .run(String(ALONG_SCHEMA_VERSION))
+          .run(String(targetVersion))
       }
       db.exec('COMMIT')
     } catch (error) {
@@ -132,6 +147,6 @@ export function migrateAlongSchema(db: DatabaseSync): void {
   } catch (error) {
     if (!migrating) throw error instanceof AlongSchemaError ? error : new AlongSchemaError(error instanceof Error ? error.message : String(error), { cause: error })
     const reason = error instanceof Error ? error.message : String(error)
-    throw new AlongSchemaError(`along.sqlite is unchanged at schema ${version}: its migration to schema ${ALONG_SCHEMA_VERSION} failed: ${reason}`, { cause: error })
+    throw new AlongSchemaError(`along.sqlite is unchanged at schema ${version}: its migration to schema ${targetVersion} failed: ${reason}`, { cause: error })
   }
 }
