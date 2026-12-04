@@ -34,6 +34,7 @@ import { TaskIssueStore } from './task-issue.ts'
 import { GoalEventLinks } from './goal-event-link.ts'
 import { healthProgressInvalidated, sameProgressText, type GoalProgress, type GoalProgressEvidence } from './goal-progress.ts'
 import { SuggestionStore } from './task-suggestion.ts'
+import { FeedbackAlternatives } from './feedback-alternative.ts'
 import { ScheduleCoordination } from './schedule-coordination.ts'
 import { matchingWalks } from './walking-evidence.ts'
 import { TaskOccurrenceStore, type ManualOccurrence } from './task-occurrence.ts'
@@ -226,6 +227,7 @@ export class AlongStore {
   readonly issues:TaskIssueStore
   readonly links:GoalEventLinks
   readonly coordination:ScheduleCoordination
+  readonly feedbackAlternatives:FeedbackAlternatives
   readonly suggestions:SuggestionStore
   readonly occurrences: TaskOccurrenceStore
   readonly triggers: TaskTriggerStore
@@ -253,7 +255,8 @@ export class AlongStore {
       this.issues=new TaskIssueStore(this.db)
       this.links=new GoalEventLinks(this.db)
       this.coordination=new ScheduleCoordination(this,this.db)
-      this.suggestions=new SuggestionStore(this.db,this.coordination)
+      this.feedbackAlternatives=new FeedbackAlternatives(this,this.db)
+      this.suggestions=new SuggestionStore(this.db,this.coordination,this.feedbackAlternatives)
       this.occurrences = new TaskOccurrenceStore(this.db)
       this.triggers = new TaskTriggerStore(this.db)
       this.calculations = new CalculationStore(this.db)
