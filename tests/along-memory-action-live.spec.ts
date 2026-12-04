@@ -141,7 +141,8 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
       chat(h,'original_mandate',intended,active.goal)
       store.markDelivered('along:'+userId+':original_mandate',now)
       const originalControls=controls(),initial=store.counts(userId)
-      const beforeChat=store.conversationContextPage(userId,active.goal,undefined,100).items.length
+      const userChat=()=>store.messagesByGoal(userId,active.goal,{limit:100}).items.filter(m=>m.audience==='conversation').length
+      const beforeChat=userChat()
       const seq=store.syncPage(userId,0,1000).items.at(-1)?.seq??0
       const start=performance.now()
       const detail=()=>store.goalDetail(userId,active.goal)
@@ -217,7 +218,7 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
       const notices=sync.filter(s=>s.payload&&typeof s.payload==='object'&&'notification' in s.payload).length
       const controlUnchanged=JSON.stringify(originalControls)===JSON.stringify(controls())
       const finalTime=store.getTask(userId,active.task)!.scheduledAt
-      const chats=store.conversationContextPage(userId,active.goal,undefined,100).items.length-beforeChat
+      const chats=userChat()-beforeChat
       const added=store.counts(userId).tasks-initial.tasks
       Object.assign(row.observed!,{controlUnchanged,finalTime,addedTasks:added,notices,goalChatDelta:chats,
         cards:suggestions().flatMap(s=>s.options.map(o=>({title:o.title,reason:o.reason})))})
