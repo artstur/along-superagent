@@ -66,11 +66,6 @@ const lockedClock=/^(?:请|还是|仍然?|务必|继续|保持|要|先|都|就|�
 const forbidsMoving=/(?:不(?:要|用|许|能|得|准)?|别|勿|禁止)(?:再|随意|自动|自行)?(?:调整|调动|更改|改动|移动|改|动|挪)[^，,。；;]{0,18}$/u
 
 function restrictsClock(text:string,taskName:string):boolean {
-  // A dated move names the time field even when the noun “时间” is absent. A denied or
-  // quoted permission cannot authorize this move or fall back to an older, broader grant.
-  const datedMove=/(?:改|调(?:整)?|移(?:动)?|挪)(?:到|至|为)[^。；;！？!?]{0,32}(?:点|时|[:：]|今[天晚早]|明[天晚早]|后天|周[一二三四五六日天]|早上|上午|晚上|中午|下午|\d{4}-\d{2}-\d{2})/u
-  const indirect=/[“”「」"]|(?:我|你)?(?:没(?:有)?|从未|不曾|不再)(?:明确)?(?:说|允许|授权|同意|要求|让)|(?:不允许|不同意|不要|不可以|别|禁止)|(?:他说|她说|同事说|别人说|据说|转述|举例|例子|比如|例如)/u
-  if(text.split(/[，,。；;！？!?\n]/u).some(clause=>datedMove.test(clause)&&indirect.test(clause)))return true
   if(/(?:keep|leave) (?:the |its |my )?(?:start )?time (?:as is|unchanged|fixed)|(?:do not|don't|never) (?:move|reschedule|change the time)/iu.test(text))return true
   return text.split(/[。；;.!！\n，,]/u).some(clause=>{
     for(const clock of clause.matchAll(/时间|时刻|时段|几点/gu)){
@@ -80,6 +75,30 @@ function restrictsClock(text:string,taskName:string):boolean {
     const only=/(?:只|仅)(?:允许|可以|能|可)?(?:你)?(?:自行|自动|直接)?(?:调整|更改|改动|改)(.+)$/u.exec(clause)
     return !!only && text.includes(taskName) && !/(?:时间|时刻|时段|几点)/u.test(only[1]!)
   })
+}
+
+const datedMove=/(?:改|调(?:整)?|移(?:动)?|挪)[^，,。；;！？!?]{0,32}?(?:到|至|为)[^。；;！？!?]{0,32}(?:点|时|[:：]|今[天晚早]|明[天晚早]|后天|周[一二三四五六日天]|早上|上午|晚上|中午|下午|\d{4}-\d{2}-\d{2})/u
+function mentionsClockPermission(text:string):boolean {
+  return /你可以|允许你|请你?|由你|交给你|你来|you may|you can|please/iu.test(text) &&
+    (datedMove.test(text)||/(?:时间|时刻|时段|time).*(?:调整|改动|重排|更改)|(?:调整|改动|重排|更改).*(?:时间|时刻|时段)|reschedule/iu.test(text))
+}
+
+/** A permission cannot be detached from its speaker by splitting on a comma or quote.
+ * A composite direct request may introduce the same activity, its usual time and the
+ * timing contingency, then explicitly preserve other work. Unknown framing stays a proposal. */
+function directClockInstruction(text:string,clause:string,taskName:string):boolean {
+  const offset=text.indexOf(clause)
+  if(offset<0||text.indexOf(clause,offset+clause.length)>=0)return false
+  const parts=(value:string)=>value.split(/[。；;.!！\n，,]/u).map(part=>part.trim()).filter(Boolean)
+  for(const context of parts(text.slice(0,offset))){
+    if(/^(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)$/u.test(context))continue
+    const request=/^(?:今天|今日|明天|明日)?(?:请|帮我)?(?:安排|计划)(?:一次|本次|这次)?(.+)$/u.exec(context)
+    const usual=/^我(?:通常|平时|一般|习惯|喜欢|偏好)(?:在)?(?:午休|早上|上午|中午|下午|晚上|饭后|晚饭后)(?:时|后)?(.+)$/u.exec(context)
+    const activity=(request??usual)?.[1]
+    if(!activity||activity.length<2||!taskName.includes(activity))return false
+  }
+  return parts(text.slice(offset+clause.length)).every(tail=>
+    /^(?:其他(?:事项|任务|安排)(?:保持|保留|维持)(?:现状|原(?:来|定)?(?:的)?安排|不变)|(?:别动|不要改动|不要调整)其他(?:事项|任务|安排)|谢谢)$/u.test(tail))
 }
 
 /** The clock must be the object of the permission; a grant for another field is independent. */
@@ -149,7 +168,7 @@ export class MemoryPlanReviews {
       const text=String(row.text)
       if(!this.store.memory.contextAllowed(task.userId,String(row.id),text,task.goalId))continue
       if(restrictsClock(text,task.content)||/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?(?:给我)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(text))return
-      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text))continue
+      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text)){if(mentionsClockPermission(text))return;continue}
       for(const sentence of text.split(/[。；;.!！\n]/u).reverse()){
         // Scope this common contingency to a currently unsuitable time. Other conditions
         // need a separately grounded mandate, so leave the schedule available for a proposal.
@@ -159,8 +178,8 @@ export class MemoryPlanReviews {
           const fixed=/^\s*(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
           if(fixed){
             const action=(fixed[1]??fixed[2])!.trim()
-            if(action.length<2||!task.content.includes(action)||!row.timezone)continue
-            if(!this.identifiesTask(task,action))continue
+            if(action.length<2||!task.content.includes(action))continue
+            if(!row.timezone||!this.identifiesTask(task,action)||!directClockInstruction(text,clause.trim(),task.content))return
             const timezone=String(row.timezone),relative=fixed[3]!,base=healthLocalDate(String(row.at),timezone)
             const localDate=relative.includes('-')?relative:new Date(Date.parse(base+'T00:00:00Z')+(/后天/.test(relative)?2:/明/.test(relative)?1:0)*86400000).toISOString().slice(0,10)
             let hour=scheduleNumber(fixed[5]!)
@@ -170,9 +189,14 @@ export class MemoryPlanReviews {
             if(hour>=0&&hour<24&&minute>=0&&minute<60)return {kind:'specified',localDate,clock:[hour,minute].map(v=>String(v).padStart(2,'0')).join(':'),timezone}
             continue
           }
-          if(delegatesClock(clause,task.content)&&this.identifiesTask(task,task.content))return {kind:'delegated'}
+          if(delegatesClock(clause,task.content)){
+            if(!this.identifiesTask(task,task.content)||!directClockInstruction(text,clause.trim(),task.content))return
+            return {kind:'delegated'}
+          }
         }
       }
+      // A new apparent permission with unverified attribution cannot reactivate an older grant.
+      if(mentionsClockPermission(text))return
     }
   }
   private planningWindow(userId:string,goalId:string,id:string,goalScoped:boolean,now:number):number|undefined {
