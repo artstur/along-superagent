@@ -53,6 +53,8 @@ async function route(h:Host,event:string) {
     await h.runtime.idle()
     expect(h.runtime.along!.service.alongStore.getDelivery(trigger)?.status).toBe('delivered')
   },{timeout:8000})
+  const admitted=h.runtime.store.tickets.list().find(t=>t.origin.triggerId===trigger)
+  if(admitted)return admitted.id
   const result=await h.route({kind:'accept',trigger_id:trigger,title:'处理本次请求',worktree_name:event.replaceAll('_','-'),acknowledgement:'收到。'})
   return (result.ticket as {ticket_id:string}).ticket_id
 }
@@ -144,7 +146,8 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
       const start=performance.now()
       const detail=()=>store.goalDetail(userId,active.goal)
       const suggestions=()=>detail().suggestions??[]
-      const moved=()=>store.getTask(userId,active.task)!.scheduledAt!==lunch
+      const initialTime=store.getTask(userId,active.task)!.scheduledAt
+      const moved=()=>Date.parse(store.getTask(userId,active.task)!.scheduledAt!)!==Date.parse(initialTime!)
       const mark=()=>{
         if(row.actionMs!==undefined)return
         if((name==='travel'&&moved())||(name==='rain'&&suggestions().length))
