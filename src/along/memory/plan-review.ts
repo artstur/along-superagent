@@ -66,6 +66,11 @@ const lockedClock=/^(?:请|还是|仍然?|务必|继续|保持|要|先|都|就|�
 const forbidsMoving=/(?:不(?:要|用|许|能|得|准)?|别|勿|禁止)(?:再|随意|自动|自行)?(?:调整|调动|更改|改动|移动|改|动|挪)[^，,。；;]{0,18}$/u
 
 function restrictsClock(text:string,taskName:string):boolean {
+  // A dated move names the time field even when the noun “时间” is absent. A denied or
+  // quoted permission cannot authorize this move or fall back to an older, broader grant.
+  const datedMove=/(?:改|调(?:整)?|移(?:动)?|挪)(?:到|至|为)[^。；;！？!?]{0,32}(?:点|时|[:：]|今[天晚早]|明[天晚早]|后天|周[一二三四五六日天]|早上|上午|晚上|中午|下午|\d{4}-\d{2}-\d{2})/u
+  const indirect=/[“”「」"]|(?:我|你)?(?:没(?:有)?|从未|不曾|不再)(?:明确)?(?:说|允许|授权|同意|要求|让)|(?:不允许|不同意|不要|不可以|别|禁止)|(?:他说|她说|同事说|别人说|据说|转述|举例|例子|比如|例如)/u
+  if(text.split(/[，,。；;！？!?\n]/u).some(clause=>datedMove.test(clause)&&indirect.test(clause)))return true
   if(/(?:keep|leave) (?:the |its |my )?(?:start )?time (?:as is|unchanged|fixed)|(?:do not|don't|never) (?:move|reschedule|change the time)/iu.test(text))return true
   return text.split(/[。；;.!！\n，,]/u).some(clause=>{
     for(const clock of clause.matchAll(/时间|时刻|时段|几点/gu)){
@@ -151,7 +156,7 @@ export class MemoryPlanReviews {
         const normalized=sentence.replace(/(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)[，,]/gu,'')
         if(/若|如果|只有|除非|[“”「」]/u.test(normalized))continue
         for(const clause of normalized.split(/[，,]/u).reverse()){
-          const fixed=/(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
+          const fixed=/^\s*(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
           if(fixed){
             const action=(fixed[1]??fixed[2])!.trim()
             if(action.length<2||!task.content.includes(action)||!row.timezone)continue
