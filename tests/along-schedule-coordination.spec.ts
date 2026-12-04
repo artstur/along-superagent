@@ -5,6 +5,7 @@ import { afterEach,beforeEach,expect,it,vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
+import { MemoryService } from '../src/along/memory/service.ts'
 import type { ManualOccurrence } from '../src/along/task-occurrence.ts'
 
 const user='u_owner',goal='g_study',peer='g_other',identity={userId:user,deviceId:'d_original'}
@@ -150,6 +151,39 @@ function direct(event:string,goalId:string,text:string) {
     occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.user_message',text}},identity).status).toBe('accepted')
 }
 const comboRule='通勤听满二十分钟的课程也计入当天学习'
+it.each([[10,14,'quiet'],[14,10,'quiet'],[10,12,'suggested']] as const)('checks an ordinary chat receipt for both clocks when moving %s to %s',async(start,end,expected)=>{
+  const text='这次学习只能安排在我的空闲时段。'
+  const msg=store.appendMessage({userId:user,eventId:'limited',role:'user',direction:'inbound',text})
+  store.memory.save(user,{quote:text,topic:'学习时段',category:'temporary',expiresAt:at(13),assertion:'explicit',
+    backendIds:[],sourceMessageIds:[msg.id],replaces:[],conflictsWith:[]},msg.seq,[],'active')
+  const memory=new MemoryService(store,{extract:async()=>({backendIds:[],candidates:[]}),search:async()=>[],clearUser:async()=>{},close:async()=>{}})
+  const scope={userId:user,goalId:goal,ticketId:'ordinary_chat'},read=memory.context(scope,[],{query:'学习时段'}).memories[0]!
+  const used=memory.verifyEvidence(scope,scope.ticketId,[read.evidence_id!])!
+  expect(used[0]?.taskWindow).toBeUndefined()
+  const target=activity(goal,start,start+1);activity(peer,start,start+1)
+  const result=store.coordination.suggest(user,goal,proposal(target,end),used)
+  expect(result.status).toBe(expected)
+  expect(store.goalDetail(user,goal).suggestions??[]).toHaveLength(expected==='suggested'?1:0)
+  if(result.status==='suggested')expect(click(target,result.id,result.version,'keep_window',true)).toMatchObject({status:'accepted'})
+  expect(store.occurrences.byId(user,target.taskId,target.id)?.arrangement.scheduled_at).toBe(at(expected==='suggested'?end:start))
+  await memory.close()
+})
+it('adds local times to anonymous windows only for the current direct goal chat with a trusted timezone',()=>{
+  const other=activity(peer,15,17),point=activity(peer,19)
+  direct('timing',goal,'明天有哪些已经占用的时间？')
+  const overview=store.coordination.read(user,goal,'timing')
+  expect(overview).toMatchObject({timezone:'Asia/Shanghai',busy:[
+    {start:at(15),end:at(17),local_start:expect.stringContaining('2026-12-04 23:00'),local_end:expect.stringContaining('2026-12-05 01:00')},
+    {start:at(19),local_start:expect.stringContaining('2026-12-05 03:00')}]})
+  expect(overview.busy[1]).not.toHaveProperty('local_end')
+  for(const word of [peer,other.taskId,point.taskId,'私密'])expect(JSON.stringify(overview)).not.toContain(word)
+  direct('new_direct',goal,'换一个问题')
+  for(const eventId of [undefined,'timing','new_other_goal']) {
+    const fallback=store.coordination.read(user,goal,eventId)
+    expect(fallback).not.toHaveProperty('timezone')
+    expect(fallback.busy).toEqual([{start:at(15),end:at(17)},{start:at(19)}])
+  }
+})
 const comboActivity='今天地铁上有三十分钟可以听课'
 it('explains how a real activity can satisfy the goal without writing a completion or moving either task',()=>{
   const target=activity(goal,10,11),other=activity(peer,10,12)

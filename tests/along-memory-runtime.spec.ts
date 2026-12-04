@@ -8,7 +8,7 @@ import { Store } from '../src/app/store.ts'
 import { HyMemoryBackend } from '../src/along/memory/hy-client.ts'
 import { alongKind } from '../src/sources/along.ts'
 import { WORK_TOOLS } from '../src/app/sessions.ts'
-import type { ExtractionInput } from '../src/along/memory/model.ts'
+import type { ExtractionInput, MemoryCandidate } from '../src/along/memory/model.ts'
 
 const USER = 'u_cccccccc', DEVICE = 'd_cccccccc'
 let host: Host | undefined
@@ -50,6 +50,71 @@ function syntheticSdk() {
       ...(source.goalIds.length ? { goalId: source.goalIds[0] } : {}) })) }))
   return vi.spyOn(HyMemoryBackend.prototype, 'search').mockResolvedValue(['sdk-node'])
 }
+it('keeps constraints, current corrections and applicable exceptions in a dense registered decision read', async()=>{
+  const sdk=syntheticSdk()
+  const {h,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,status:'active',title:'运动训练'})
+  const save=(topic:string,quote:string,props:Partial<MemoryCandidate>={})=>{
+    const source=store.appendMessage({userId:USER,eventId:'seed_'+quote,role:'user',direction:'inbound',text:quote})
+    return store.memory.save(USER,{topic,quote,category:'preference',assertion:'explicit',sourceMessageIds:[source.id],
+      backendIds:[],replaces:[],conflictsWith:[],...props},source.seq,props.backendIds??[],'active')
+  }
+  const avoid=save('运动训练条件','以后训练绝不安排在清早。')
+  const outdated=save('运动训练强度','以前做高强度训练。')
+  store.memory.setStatus(USER,outdated.id,'superseded')
+  const correction=save('运动训练强度','以后训练改为舒缓节奏。')
+  const base=save('可用时段','平时静思在午间。')
+  const exception=save('活动窗口','这周出差，只能晚上活动。',{category:'temporary',expiresAt:'2099-01-01T00:00:00Z'})
+  const finance=save('证券流程','本周只能晚上交易。',{category:'temporary',expiresAt:'2099-01-01T00:00:00Z'})
+  const other=store.insertGoal({userId:USER,domain:'custom'})
+  const hidden=save('运动训练私事','这个训练目标必须严格保密。',{goalId:other.id})
+  for(let i=0;i<14;i++)save('运动训练用品'+i,'我喜欢运动训练用品上的图案'+i+'。')
+  const worker=await dispatch(h,headers,'dense_read','给我的运动训练选一个今天最合适的选项：清早轻走、午休冲刺、晚间轻走。',goal.id)
+  const read=await h.runTool(worker,'along_conversation_read',{})
+  const rows=read.memories as {id:string;evidence_id:string}[]
+  expect(rows).toHaveLength(8)
+  expect(rows.slice(0,3).map(row=>row.id).sort()).toEqual([avoid.id,correction.id,exception.id].sort())
+  expect(rows.every(row=>row.evidence_id?.startsWith('me_'))).toBe(true)
+  expect(read.memory_recall).toMatchObject({remaining:9,remaining_constraints:0})
+  expect(rows.some(row=>[base.id,outdated.id,hidden.id,finance.id].includes(row.id))).toBe(false)
+  expect(sdk).not.toHaveBeenCalled()
+  for(let i=0;i<7;i++)save('运动训练例行条件'+i,'运动训练必须满足条件'+i+'。')
+  const overflow=await h.runTool(worker,'along_conversation_read',{})
+  expect(overflow.memory_recall).toMatchObject({remaining_constraints:2,next_topics:[expect.any(String),expect.any(String)]})
+},25_000)
+it('uses a semantic match to the standing preference, rechecking its current scoped exception and source after retrieval',async()=>{
+  const search=syntheticSdk()
+  const {h,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,status:'active',title:'工作日动一动'})
+  const save=(topic:string,quote:string,category:'preference'|'temporary',ids:string[],goalId?:string)=>{
+    const source=store.appendMessage({userId:USER,eventId:'seed_'+quote,role:'user',direction:'inbound',text:quote})
+    return store.memory.save(USER,{topic,quote,category,assertion:'explicit',sourceMessageIds:[source.id],goalId,
+      ...(category==='temporary'?{expiresAt:'2099-01-01T00:00:00Z'}:{}),backendIds:ids,replaces:[],conflictsWith:[]},source.seq,ids,'active')
+  }
+  const base=save('锻炼时段','以后锻炼尽量留在午休。','preference',['account-base'])
+  const current=save('锻炼时段','这周出差，只能晚上活动。','temporary',[],goal.id)
+  const other=store.insertGoal({userId:USER,domain:'custom'})
+  const hidden=save('绝密','只有另一目标能看到。','preference',['private'],other.id)
+  search.mockResolvedValue([hidden.backendIds[0]!,base.backendIds[0]!])
+  const worker=await dispatch(h,headers,'sparse_read','给我个主意',goal.id)
+  const scope={userId:USER,goalId:goal.id}
+  const read=await h.runTool(worker,'along_conversation_read',{})
+  expect(read.memories).toEqual([expect.objectContaining({id:current.id,evidence_id:expect.any(String)})])
+  expect(search).toHaveBeenCalledTimes(1)
+  store.memory.setStatus(USER,current.id,'withdrawn')
+  expect((await h.runTool(worker,'along_conversation_read',{})).memories).toEqual([expect.objectContaining({id:base.id})])
+  let finish!:(ids:string[])=>void
+  search.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const pending=h.runTool(worker,'along_conversation_read',{})
+  await vi.waitFor(()=>expect(finish).toBeTypeOf('function'))
+  store.memory.forget(USER,base.id);finish(base.backendIds)
+  const result=await pending
+  expect(result.memories).toEqual([])
+  expect(JSON.stringify(result.memories)).not.toContain(hidden.content)
+  expect(store.memory.effective(scope.userId,scope.goalId)).toEqual([])
+},25_000)
 it('assembles memory in Runtime and exposes scoped, strict, lossless tools with SQLite fallback and ordered shutdown', async () => {
   const search = syntheticSdk()
   const { h, along, store, headers } = await configured()
@@ -266,6 +331,10 @@ it.each(['update','cancel','reply'] as const)('rechecks recalled memory immediat
     {text:'午休散步最适合你。',notify:'recommendation_ready',memory_evidence:[statement.evidence_id]}):
     await h.runTool(worker,'along_task_'+operation,operation==='update'?{...args,fields:{content:'午休散步'}}:args)
   expect(result).toMatchObject({status:'invalid',reason:'memory_evidence_unavailable'})
+  if(operation==='reply'){
+    expect(result).toMatchObject({reply_persisted:false,next_tool:{name:'along_conversation_read',arguments:{}}})
+    expect(JSON.stringify(result)).not.toContain(statement.evidence_id)
+  }
   const {memory_evidence:_ignored,...withoutReceipt}=args
   const omitted=operation==='reply'?await h.runTool(worker,'along_chat_reply',{text:'午休散步最适合你。'}):
     await h.runTool(worker,'along_task_'+operation,operation==='update'?{...withoutReceipt,fields:{content:'午休散步'}}:withoutReceipt)
