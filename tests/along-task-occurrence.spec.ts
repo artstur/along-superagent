@@ -1000,6 +1000,31 @@ function workoutEvent(eventId:string,activity:string,startAt=walkStart,endAt=wal
       context:{windowDays:28,weekStartAt:'2026-11-23T00:00:00+08:00',todayMinutes:120,todayCount:2,yesterdayMinutes:40,latestWorkoutAt:endAt,patterns:[],
         recentSessions:[{activity,startAt,endAt,durationMinutes,location:'unknown'}]}}]}}
 }
+it('keeps the walking evidence contract after an activity feedback and resolves only from qualifying workout data',async()=>{
+  chat('request_walk',walkMandate)
+  expect(change('request_walk',[walkOp]).status).toBe('applied')
+  const task=db.goalDetail(who.userId,goalId).tasks[0]!,item=task.occurrence!
+  expect(note(task.id,'rain','这次因为下雨不能去公园了').status).toBe('accepted')
+  expect(await alternative(task,'rain')).toMatchObject({status:'quiet'})
+  expect(db.goalDetail(who.userId,goalId).suggestions).toEqual([])
+  const inbox=createInbox(db)
+  expect(inbox.acceptEvent(workoutEvent('short_walk','walking',walkStart,walkEnd,8),who).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,item.id)).toEqual(item)
+  expect(inbox.acceptEvent(workoutEvent('full_walk','walking'),who).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,item.id)).toMatchObject({id:item.id,result:'completed',
+    completionSource:'health',arrangement:{walking_evidence:{minimum_minutes:20}}})
+})
+it('changes this weekly slot while preserving the following week and its clock',async()=>{
+  const task=weekly(),current=task.occurrence!,next=task.additionalOccurrences![0]!
+  note(task.id,'rain','这次因为下雨不能去徒步了')
+  const card=await alternative(task,'rain') as {id:string,version:number}
+  expect(card).toMatchObject({status:'suggested'})
+  const accept=choose(task.id,card.id,card.version,'one_week_only')
+  expect(createInbox(db).acceptEvent({...accept,payload:{...accept.payload,option_id:'alternative'}},who).status).toBe('accepted')
+  expect(db.occurrences.byId(who.userId,task.id,current.id)).toMatchObject({id:current.id,arrangement:{title:'室内拉伸',
+    scheduled_at:current.arrangement.scheduled_at}})
+  expect(db.occurrences.byId(who.userId,task.id,next.id)).toEqual(next)
+})
 it.each(['before-plan','after-deadline','manual','ignored','revoked'] as const)('uses a matching authorized walking session for the task period (%s)',scenario=>{
   const inbox=createInbox(db),good=workoutEvent('verified_walk','walking')
   if(scenario==='before-plan'||scenario==='revoked')expect(inbox.acceptEvent(good,who).status).toBe('accepted')

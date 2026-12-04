@@ -143,7 +143,7 @@ export class SuggestionStore {
       const item=this.feedback.current(user,goal,target,now)?.item
       if (!item) return 'suggestion_target_changed'
       if (decision==='accepted') {
-        const {route,walking_evidence,...clock}=item.arrangement
+        const {route,...clock}=item.arrangement
         store.occurrences.reschedule(item,{...clock,title:target.title,detail:target.detail},item.timezone)
         taskId=item.taskId;occurrenceId=item.id
         effect={taskId,occurrenceId,revision:item.revision+1,priorArrangement:item.arrangement}

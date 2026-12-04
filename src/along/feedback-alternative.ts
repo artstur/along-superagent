@@ -74,7 +74,7 @@ export class FeedbackAlternatives {
         target.memory?.length && !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},target.memory)) return
     const item=task.occurrence
     if (!item || item.id!==target.occurrence_id || item.revision!==target.revision || item.result!=='pending' ||
-        item.reminderRepeat || item.steps || item.sleep || item.health) return
+        item.reminderRepeat || item.steps || item.sleep || item.health || item.arrangement.walking_evidence) return
     const end=item.arrangement.action_until ?? item.arrangement.confirm_until ?? civilDayBounds(item.arrangement.action_at,item.timezone)[1]
     const source=this.store.findInboxEvent(user,target.source),message=this.store.getMessage(user,`msg:${user}:${target.source}`)
     if (Date.parse(now)>=Date.parse(end) || !source || source.status!=='accepted' || !message || message.role!=='user' || message.direction!=='inbound' ||
