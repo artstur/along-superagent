@@ -23,11 +23,11 @@
   "skills": [
     {
       "name": "dsh-superagent-along-goal",
-      "sha256": "bc148ca57a8ec25a3a46b64c0ffc450a3f33372756033df18adf0415727fc914"
+      "sha256": "182603b7bf906e267d3d52dc6c0ec4612d8fd480198799f9d173b57b24ff7fb9"
     },
     {
       "name": "dsh-superagent-along-task",
-      "sha256": "f636574c144513bd9803c74690776e97ca206612c0afc82925e8818044d1914e"
+      "sha256": "1dc6ece5191bf5823c49ddba1774bc64720f9be29c1a5b454821878dc31f826e"
     },
     {
       "name": "dsh-superagent-along-research",
