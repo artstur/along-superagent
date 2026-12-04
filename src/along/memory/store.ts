@@ -70,6 +70,12 @@ export class MemoryStore {
   }
   trackedTickets():string[] { return this.rows('SELECT DISTINCT ticket_id FROM memory_ticket_read').map(r=>String(r.ticket_id)) }
   releaseTicket(ticketId:string):void { this.run('DELETE FROM memory_ticket_read WHERE ticket_id=?',ticketId) }
+  /** Cheap negative lookup. A positive result still requires the full governed source checks before SDK access. */
+  hasIndexedCandidate(userId:string,goalId?:string):boolean {
+    return !!this.rows(`SELECT 1 FROM memory m JOIN memory_detail d ON d.memory_id=m.id
+      WHERE m.user_id=? AND m.status='active' AND (d.goal_id IS NULL OR d.goal_id=?) AND json_array_length(d.backend_ids)>0 LIMIT 1`,
+      userId,goalId??null).length
+  }
   /** Rechecks all filters at read time, including after a slow SDK search returns. */
   effective(userId: string, goalId?: string, now = Date.now()): GovernedMemory[] {
     return this.recallView(userId,goalId,now).active
