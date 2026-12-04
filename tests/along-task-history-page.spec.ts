@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { AlongService } from '../src/along/service.ts'
@@ -49,6 +49,45 @@ describe('paged goal task reads', () => {
     store.appendTaskRevision({userId:user,taskId:todo.id,status:'cancelled'})
     expect(store.listTasks(user,{goalId,history:true}).items.find(t=>t.id===todo.id)?.status).toBe('cancelled')
     store.close()
+  })
+  it('pages an expired bare time task at its source timezone midnight while preserving legacy feedback and open-ended arrangements',()=>{
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-02T04:59:59.999Z')) // New York fall-back day, locally 23:59:59
+    const {store}=seeded(0)
+    const scheduledAt='2026-11-01T05:30:00.000Z'
+    try {
+      const source=store.appendMessage({userId:user,eventId:'source_clock',role:'user',direction:'inbound',
+        text:'凌晨去预约',timezone:'America/New_York',audience:'conversation'})
+      const create=(name:string,at:string,sourceId?:string)=>{
+        const t=store.insertTask({userId:user,goalId,taskId:'t_'+name,content:name,scheduledAt:at})
+        store.appendTaskRevision({userId:user,taskId:t.id,scheduledAt:at,originEventId:sourceId})
+        store.triggers.put(store.assertTaskOwner(user,t.id),{kind:'time',actor:'user',capability:'reminder'},1)
+        store.health.savePlan(t.id,{state:'scheduled',source:'user',repeat:'once',explanation:'按计划提醒'})
+        return t.id
+      }
+      const legacy=create('legacy',scheduledAt,source.eventId)
+      const future=create('future','2026-11-04T04:00:00.000Z',source.eventId)
+      const unknown=create('no_zone',scheduledAt)
+      const ordinary=create('open_ended',scheduledAt,source.eventId)
+      store.occurrences.planOnce(user,ordinary,{title:'带材料',detail:'随时可以交',
+        scheduled_at:scheduledAt,prepare_at:scheduledAt,action_at:scheduledAt},'America/New_York')
+      const page=()=>store.listTasks(user,{goalId,history:true},{limit:50}).items.map(t=>t.id)
+      expect(page()).not.toContain(legacy)
+      vi.setSystemTime(new Date('2026-11-02T05:00:00.000Z'))
+      expect(page()).toEqual([legacy])
+      expect(store.getTask(user,legacy)).toMatchObject({status:'open',reminderPlan:{timezone:'America/New_York'}})
+      expect(store.getTask(user,legacy)?.occurrence).toBeUndefined()
+      vi.setSystemTime(Date.parse(scheduledAt)+48*3600_000)
+      expect(page()).toContain(unknown)
+      expect(page()).not.toContain(future)
+      expect(page()).not.toContain(ordinary)
+      const result=createInbox(store).acceptEvent({event_id:'evt_old_slot_done',schema_version:'1',event_type:'along.message',
+        kind:'task.completed',goal_id:goalId,task_id:legacy,occurred_at:scheduledAt,timezone:'America/New_York',
+        payload:{event_type:'along.message',kind:'task.completed',task_id:legacy,completed_at:scheduledAt}}, {userId:user,deviceId:device})
+      expect(result.status).toBe('accepted')
+      expect(store.getTask(user,legacy)?.status).toBe('done')
+      expect(page().filter(id=>id===legacy)).toHaveLength(1)
+    } finally {store.close();vi.useRealTimers()}
   })
   it('keeps the goal snapshot bounded while the paged route reaches the oldest completed task', async () => {
     const { store, call } = seeded(201)
