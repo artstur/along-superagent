@@ -11,7 +11,7 @@ import type {HealthDispatch} from '../health-store.ts'
 import type {AlongChangeSetInput, AlongCommitScope} from '../service.ts'
 import {healthLocalDate} from '../health-daily.ts'
 import {scheduleNumber} from '../reminder-plan.ts'
-import {memoryTerms} from './recall.ts'
+import {memoryTerms,planningAvailability} from './recall.ts'
 import type {GovernedMemory, UsedMemoryEvidence} from './model.ts'
 
 // Only the known rollback bundle stays in standby after activation. New ordinary releases
@@ -54,7 +54,7 @@ export function signalMemoryChange(db:DatabaseSync,id:string,reason:string,expir
 }
 type Signal={id:string;generation:number;reason:string}
 type ClockGrant={kind:'delegated'}|{kind:'specified';localDate:string;clock:string;timezone:string}
-type TaskRef={id:string;revision:number;occurrences:string}
+type TaskRef={id:string;revision:number;occurrences:string;memoryIds?:string[]}
 export type MemoryGoalReview={signals:Signal[];tasks:TaskRef[];effectiveState:string;superseded:boolean}
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const stateOf=(rows:GovernedMemory[])=>digest(rows.map(row=>[row.id,row.revision,row.sourceMessageIds]).sort())
@@ -210,10 +210,12 @@ export class MemoryPlanReviews {
     const horizon=now+7*86400000
     // The persisted pointer keeps its goal when a fact expires or is withdrawn. Only
     // current governed facts are ever returned to the Worker, including any standing replacement.
-    if(goalScoped)return Math.min(horizon,fact?.expiresAt?Date.parse(fact.expiresAt):horizon)
-    if(fact?.category!=='temporary'||!fact.expiresAt)return
-    return /(?:只|才|没|不).{0,18}(?:有空|有时间|抽得出时间)(?:[。.!！]?$)|(?:only (?:free|available)|unavailable)\b/iu.test(fact.content.trim())
-      ? Math.min(Date.parse(fact.expiresAt),horizon) : undefined
+    if(goalScoped && fact && planningAvailability(fact))return Math.min(horizon,fact.expiresAt?Date.parse(fact.expiresAt):horizon)
+    if(fact?.category!=='temporary'||!fact.expiresAt||!planningAvailability(fact))return
+    // Temporary account facts are bounded review candidates, not a lexical claim of
+    // relevance. The Worker must compare the original quotation with each selected slot.
+    // Domain titles cannot reliably match personal availability paraphrases.
+    return Math.min(Date.parse(fact.expiresAt),horizon)
   }
   private candidates(userId:string,goalId:string,topic:string,id:string,goalScoped:boolean,now:number):TaskRef[] {
     const store=this.store
@@ -225,7 +227,7 @@ export class MemoryPlanReviews {
       .all(userId,goalId,topic).map(row=>String(row.id)))
     // For a revoked/expired statement match its topic and historical associations only. Its words never reach a Worker.
     const reviewed=this.db.prepare(`SELECT DISTINCT json_extract(t.value,'$.id') AS task FROM memory_goal_review r JOIN health_dispatch d ON d.event_id=r.event_id,
-      json_each(r.tasks) t WHERE d.user_id=? AND d.goal_id=? AND EXISTS(SELECT 1 FROM json_each(r.signals) s WHERE json_extract(s.value,'$.id')=?)`).all(userId,goalId,id)
+      json_each(r.tasks) t WHERE d.user_id=? AND d.goal_id=? AND EXISTS(SELECT 1 FROM json_each(t.value,'$.memoryIds') s WHERE s.value=?)`).all(userId,goalId,id)
     for(const row of reviewed)prior.add(String(row.task))
     const terms=new Set(memoryTerms(topic))
     const until=this.planningWindow(userId,goalId,id,goalScoped,now),timed:{at:number;ref:TaskRef}[]=[]
@@ -266,7 +268,7 @@ export class MemoryPlanReviews {
         if(!tasks.length)continue
         const batch=batches.get(goalId)??{userId,signals:[],tasks:new Map<string,TaskRef>()}
         batch.signals.push({id,generation:Number(row.generation),reason:String(row.reason)})
-        for(const task of tasks)batch.tasks.set(task.id,task)
+        for(const task of tasks){const old=batch.tasks.get(task.id);batch.tasks.set(task.id,{...task,memoryIds:[...new Set([...old?.memoryIds??[],id])].sort()})}
         batches.set(goalId,batch)
       }
       this.db.prepare('UPDATE memory_plan_signal SET dirty=0 WHERE memory_id=?').run(id)
@@ -281,7 +283,7 @@ export class MemoryPlanReviews {
         for(const s of old.signals)if(!signals.has(s.id))signals.set(s.id,s)
         for(const ref of old.tasks){
           const task=this.store.getTask(userId,ref.id),current=task&&this.taskRef(task)
-          if(current)tasks.set(current.id,current)
+          if(current){const next=tasks.get(current.id);tasks.set(current.id,{...current,memoryIds:[...new Set([...ref.memoryIds??[],...next?.memoryIds??[]])].sort()})}
         }
       }
       const changes=[...signals.values()].sort((a,b)=>a.id.localeCompare(b.id)),refs=[...tasks.values()].sort((a,b)=>a.id.localeCompare(b.id))
@@ -316,11 +318,20 @@ export class MemoryPlanReviews {
     }
     this.db.prepare('UPDATE health_dispatch SET result=? WHERE event_id=? AND result IS NULL').run(JSON.stringify({outcome:'superseded',types:[],reason:'Review inputs changed.'}),d.eventId)
   }
+  /** Host-owned applicability: never let the Worker omit an applicable exception. */
+  private taskFacts(d:HealthDispatch,taskId:string,now:number) {
+    const ref=d.memoryReview!.tasks.find(t=>t.id===taskId)
+    const topics=this.topics(d.userId,(ref?.memoryIds??[]).map(id=>({id,generation:0,reason:'association'})))
+    // An already-active constraint from an earlier, finished review is still binding.
+    // Relevance belongs to the Host, not the current batch or the Worker's evidence list.
+    return this.store.memory.effective(d.userId,d.goalId,now).filter(f=>topics.has(f.topic) ||
+      this.candidates(d.userId,d.goalId,f.topic,f.id,f.goalId===d.goalId,now).some(candidate=>candidate.id===taskId))
+  }
   proposalAllowed(d:HealthDispatch,taskId:string,at:string,evidence:UsedMemoryEvidence[]|undefined,now:number):boolean {
     if(!d.readSnapshot||!d.memoryReview?.tasks.some(ref=>ref.id===taskId)||!this.current(d,now))return false
     const task=this.store.getTask(d.userId,taskId)
     if(!task||this.store.taskRevisionOrigin(task.id,task.currentRevision)===d.eventId)return false
-    const current=this.facts(d.userId,d.goalId,d.memoryReview.signals,now)
+    const current=this.taskFacts(d,taskId,now)
     return !!evidence?.some(e=>e.kind==='statement'&&current.some(f=>f.id===e.id))&&
       current.every(f=>!f.expiresAt||Date.parse(f.expiresAt)>Date.parse(at))
   }
@@ -328,13 +339,13 @@ export class MemoryPlanReviews {
     if(!this.current(d)||d.result)throw new Error('memory_review_unavailable')
     const review=d.memoryReview!
     this.store.health.read(d.eventId,[])
-    const facts=this.facts(d.userId,d.goalId,review.signals,Date.now())
+    const facts=[...new Map([...this.facts(d.userId,d.goalId,review.signals,Date.now()),...review.tasks.flatMap(t=>this.taskFacts(d,t.id,Date.now()))].map(f=>[f.id,f])).values()]
     const current=memory?.present({userId:d.userId,goalId:d.goalId},facts,ticketId)??facts.map(f=>({...f,evidence_id:undefined}))
     return {goal_id:d.goalId,input_version:d.inputVersion,changes:[...new Set(review.signals.map(s=>s.reason))],
       tasks:review.tasks.map(ref=>{const task=this.store.getTask(d.userId,ref.id)!;const grant=this.clockGrant(task);return {...task,clock_change_authorized:!!grant,clock_change_scope:grant}}),
       coordination:this.store.coordination.read(d.userId,d.goalId),
       current_statements:current.map(m=>({id:m.id,content:m.content,topic:m.topic,expires_at:m.expiresAt,evidence_id:m.evidence_id})),
-      instruction:'Check the original task and recent direct instructions. Use the statement evidence IDs below. Offer one narrowly scoped time choice for an actionable human occurrence if its current time is unsuitable. Keep a fitting plan silently. Only move a future Agent-chosen clock within its original mandate and date. Preserve fixed commitments, other tasks, completion and recurrence. Use need_data for insufficient authority.'}
+      instruction:'Check the original task and recent direct instructions. Use the statement evidence IDs below. Account temporary statements are candidates, not proof of relevance: judge their semantic applicability to each task and keep unrelated tasks silently. Offer one narrowly scoped time choice or along_feedback_alternative for the same actionable human occurrence if the actual activity no longer fits. Use duration_minutes only to shorten this occasion within its existing action window. A preference never authorizes an automatic activity change. Keep a fitting plan silently. Only move a future Agent-chosen clock within its original mandate and date. Preserve fixed commitments, other tasks, completion and recurrence. Use need_data for insufficient authority.'}
   }
   refusal(input:AlongChangeSetInput,scope:AlongCommitScope):string|undefined {
     if(!scope.triggerEventId?.startsWith('memory_review_'))return
@@ -364,7 +375,7 @@ export class MemoryPlanReviews {
       const day=new Intl.DateTimeFormat('en-CA',{timeZone:zone,dateStyle:'short'})
       if(day.format(new Date(at))!==day.format(new Date(task.scheduledAt)))return 'memory_review_preserve_occurrence_date'
       if(this.store.coordination.clockOccupied(scope.userId,d.goalId,at))return 'memory_review_time_occupied'
-      if(facts.some(m=>m.expiresAt&&Date.parse(m.expiresAt)<=Date.parse(at)))return 'memory_review_exception_ends_before_task'
+      if(this.taskFacts(d,task.id,Date.now()).some(m=>m.expiresAt&&Date.parse(m.expiresAt)<=Date.parse(at)))return 'memory_review_exception_ends_before_task'
     }
   }
   finish(d:HealthDispatch,input:z.infer<typeof MEMORY_REVIEW_FINISH>){

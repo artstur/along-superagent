@@ -15,7 +15,7 @@ type HistoricalMemory = Omit<GovernedMemory,'status'> & {status:GovernedMemory['
 type Presented<T> = T & {evidence_id?:string}
 const statement = (item: GovernedMemory) => ({
   id: item.id, kind: 'statement' as const, attributeKey: item.topic, goalId: item.goalId, status: item.status,
-  content: item.content, category: item.category, expiresAt: item.expiresAt, revision: item.revision, sourceIds: item.sourceMessageIds,
+  content: item.content, planningScope:item.planningScope, category: item.category, expiresAt: item.expiresAt, revision: item.revision, sourceIds: item.sourceMessageIds,
 })
 type MemoryEntry = ReturnType<typeof statement> | DerivedMemory
 type TaskWindow = NonNullable<UsedMemoryEvidence['taskWindow']>
@@ -154,7 +154,7 @@ export class MemoryService {
       if (!Array.isArray(result.candidates) || result.candidates.length > 100 || !Array.isArray(result.backendIds)
         || result.backendIds.some(id => typeof id !== 'string')) throw new Error('invalid memory response')
       // Validate the entire proposal before committing anything; malformed output must stay retryable.
-      const candidates = result.candidates.map(candidate => MemoryCandidateSchema.parse(candidate))
+      const candidates = result.candidates.map(raw => {const candidate=MemoryCandidateSchema.parse(raw);return {...candidate,planningScope:candidate.planningScope??'topic' as const}})
       memory.recordSdkResult(attemptId, result.requestId, result.backendIds)
       let saved = 0
       memory.finish(operation, attemptId, result.requestId, result.backendIds, () => {
@@ -225,7 +225,7 @@ export class MemoryService {
   failureStreak(userId: string): number { return this.store.memory.failureStreak(userId) }
 
   /** A direct Worker can persist the person's own explicit statement before the next maintenance batch. */
-  remember(scope:Scope,event:string|undefined,input:{quote:string;topic:string;category:'preference'|'fact'|'temporary';scope:'account'|'goal';replaces?:string}) {
+  remember(scope:Scope,event:string|undefined,input:{quote:string;topic:string;category:'preference'|'fact'|'temporary';planningScope?:MemoryCandidate['planningScope'];scope:'account'|'goal';replaces?:string}) {
     return this.store.atomic(()=>{
       const {userId,goalId}=scope
       if (!event || this.store.findInboxEvent(userId,event)?.eventType!=='along.user_message'
@@ -244,7 +244,7 @@ export class MemoryService {
       if (input.scope==='account' && /(?:仅|只|本|这个|当前).{0,8}(?:目标|计划|项目)|\b(?:only (?:here|for)|this (?:goal|project))\b/iu.test(quote)) return {status:'unavailable',reason:'goal_scope_required'}
       if (input.replaces && !/更正|改(?:成|为|在|到)|改一下|取代|不再|而是|纠正|instead|correct|replace/iu.test(quote)) return {status:'unavailable',reason:'correction_required'}
       const source=this.store.memory.sources(userId,[message.id])
-      const candidate:MemoryCandidate={quote:input.quote,topic:input.topic,category:input.category,assertion:'explicit',
+      const candidate:MemoryCandidate={quote:input.quote,topic:input.topic,category:input.category,planningScope:input.planningScope,assertion:'explicit',
         sourceMessageIds:[message.id],...(input.scope==='goal'?{goalId}:{}),backendIds:[],replaces:input.replaces?[input.replaces]:[],conflictsWith:[]}
       const changed=this.apply(userId,candidate,source,[])
       const record=this.store.memory.memories(userId).find(m=>m.goalId===candidate.goalId && m.topic===input.topic && m.content===input.quote && m.sourceMessageIds.includes(message.id))
@@ -286,9 +286,12 @@ export class MemoryService {
     const replay=previous.find(row=>row.assertion==='explicit' && row.status!=='candidate'
       && quote.length>0 && row.content.includes(quote) && matching.every(source=>row.sourceMessageIds.includes(source.id)))
     if (replay) {
-      if (replay.status!=='active' || !candidate.backendIds.some(id=>!replay.backendIds.includes(id))) return false
-      memory.indexRetained(replay,candidate.backendIds)
-      return true
+      if (replay.status!=='active') return false
+      const classified=candidate.quote===replay.content && candidate.goalId===replay.goalId && candidate.category===replay.category
+        && memory.classifyPlanning(replay,candidate.planningScope)
+      const indexed=candidate.backendIds.some(id=>!replay.backendIds.includes(id))
+      if(indexed)memory.indexRetained(replay,candidate.backendIds)
+      return !!classified || indexed
     }
     if (candidate.category==='temporary') {
       if (candidate.assertion!=='explicit' || matching.length!==1 || !candidate.goalId && /(?:这个目标|本目标|这项任务)/u.test(candidate.quote)) return false
@@ -317,7 +320,7 @@ export class MemoryService {
     let status: GovernedMemory['status'] = candidate.assertion === 'explicit' ? 'active' : 'candidate'
     if (candidate.expiresAt && Date.parse(candidate.expiresAt) <= now) status = 'candidate'
     if (!relationshipIds.length && same?.status === status && same.sourceSeq === sourceSeq && candidate.sourceMessageIds.every(id => same.sourceMessageIds.includes(id))
-      && candidate.backendIds.every(id => same.backendIds.includes(id))) return false
+      && candidate.backendIds.every(id => same.backendIds.includes(id)) && (!candidate.planningScope || same.planningScope===candidate.planningScope)) return false
     if (status === 'active') {
       const unresolved = current.filter(item => item.id !== same?.id && !candidate.replaces.includes(item.id))
       const conflicts = current.filter(item => candidate.conflictsWith.includes(item.id))

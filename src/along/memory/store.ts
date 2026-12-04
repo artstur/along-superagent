@@ -10,7 +10,7 @@ const hash = (value: string): string => createHash('sha256').update(value.normal
 type Row = Record<string, SQLInputValue>
 const list = (value: SQLInputValue | undefined): string[] => JSON.parse(String(value)) as string[]
 const stamp = (): string => new Date().toISOString()
-const memoryRows = `SELECT mem.*, d.*, r.content FROM memory mem JOIN memory_detail d ON d.memory_id=mem.id
+const memoryRows = `SELECT mem.*, d.*, r.content, (SELECT value FROM meta ps WHERE ps.key='memory_planning_scope:'||mem.id) AS planning_scope FROM memory mem JOIN memory_detail d ON d.memory_id=mem.id
   JOIN memory_revision r ON r.memory_id=mem.id AND r.revision=mem.current_revision`
 const deletedSource = `SELECT 1 FROM message_goal_link l JOIN meta d ON d.key='${GOAL_DELETED_PREFIX}'||l.goal_id WHERE l.user_id=m.user_id AND l.message_id=m.id`
 
@@ -41,7 +41,7 @@ export class MemoryStore {
   private memory(row: Row): GovernedMemory {
     return { id: String(row.id), userId: String(row.user_id), content: String(row.content), topic: String(row.topic),
       goalId: row.goal_id === null ? undefined : String(row.goal_id), expiresAt: row.expires_at === null ? undefined : String(row.expires_at),
-      status: String(row.status) as MemoryStatus, revision: Number(row.current_revision), sourceMessageIds: list(row.source_ids),
+      planningScope:row.planning_scope==null?undefined:String(row.planning_scope) as GovernedMemory['planningScope'], status: String(row.status) as MemoryStatus, revision: Number(row.current_revision), sourceMessageIds: list(row.source_ids),
       sourceSeq: Number(row.source_seq), backendIds: list(row.backend_ids), category: String(row.category) as GovernedMemory['category'],
       assertion: String(row.assertion) as GovernedMemory['assertion'] }
   }
@@ -250,19 +250,33 @@ export class MemoryStore {
       WHERE user_id=? AND workspace_version=? AND strategy_version=1 AND cursor=?`, next, retryAt, retryAt, userId, workspace, cursor)
   }
 
+  /** One bounded legacy classification batch, using only still-readable original sources.
+   * No goal is dispatched while applicability is unknown; failed batches use normal retry policy. */
+  private planningBackfillSources(userId:string,throughSeq:number) {
+    const rows=this.rows(`${memoryRows} WHERE mem.user_id=? AND mem.status='active' AND d.category='temporary'
+      AND d.goal_id IS NULL AND mem.expires_at>? AND NOT EXISTS(SELECT 1 FROM meta p WHERE p.key='memory_planning_scope:'||mem.id)
+      AND NOT EXISTS(SELECT 1 FROM memory_operation o,json_each(o.source_ids) s,json_each(d.source_ids) own
+        WHERE o.user_id=mem.user_id AND o.id LIKE 'mp_%' AND o.status='done' AND s.value=own.value)
+      ORDER BY d.source_seq,mem.id LIMIT 20`,userId,stamp()).map(row=>this.memory(row))
+    const ids=[...new Set(rows.flatMap(m=>m.sourceMessageIds))]
+    if (!ids.length) return []
+    return this.sources(userId,ids).filter(source=>source.seq<=throughSeq && !this.rows(
+      "SELECT 1 FROM memory_operation o,json_each(o.source_ids) s WHERE o.user_id=? AND o.id LIKE 'mp_%' AND o.status='done' AND s.value=? LIMIT 1",userId,source.id).length).slice(0,20)
+  }
   hasWork(userId: string, throughSeq = Number.MAX_SAFE_INTEGER): boolean {
     return (throughSeq === Number.MAX_SAFE_INTEGER ? this.projectionPending(userId) : this.cleanupGeneration(userId) !== undefined)
-      || this.sources(userId, undefined, true, throughSeq).length > 0
+      || this.sources(userId, undefined, true, throughSeq).length > 0 || this.planningBackfillSources(userId,throughSeq).length > 0
       || this.rows("SELECT 1 FROM memory_operation o WHERE user_id=? AND status='pending' AND EXISTS (SELECT 1 FROM json_each(o.source_ids) s JOIN message m ON m.id=s.value WHERE m.seq<=?) LIMIT 1", userId, throughSeq).length > 0
   }
   prepare(userId: string, throughSeq = Number.MAX_SAFE_INTEGER): MemoryOperation | undefined {
     return this.atomic(() => {
       const pending = this.rows("SELECT * FROM memory_operation o WHERE user_id=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM json_each(o.source_ids) s JOIN message m ON m.id=s.value WHERE m.seq>?) ORDER BY created_at,id LIMIT 1", userId, throughSeq)[0]
       if (pending) return this.operation(pending)
-      const sources = this.sources(userId, undefined, true, throughSeq).slice(0, 20)
+      const unread = this.sources(userId, undefined, true, throughSeq).slice(0, 20)
+      const sources = unread.length?unread:this.planningBackfillSources(userId,throughSeq)
       if (sources.length === 0) return undefined
       const epoch = this.rows('SELECT value FROM meta WHERE key=?', `memory_epoch:${userId}`)[0]?.value ?? '0'
-      const id = `mo_${hash(JSON.stringify([userId, epoch, sources.map(source => source.id)])).slice(0, 32)}`
+      const id = `${unread.length?'mo':'mp'}_${hash(JSON.stringify([userId, epoch, sources.map(source => source.id)])).slice(0, 32)}`
       this.run('INSERT OR IGNORE INTO memory_operation(id,user_id,source_ids,created_at) VALUES(?,?,?,?)', id, userId,
         JSON.stringify(sources.map(source => source.id)), stamp())
       return this.operation(this.rows('SELECT * FROM memory_operation WHERE id=?', id)[0]!)
@@ -316,7 +330,11 @@ export class MemoryStore {
       this.run('UPDATE memory_detail SET backend_ids=?,source_ids=?,source_seq=MAX(source_seq,?) WHERE memory_id=?',
         JSON.stringify([...new Set([...exists.backendIds, ...backendIds])]),
         JSON.stringify([...new Set([...exists.sourceMessageIds, ...candidate.sourceMessageIds])]), sourceSeq, exists.id)
-      return exists // Never reactivate a revoked/superseded revision on retry.
+      if (candidate.planningScope && exists.planningScope!==candidate.planningScope && exists.status==='active') {
+        this.run('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value','memory_planning_scope:'+exists.id,candidate.planningScope)
+        signalMemoryChange(this.db,exists.id,'active',exists.expiresAt)
+      }
+      return this.memories(userId).find(m=>m.id===exists.id)! // Never reactivate a revoked/superseded revision on retry.
     }
     const now = stamp()
     this.run(`INSERT INTO memory(id,user_id,status,scope,evidence_message_id,expires_at,current_revision,created_at,updated_at)
@@ -325,8 +343,15 @@ export class MemoryStore {
     this.run(`INSERT INTO memory_detail(memory_id,topic,goal_id,category,assertion,source_ids,source_seq,backend_ids,content_hash)
       VALUES(?,?,?,?,?,?,?,?,?)`, id, candidate.topic, candidate.goalId ?? null, candidate.category, candidate.assertion,
       JSON.stringify(candidate.sourceMessageIds), sourceSeq, JSON.stringify(backendIds), hash(candidate.quote))
+    if(candidate.planningScope)this.run('INSERT INTO meta(key,value) VALUES(?,?)','memory_planning_scope:'+id,candidate.planningScope)
     if(status==='active')signalMemoryChange(this.db,id,status,candidate.expiresAt)
     return this.memories(userId).find(memory => memory.id === id)!
+  }
+  classifyPlanning(memory:GovernedMemory,scope:GovernedMemory['planningScope']) {
+    if(!scope || memory.status!=='active' || memory.planningScope===scope)return false
+    this.run('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value','memory_planning_scope:'+memory.id,scope)
+    signalMemoryChange(this.db,memory.id,'active',memory.expiresAt)
+    return true
   }
   setStatus(userId: string, id: string, status: MemoryStatus): void {
     const memory = this.memories(userId).find(memory => memory.id === id)

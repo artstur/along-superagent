@@ -24,7 +24,7 @@ GOVERNANCE_PROMPT = """你是 Along 长期记忆证据分类器。输入 JSON �
 不得截取“我朋友说”“如果”“今天”等限定来伪造长期肯定偏好）、topic（简短稳定主题，如“运动时间偏好”，
 仅在语义上指向同一具体属性时复用 existing.topic；“关注健康”和“入睡目标”是不同主题）、category（preference/fact/temporary/goal_constraint/ignore）、
 assertion（explicit/inferred/negated/quoted/hypothetical）、sourceMessageIds（只用本批的消息id）、
-backendIds（对应 hy_memories 中 id 列表）。可选 goalId、expiresAt(UTC ISO)。
+planningScope（availability/topic，必填：availability 仅为本人跨活动通用的时间、地点或可用容量约束，例如出差白天开会晚上才方便、只能酒店活动每晚最多20分钟；饮食禁忌、某领域短期事实及某项固定预约都是 topic，不因为提到时间就变成 availability。该标签只是有来源的相关性线索，不授予任何变更权限）、backendIds（对应 hy_memories 中 id 列表）。可选 goalId、expiresAt(UTC ISO)。
 replaces/conflictsWith 是 existing 中的记忆id列表，不存在就 []。
 明确且长期的本人偏好/事实才 explicit；临时今天/这次、某目标约束不得分类为长期偏好。
 “这次训练每周最多三次”是 goal_constraint；“这周出差，散步改到午休后”是 temporary，须完整引用时间条件，沿用平时散步安排的同一 topic。仅限特定目标时填其 goalId；不改写长期偏好，不填 replaces 或 conflictsWith。是否适用于今天/本周及其结束由 Host 按原消息受理时钟和时区核验；没有明确可确定的期限不得猜测。

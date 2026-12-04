@@ -6,6 +6,7 @@ export const MemoryCandidateSchema = z.object({
   quote: z.string().trim().min(1).max(2000),
   topic: z.string().trim().min(1).max(100),
   category: z.enum(['preference', 'fact', 'temporary', 'goal_constraint', 'ignore']),
+  planningScope: z.enum(['availability','topic']).optional().describe('availability only for a personal time/place/capacity constraint governing activities across subjects; topic for subject-specific facts. Semantic hint, never authorization.'),
   assertion: z.enum(['explicit', 'inferred', 'negated', 'quoted', 'hypothetical']),
   sourceMessageIds: z.array(z.string().min(1)).min(1).max(20),
   goalId: z.string().min(1).optional(),
@@ -19,7 +20,7 @@ export type MemoryStatus = 'active' | 'candidate' | 'conflict' | 'superseded' | 
 export interface MemorySource { id: string; text: string; seq: number; goalIds: string[]; feedbackGoalId?: string; receivedAt?:string; timezone?:string }
 export interface GovernedMemory {
   id: string; userId: string; content: string; topic: string; goalId?: string; expiresAt?: string
-  status: MemoryStatus; revision: number; sourceMessageIds: string[]; sourceSeq: number
+  planningScope?:'availability'|'topic'; status: MemoryStatus; revision: number; sourceMessageIds: string[]; sourceSeq: number
   backendIds: string[]; category: 'preference' | 'fact' | 'temporary'; assertion: MemoryCandidate['assertion']
 }
 export interface UsedMemoryEvidence {

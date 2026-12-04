@@ -13,10 +13,11 @@ import type { AlongStore } from './store.ts'
 const id=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/)
 export const FEEDBACK_ALTERNATIVE=z.object({
   task_id:id,occurrence_id:id,revision:z.number().int().positive(),input_version:z.number().int().nonnegative().describe('Use input_version from the current along_task_list or along_goal_read.goal; this is separate from the occurrence revision.'),
-  title:z.string().trim().min(2).max(60),detail:z.string().trim().min(2).max(600),
+  title:z.string().trim().min(2).max(60),detail:z.string().trim().min(2).max(600).describe('Concise user-facing action and reason only. Do not expose evidence IDs, revisions, input versions or UTC clocks; do not claim unverified facilities or preserve an end time that duration_minutes changes.'),
+  duration_minutes:z.number().int().min(1).max(1440).optional().describe('Memory-review suggestions only: shorten this occurrence within its existing explicit action_until; preserve its original start and recurrence.'),
 }).strict()
 type Advice=z.infer<typeof FEEDBACK_ALTERNATIVE>
-export type FeedbackProposal=Advice & {kind:'feedback_alternative';source:string;memory?:UsedMemoryEvidence[];preview?:{title:string;detail:string;scheduledAt:string;timezone:string}}
+export type FeedbackProposal=Advice & {kind:'feedback_alternative';source:string;memoryReview?:string;memory?:UsedMemoryEvidence[];preview?:{title:string;detail:string;scheduledAt:string;timezone:string}}
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,40)
 const normalize=(text:string)=>text.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase()
 const leaveAlone=/不用(?:再)?(?:改|换|推荐|替代)|不(?:用|要)(?:给我)?(?:其他|其它|备选|建议)|(?:别|不要)(?:再)?(?:改|建议|推荐)|(?:^|[，。！,;；])(?:仍然|还是|就|请)?(?:照|按)原计划(?:进行|照常|吧|就好)?(?:[，。！,;；]|$)|原计划照常|no alternatives?|don.t (?:suggest|change)|keep (?:the )?original/iu
@@ -66,7 +67,7 @@ export class FeedbackAlternatives {
       input_version:this.store.inputVersion(goal)},new Date().toISOString())
     if (current) return {user,goal,task,event:row.eventId}
   }
-  current(user:string,goal:string,target:Pick<FeedbackProposal,'source'|'task_id'|'occurrence_id'|'revision'|'input_version'|'memory'>,now:string) {
+  current(user:string,goal:string,target:Pick<FeedbackProposal,'source'|'task_id'|'occurrence_id'|'revision'|'input_version'|'memory'|'memoryReview'|'duration_minutes'>,now:string) {
     const task=this.store.getTask(user,target.task_id)
     if (!task || task.goalId!==goal || task.status!=='open' || task.trigger?.actor!=='user' || task.trigger.state==='cancelled' ||
         this.store.getGoal(user,goal)?.status!=='active' || this.store.isGoalDeleted(goal) ||
@@ -76,6 +77,25 @@ export class FeedbackAlternatives {
     if (!item || item.id!==target.occurrence_id || item.revision!==target.revision || item.result!=='pending' ||
         item.reminderRepeat || item.steps || item.sleep || item.health || item.arrangement.walking_evidence) return
     const end=item.arrangement.action_until ?? item.arrangement.confirm_until ?? civilDayBounds(item.arrangement.action_at,item.timezone)[1]
+    if (target.duration_minutes!==undefined) {
+      const until=Date.parse(item.arrangement.action_at)+target.duration_minutes*60000
+      if (!target.memoryReview || !item.arrangement.action_until || until>=Date.parse(item.arrangement.action_until) ||
+          until<=Date.parse(now)) return
+    }
+    if (target.memoryReview) {
+      const review=this.store.health.get(target.memoryReview)
+      if (!review || review.eventId!==target.source || review.userId!==user || review.goalId!==goal ||
+          !this.store.memoryReviews.proposalAllowed(review,task.id,item.arrangement.action_at,target.memory,Date.parse(now)) ||
+          !target.memory?.length || !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},target.memory,item.arrangement.action_at) ||
+          !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},target.memory,item.arrangement.scheduled_at) ||
+          (target.duration_minutes!==undefined && !this.store.memoryReviews.proposalAllowed(review,task.id,
+            new Date(Date.parse(item.arrangement.action_at)+target.duration_minutes*60000-1).toISOString(),target.memory,Date.parse(now))) ||
+          Date.parse(now)>=Date.parse(end)) return
+      // This is a review candidate, never direct mutation authority. Acceptance still
+      // revalidates the same source, goal version, task revision and occurrence.
+      const text=JSON.stringify(target.memory.map(m=>[m.id,m.fingerprint]))
+      return {item,message:{text},end:new Date(Date.parse(end)).toISOString()}
+    }
     const source=this.store.findInboxEvent(user,target.source),message=this.store.getMessage(user,`msg:${user}:${target.source}`)
     if (Date.parse(now)>=Date.parse(end) || !source || source.status!=='accepted' || !message || message.role!=='user' || message.direction!=='inbound' ||
         message.seq<=this.store.workspace(user).messageSeq || this.store.memory.blocked(user,message.id) || leaveAlone.test(message.text)) return
@@ -112,7 +132,8 @@ export class FeedbackAlternatives {
     const versionNow=this.store.inputVersion(goal)
     if (input.input_version!==versionNow) return {status:'stale' as const,reason:'input_version_changed',suggestion_pending:false,
       current_input_version:versionNow,guidance:'No suggestion was saved. Read along_task_list or along_goal_read again, reconsider the note, and retry with the observed input version if a substitute still fits.'}
-    const target:FeedbackProposal={...input,kind:'feedback_alternative',source:event,...(memory?.length?{memory}:{})}
+    const target:FeedbackProposal={...input,kind:'feedback_alternative',source:event,...(memory?.length?{memory}:{}),
+      ...(event.startsWith('memory_review_')?{memoryReview:event}:{})}
     const valid=this.current(user,goal,target,now)
     if (!valid || normalize(input.title)===normalize(valid.item.arrangement.title)) return {status:'quiet' as const,suggestion_pending:false}
     if (now<valid.item.arrangement.prepare_at) target.preview={title:'调整本次活动',detail:'原安排：'+valid.item.arrangement.title,
@@ -126,7 +147,7 @@ export class FeedbackAlternatives {
     if (previous?.material===material && ['ignored','accepted','pending'].includes(String(previous.state)))
       return {status:'unchanged' as const,suggestion_pending:previous.state==='pending'}
     const version=Number(previous?.version??0)+1
-    const options=[{id:'alternative',title:input.title,reason:input.detail,conditions:['仅调整本次活动，保留原定时间']}]
+    const options=[{id:'alternative',title:input.title,reason:input.detail,conditions:[input.duration_minutes?'仅调整本次活动，保留开始时间，缩短为'+input.duration_minutes+'分钟':'仅调整本次活动，保留原定时间']}]
     this.db.prepare(`INSERT INTO task_suggestion(id,version,user_id,goal_id,task_id,source_event,material,proposal,options,expires_at,state)
       VALUES(?,?,?,?,?,?,?,?,?,?,'pending')`).run(key,version,user,goal,input.task_id,event,material,JSON.stringify(target),JSON.stringify(options),valid.end)
     this.store.appendSync({userId:user,goalId:goal,taskId:input.task_id,kind:'task_updated',payload:{suggestion_id:key,suggestion_version:version}})

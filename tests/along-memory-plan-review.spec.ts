@@ -1,4 +1,5 @@
 import {afterEach, expect, it, vi} from 'vitest'
+import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {standbyMemoryReview} from '../src/along/memory/plan-review.ts'
 import {mkdtempSync, rmSync,writeFileSync} from 'node:fs'
@@ -7,6 +8,9 @@ import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
 import {DatabaseSync} from 'node:sqlite'
 import {migrateAlongSchema} from '../src/along/migrate.ts'
+import {composeAlongPrompt} from '../src/app/along-prompts.ts'
+import {defaultPrompts} from '../src/app/prompts.ts'
+import {bundledSkills} from '../src/app/skill-files.ts'
 import {executorTools,type ExecutorToolsHost} from '../src/app/tools/executor.ts'
 import {settingsPolicy} from '../src/policy.ts'
 import {AlongStore} from '../src/along/store.ts'
@@ -15,6 +19,13 @@ import {Store} from '../src/app/store.ts'
 const userId='u_1234abcd', deviceId='d_1234abcd'
 let host:Host|undefined
 const directories:string[]=[]
+function newModelDecision(messages:unknown[],tools:unknown[]){
+  const bridge=process.env.ALONG_MEMORY_ADAPTATION_INFERENCE_BRIDGE
+  if(!bridge)throw Error('Provide an explicit synthetic-only inference bridge')
+  return JSON.parse(execFileSync('python3',[bridge],{input:JSON.stringify({messages,tools}),encoding:'utf8',timeout:90000})) as
+    {model:string;message:{content?:string;tool_calls?:{function:{name:string;arguments:string}}[]};usage:unknown}
+}
+
 afterEach(async()=>{await host?.stop(); host=undefined; vi.restoreAllMocks(); vi.useRealTimers(); for(const dir of directories.splice(0))rmSync(dir,{recursive:true,force:true})})
 async function setup(dir?:string){
   const root=dir??mkdtempSync(join(tmpdir(),'along-memory-plan-'))
@@ -35,7 +46,7 @@ async function setup(dir?:string){
   }
   function remember(eventId:string,quote:string,expiresAt?:string,topic='运动时间'){
     const msg=store.appendMessage({userId,eventId,role:'user',direction:'inbound',text:quote})
-    return store.atomic(()=>store.memory.save(userId,{topic,quote,assertion:'explicit',category:expiresAt?'temporary':'preference',expiresAt,
+    return store.atomic(()=>store.memory.save(userId,{topic,quote,assertion:'explicit',category:expiresAt?'temporary':'preference',planningScope:'availability',expiresAt,
       sourceMessageIds:[msg.id],backendIds:[],replaces:[],conflictsWith:[]},msg.seq,[],'active'))
   }
   const tickets=()=>h.runtime.store.tickets.list().filter(t=>String(t.mandate.basis.via)==='memory_review')
@@ -292,7 +303,7 @@ it.each(['temporary','preference'] as const)('reviews the next eight eligible cl
   const done=other('完成事项');schedule(done,at(1));f.store.appendTaskRevision({userId,taskId:done,status:'done'})
   const quote=category==='temporary'?'这周出差，这个目标只能在晚上进行。':'这个目标里我习惯晚饭后再开始。'
   const src=f.store.appendMessage({userId,eventId:'scoped_availability',role:'user',direction:'inbound',text:quote})
-  f.store.atomic(()=>f.store.memory.save(userId,{topic:'可用时段',quote,goalId:first.goalId,assertion:'explicit',category,...(category==='temporary'?{expiresAt:at(4*24)}:{}),
+  f.store.atomic(()=>f.store.memory.save(userId,{planningScope:'availability',topic:'可用时段',quote,goalId:first.goalId,assertion:'explicit',category,...(category==='temporary'?{expiresAt:at(4*24)}:{}),
     sourceMessageIds:[src.id],backendIds:[],replaces:[],conflictsWith:[]},src.seq,[],'active'))
   await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
   const id='worker-'+f.tickets()[0]!.id
@@ -307,3 +318,82 @@ it.each(['temporary','preference'] as const)('reviews the next eight eligible cl
   expect(f.store.messagesByGoal(userId,first.goalId).items).toEqual([])
   expect(f.tickets()).toHaveLength(1)
 })
+
+it.each(['accept','ignore','withdraw','completed'] as const)('offers a constrained hotel substitute through registered tools: %s',async decision=>{
+ const f=await setup(),match=f.goal('运动安排','户外运动45分钟'),other=f.goal('固定事项','学习钢琴')
+ const at=(hours:number)=>new Date(Date.now()+hours*3600000).toISOString()
+ f.store.triggers.put(f.store.assertTaskOwner(userId,match.taskId),{kind:'waiting',actor:'user',capability:'reminder',resume:'user_input',reason:'等待完成'},1)
+ const original={title:'户外运动45分钟',detail:'原来在户外训练',scheduled_at:at(4),prepare_at:at(3),action_at:at(4),action_until:at(4.75),confirm_until:at(6)}
+ f.store.occurrences.planOnce(userId,match.taskId,original,'Asia/Shanghai')
+ const originalSlot=f.store.getTask(userId,match.taskId)!.occurrence!
+ const quote='本周只能在酒店活动，每晚最多20分钟'
+ const msg=f.store.appendMessage({userId,eventId:'hotel',role:'user',direction:'inbound',text:quote})
+ const live=decision==='accept' && process.env.ALONG_MEMORY_ADAPTATION_LIVE==='1'
+ const observations:unknown[]=[]
+ let planningScope:'availability'|'topic'='availability'
+ if(live){
+   const result=newModelDecision([{role:'system',content:'Classify the original quoted personal statement semantically. availability means a general personal time/place/capacity constraint across activities. topic means a domain-specific fact such as food restriction. Classification is only a retrieval hint and grants no write authority. Use classify.'},
+     {role:'user',content:JSON.stringify({quotes:[quote,'今天晚餐前不要吃甜食']})}],
+     [{type:'function',function:{name:'classify',description:'Classify the two original statements',parameters:{type:'object',properties:{scopes:{type:'array',items:{type:'string',enum:['availability','topic']},minItems:2,maxItems:2}},required:['scopes'],additionalProperties:false}}}])
+   observations.push({phase:'source-classification',...result})
+   writeFileSync(process.env.ALONG_MEMORY_ADAPTATION_LIVE_OUTPUT!,JSON.stringify({kind:'fresh-model-synthetic-source-and-registered-tool',status:'classification-only-review-not-yet-complete',observations},null,2)+'\n',{mode:0o600})
+   const call=result.message.tool_calls?.find(t=>t.function.name==='classify')
+   const classifications=call && JSON.parse(call.function.arguments).scopes
+   expect(classifications).toEqual(['availability','topic']);planningScope=classifications[0]
+ }
+ const fact=f.store.atomic(()=>f.store.memory.save(userId,{topic:'活动条件',quote,category:'temporary',assertion:'explicit',planningScope,
+   expiresAt:at(24),sourceMessageIds:[msg.id],backendIds:[],replaces:[],conflictsWith:[]},msg.seq,[],'active'))
+ await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)},{timeout:15000})
+ const session='worker-'+f.tickets()[0]!.id
+ await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true),{timeout:15000})
+ const ctx=await f.h.runTool(session,'along_memory_review_context',{}) as {input_version:number;current_statements:{id:string;evidence_id:string}[]}
+ const evidence=ctx.current_statements.find(m=>m.id===fact.id)!.evidence_id
+ const args={task_id:match.taskId,occurrence_id:originalSlot.id,revision:originalSlot.revision,input_version:ctx.input_version,
+   title:'酒店房间内活动20分钟',detail:'保留原时段，在房间内做20分钟舒缓训练。',duration_minutes:20,memory_evidence:[evidence]}
+ expect(await f.h.runTool(session,'along_feedback_alternative',{...args,duration_minutes:60})).toMatchObject({status:'quiet'})
+ let modelArgs:Record<string,unknown>=args
+ if(live){
+   const registered=f.h.tools.get(session)!.get('along_feedback_alternative')! as unknown as {description:string;parameters:Record<string,unknown>}
+   const result=newModelDecision([{role:'system',content:composeAlongPrompt(defaultPrompts(),{role:'worker',via:'memory_review'})+'\n'+[bundledSkills.alongGoal,bundledSkills.alongScheduling,bundledSkills.alongTask].map(skill=>skill.content).join('\n')+'\nThe current registered memory-review context has already been read and is supplied next. Decide from its original constraint and pending occurrence; the available tool preserves user acceptance.'},
+     {role:'user',content:JSON.stringify(ctx)}],
+     [{type:'function',function:{name:'along_feedback_alternative',description:registered.description,parameters:registered.parameters}}])
+   observations.push({phase:'registered-decision',...result})
+   const call=result.message.tool_calls?.find(t=>t.function.name==='along_feedback_alternative')
+   expect(call).toBeDefined();modelArgs=JSON.parse(call!.function.arguments)
+   expect(modelArgs.duration_minutes).toBeLessThanOrEqual(20)
+   expect(modelArgs.title).not.toContain('户外')
+   expect(String(modelArgs.detail)).not.toMatch(/me_[a-f0-9]|input_version|revision/iu)
+ }
+ const proposal=await f.h.runTool(session,'along_feedback_alternative',modelArgs) as {id:string;version:number}
+ if(live){
+   writeFileSync(process.env.ALONG_MEMORY_ADAPTATION_LIVE_OUTPUT!,JSON.stringify({kind:'fresh-model-synthetic-source-and-registered-tool',observations,toolResult:proposal},null,2)+'\n',{mode:0o600})
+ }
+ expect(proposal).toMatchObject({status:'suggested',suggestion_pending:true})
+ expect(f.store.getTask(userId,match.taskId)!.occurrence!.arrangement.title).toBe(original.title)
+ await f.h.runTool(session,'along_memory_review_finish',{outcome:'suggest',reason:'本次活动需本人确认调整。'})
+ expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(1)
+ if(decision==='withdraw' || decision==='completed'){
+   if(decision==='withdraw')f.store.memory.forget(userId,fact.id)
+   else f.store.occurrences.settle(originalSlot,'completed','complete_before_accept')
+   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)
+   expect(f.store.suggestions.decide(f.store,userId,match.goalId,match.taskId,proposal.id,proposal.version,'accepted','alternative','late_accept',new Date().toISOString())).toBe('suggestion_target_changed')
+   expect(f.store.getTask(userId,match.taskId)!.occurrence!.arrangement.title).toBe(original.title)
+   return
+ }
+ const kind=decision==='accept'?'suggestion.accepted':'suggestion.ignored'
+ expect(f.h.runtime.along!.service.acceptEvent({schema_version:'1',event_id:'choose_hotel',event_type:'along.message',kind,
+   goal_id:match.goalId,task_id:match.taskId,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+   payload:{event_type:'along.message',kind,task_id:match.taskId,suggestion_id:proposal.id,suggestion_version:proposal.version,...(decision==='accept'?{option_id:'alternative'}:{})}},{userId,deviceId}).status).toBe('accepted')
+ if(decision==='ignore'){
+   expect(f.store.getTask(userId,match.taskId)!.occurrence!.arrangement.title).toBe(original.title)
+   expect(f.store.feedbackAlternatives.offer(userId,match.goalId,'memory_review_'+f.tickets()[0]!.id,args,undefined)).toMatchObject({suggestion_pending:false})
+   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)
+   return
+ }
+ const changed=f.store.getTask(userId,match.taskId)!.occurrence!
+ expect(changed).toMatchObject({id:originalSlot.id,revision:originalSlot.revision+1,result:'pending'})
+ expect(changed.arrangement).toMatchObject({title:modelArgs.title,scheduled_at:original.scheduled_at,action_at:original.action_at})
+ expect(Date.parse(changed.arrangement.action_until!)-Date.parse(changed.arrangement.action_at)).toBe(Number(modelArgs.duration_minutes)*60000)
+ expect(f.store.getTask(userId,other.taskId)?.content).toBe('学习钢琴')
+ expect(f.store.messagesByGoal(userId,match.goalId).items).toHaveLength(0)
+},180000)

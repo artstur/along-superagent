@@ -251,6 +251,7 @@ function scopeData(data: HandoffData, userId: string, deviceId: string, goalIds:
   for (const row of data.meta) {
     const key = String(row.key)
     if (metaKeys.has(key)) continue
+    if(key.startsWith('memory_planning_scope:') && ['availability','topic'].includes(String(row.value)) && data.memory.some(m=>m.id===key.slice('memory_planning_scope:'.length) && m.user_id===userId))continue
     if (key.startsWith(GOAL_DELETED_PREFIX) && row.value === userId && removed.has(key.slice(GOAL_DELETED_PREFIX.length))) continue
     if (key.startsWith(receiptPrefix) && id(key.slice(receiptPrefix.length)) && removed.has(String(row.value))) continue
     if (key.startsWith(repairPrefix) && hex(key.slice(repairPrefix.length)) &&

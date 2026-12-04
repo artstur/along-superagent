@@ -587,6 +587,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-inbox.spec.ts` | Along phase-A contract and integration verification: inbox |
 | `tests/along-phaseA-verify.spec.ts` | Along phase-A contract and integration verification: phaseA-verify |
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
+| `tests/along-memory-adaptation.spec.ts` | Applicable temporary scope, unrelated expiry, omitted evidence and bounded legacy classification |
 | `tests/along-memory-plan-review.spec.ts` | Registered Worker admission, constrained changes, silent keep, supersession and restart |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
 | `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
