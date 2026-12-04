@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { GOAL_DELETED_PREFIX } from '../schema.ts'
 import type { GovernedMemory, MemoryCandidate, MemoryOperation, MemorySource, MemoryStatus, UsedMemoryEvidence } from './model.ts'
+import {signalMemoryChange} from './plan-review.ts'
 import { validateMemoryRepair } from './repair.ts'
 
 const hash = (value: string): string => createHash('sha256').update(value.normalize('NFKC').trim()).digest('hex')
@@ -54,6 +55,12 @@ export class MemoryStore {
       userId,goalId??null,new Date(now).toISOString()).map(row=>this.memory(row))
   }
   recordTicketRead(ticketId:string,userId:string,goalId:string|undefined,version:number,statements:UsedMemoryEvidence[]):void {
+    this.atomic(()=>{
+      this.run("DELETE FROM memory_ticket_read WHERE ticket_id=? AND user_id=''",ticketId)
+      this.writeTicketRead(ticketId,userId,goalId,version,statements)
+    })
+  }
+  private writeTicketRead(ticketId:string,userId:string,goalId:string|undefined,version:number,statements:UsedMemoryEvidence[]):void {
     if (!statements.length) {
       this.run('DELETE FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')
       return
@@ -65,7 +72,7 @@ export class MemoryStore {
       ticketId,userId,goalId??'',version,JSON.stringify(statements),ticketId)
   }
   ticketRead(ticketId:string,userId:string,goalId?:string):{version:number;statements:UsedMemoryEvidence[]}|undefined {
-    const row=this.rows('SELECT workspace_version,statements FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')[0]
+    const row=this.rows("SELECT workspace_version,statements FROM memory_ticket_read WHERE ticket_id=? AND ((user_id=? AND goal_id=?) OR user_id='') ORDER BY user_id DESC LIMIT 1",ticketId,userId,goalId??'')[0]
     return row ? {version:Number(row.workspace_version),statements:JSON.parse(String(row.statements))} : undefined
   }
   trackedTickets():string[] { return this.rows('SELECT DISTINCT ticket_id FROM memory_ticket_read').map(r=>String(r.ticket_id)) }
@@ -307,6 +314,7 @@ export class MemoryStore {
     this.run(`INSERT INTO memory_detail(memory_id,topic,goal_id,category,assertion,source_ids,source_seq,backend_ids,content_hash)
       VALUES(?,?,?,?,?,?,?,?,?)`, id, candidate.topic, candidate.goalId ?? null, candidate.category, candidate.assertion,
       JSON.stringify(candidate.sourceMessageIds), sourceSeq, JSON.stringify(backendIds), hash(candidate.quote))
+    if(status==='active')signalMemoryChange(this.db,id,status,candidate.expiresAt)
     return this.memories(userId).find(memory => memory.id === id)!
   }
   setStatus(userId: string, id: string, status: MemoryStatus): void {
@@ -316,6 +324,7 @@ export class MemoryStore {
     const now = stamp()
     this.run('INSERT INTO memory_revision(memory_id,revision,content,status,created_at) VALUES(?,?,?,?,?)', id, memory.revision + 1, memory.content, status, now)
     this.run('UPDATE memory SET status=?,current_revision=current_revision+1,updated_at=? WHERE id=? AND user_id=?', status, now, id, userId)
+    if(memory.status==='active'||status==='active')signalMemoryChange(this.db,id,status,status==='active'?memory.expiresAt:undefined)
   }
   /** Administrative repair shares this store's writer and records the exact reviewed plan once. */
   applyRepair(input: unknown) {

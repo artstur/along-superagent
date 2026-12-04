@@ -30,6 +30,8 @@ export interface ExecutorToolsHost {
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
+  const via=ticket.mandate?.basis?.via??host.store.tickets?.get(ticketId)?.mandate.basis.via
+  if(via==='memory_review'&&!host.healthFollowup?.forTicket(ticketId)?.memoryReview)return []
   const maintenance = host.maintenance?.forTicket(ticketId) !== undefined
   const tools: Tool[] = [
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
@@ -94,6 +96,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        if(current.mandate.basis.via==='memory_review'){
+          if(args.pr_number!=null||args.human_action!=null||args.reply_to_trigger_id||args.question_for_trigger_id)throw Error('Memory review reports cannot claim a PR or contact the user')
+          if(!host.healthFollowup?.forTicket(ticketId)?.memoryReview)throw Error('memory_review_unavailable')
+        }
         if (current.mandate.basis.via==='feedback_review' && args.pr_number!=null) throw Error('Task feedback cannot claim a pull request')
         host.maintenance?.assertReport(ticketId, args.state)
         host.healthFollowup?.assertReport(ticketId, args.state)
@@ -107,7 +113,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
-          const relay = current.mandate.basis.via==='feedback_review' || maintenance || host.healthFollowup?.forTicket(ticketId) ? undefined : reportRelay(updated, report)
+          const relay = current.mandate.basis.via==='memory_review'||current.mandate.basis.via==='feedback_review' || maintenance || host.healthFollowup?.forTicket(ticketId) ? undefined : reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
           return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
@@ -119,6 +125,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     ...(maintenance ? host.maintenance!.tools(ticketId) : host.along !== undefined ? alongTools(host.along, ticketId) : []),
   ]
   if(host.store.tickets?.get(ticketId)?.mandate.basis.via==='feedback_review') return tools.filter(tool=>['along_goal_read','along_task_list','along_conversation_read','along_memory_search','along_feedback_alternative','orchestrator_report'].includes(tool.name))
+  if(via==='memory_review')return tools.filter(tool=>['along_memory_review_context','along_memory_review_finish','along_goal_overview','along_schedule_suggest','along_goal_read','along_conversation_read','along_task_list','along_memory_search','along_task_update','orchestrator_report'].includes(tool.name))
   if(host.healthFollowup?.forTicket(ticketId)?.sourceReview)return tools.filter(tool=>['along_source_review_context','along_source_review_finish','along_goal_read','along_conversation_read','along_task_list','along_data_sources_catalog','along_changes_commit','along_task_update','along_task_cancel','orchestrator_report'].includes(tool.name))
   if(host.healthFollowup?.forTicket(ticketId)?.repair)return tools.filter(tool=>['along_task_review_context','along_task_review_finish','along_task_update','along_task_cancel','along_goal_read','along_conversation_read','along_task_list','along_changes_commit','orchestrator_report'].includes(tool.name))
   return maintenance ? tools.filter(tool => ['along_maintenance_run', 'orchestrator_report'].includes(tool.name)) : tools
