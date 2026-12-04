@@ -14,6 +14,7 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -79,6 +80,11 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /**
+   * ATS-216: resolves the durable image attachment of an Along chat Trigger for a Worker session, or `[]` when
+   * the Trigger carries none. Absent on deployments without the Along source.
+   */
+  chatImage?(agent: Agent, trigger: Trigger, signal: AbortSignal): Promise<readonly ImageAttachmentRef[]>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -120,6 +126,8 @@ const capped = (text: string, limit: number, read: string) =>
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
     ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    // ATS-216: Router cards and Worker inputs carry only the marker; the bytes are resolved server-side.
+    ...(trigger.meta?.has_image === true ? { has_image: true } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */
@@ -338,7 +346,17 @@ export class DshExecutor implements Executor {
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    // ATS-216: a follow-up chat message may carry an image; resolve it for this Worker's route before delivery.
+    const images = await this.inputImages(ticket, input)
+    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live, undefined, images)
+  }
+  /** The image attachments of a trigger input, resolved from the accepted event for this Worker's session. */
+  private async inputImages(ticket: Ticket, input: TicketInput): Promise<readonly ImageAttachmentRef[]> {
+    if (input.kind !== 'trigger' || !this.host.chatImage) return []
+    const trigger = this.host.store.triggers.get(input.triggerId)
+    const agent = this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)
+    if (!trigger || !agent) return []
+    return this.host.chatImage(agent, trigger, this.host.lifetime)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -464,9 +482,11 @@ export class DshExecutor implements Executor {
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
         ...(batch.length ? { batch } : {}), ...retried })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
+    // ATS-216: the originating chat message's image rides the first Worker message, resolved for this route.
+    const images = !told && source && this.host.chatImage ? await this.host.chatImage(agent, source, this.host.lifetime) : []
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) }, images)
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */

@@ -13,7 +13,7 @@ import { readTradingWindowFees } from './okx-memory.ts'
 export const HANDOFF_FORMAT = 'along-personal-handoff/v1' as const
 export const HANDOFF_FENCE = 'personal-handoff.json'
 export const HANDOFF_CHECKPOINT_KEY = 'personal_handoff_checkpoint'
-/** Closed schema-28 list. Any future/foreign table fails closed before a package can be created. */
+/** Closed schema-29 list of business tables. Any future/foreign table fails closed before a package can be created. */
 export const HANDOFF_TABLES = [
   'changeset', 'delivery', 'due_notice', 'event_inbox', 'goal', 'goal_data_sources', 'goal_event_link', 'goal_progress', 'goal_revision',
   'health_daily_review', 'health_dispatch', 'health_followup', 'health_review_schedule', 'health_summary',
@@ -25,6 +25,12 @@ export const HANDOFF_TABLES = [
   'task_review', 'task_revision', 'task_route_mandate', 'task_sleep_night', 'task_step_day', 'task_suggestion', 'task_trigger', 'task_trigger_occurrence', 'task_trigger_review', 'task_weekly_arrangement', 'user', 'user_task', 'work_link',
 ] as const
 type Table = typeof HANDOFF_TABLES[number]
+/**
+ * Tables that exist in the file but carry no business state and must never enter a package (ATS-216): the chat
+ * image staging buffer holds raw uploaded bytes with an expiry, so a cold transfer neither needs it nor may
+ * freeze a transient upload into a personal-continuity package. Its rows are empty on the target by construction.
+ */
+export const HANDOFF_TRANSIENT_TABLES = ['chat_image_stage'] as const
 const dynamicTables = ['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context']
 const schema27Tables=HANDOFF_TABLES.filter(name=>name!=='memory_goal_review'&&name!=='memory_plan_signal')
 const schema26Tables = schema27Tables.filter(name => name !== 'memory_ticket_read')
@@ -108,9 +114,9 @@ const rows = (db: DatabaseSync, table: string): HandoffRow[] => {
 // Manifest validation already checked every original table. Later tables start empty on import.
 const currentTables = (data:HandoffData):HandoffData =>
   Object.fromEntries(HANDOFF_TABLES.map(table=>[table,data[table]??[]])) as HandoffData
-function installedVersion(db:DatabaseSync):26|27|28 {
+function installedVersion(db:DatabaseSync):26|27|28|29 {
   const version=alongSchemaVersion(db)
-  if(version!==26&&version!==27&&version!==28)return fail('handoff_unsupported_schema')
+  if(version!==26&&version!==27&&version!==28&&version!==29)return fail('handoff_unsupported_schema')
   return version
 }
 const allData = (db: DatabaseSync): HandoffData => {
@@ -143,7 +149,8 @@ function validateTargetReceipt(manifest: HandoffManifest, receipt: HandoffTarget
 
 export function assertHandoffSchema(db: DatabaseSync): void {
   const version=installedVersion(db),inventory=manifestTables(version)
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name))
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
+    .map(row => String(row.name)).filter(name => !(HANDOFF_TRANSIENT_TABLES as readonly string[]).includes(name))
   if (!same(tables, inventory)) return fail('handoff_unsupported_tables')
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('view','trigger') LIMIT 1").get()) return fail('handoff_unsupported_schema_object')
   const reference = new DatabaseSync(':memory:')
@@ -282,7 +289,7 @@ function validateManifest(value: unknown): HandoffManifest {
   const tables = manifestTables(manifest.schemaVersion)
   const keys = ['format', 'migrationId', 'sourceUserId', 'sourceDeviceId', 'schemaVersion', 'targetOrigin', 'createdAt', 'goalIds',
     'activationPermitSHA256', 'hostCompanionSHA256', 'snapshotSHA256', 'syncPrefixSHA256', 'syncHighWaterMark', 'sourceHolds', 'tables'].sort()
-  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,24,25,26,27,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
+  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,24,25,26,27,28,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
     !Array.isArray(manifest.goalIds) || !hex(manifest.snapshotSHA256) || !hex(manifest.syncPrefixSHA256) ||
     !Number.isSafeInteger(manifest.syncHighWaterMark) || manifest.syncHighWaterMark < 0 || !Array.isArray(manifest.tables) ||
     manifest.tables.length !== tables.length || !Array.isArray(manifest.sourceHolds)) return fail('handoff_invalid_manifest')
