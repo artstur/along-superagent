@@ -402,6 +402,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
 | `src/along/okx-memory.ts` | Durable aggregate windows for comparable authorized OKX reads, without transaction samples |
+| `src/along/chat-image.ts` | Bounded admission of one uploaded chat image: canonical base64, decoded size, declared-versus-actual format and intrinsic dimensions |
+| `src/along/chat-image-schema.ts` | DDL of the chat image staging table, anchored on the candidate event id with an expiry and a per-account cap |
+| `src/along/chat-image-delivery.ts` | Server-side resolution of an accepted chat message's staged image for the Worker that owns its ticket, with terminal refusal codes |
 | `src/along/location.ts` | Validates paired iPhone location observations, accepts stable events into the inbox, and returns bounded location reads for Along work |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
 | `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
@@ -504,6 +507,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/along-chat-image.spec.ts` | Chat image staging admission, same-id replay, receive binding, expiry, reset invalidation and marker-only sync projection |
 | `tests/along-conversation-boundary.spec.ts` | Host-owned conversation audience, exact evidence-backed historical isolation, migration and capability-safe sync replay |
 | `tests/along-data-sources.spec.ts` | Per-goal source recommendations, host-bound writes, migration, persistence, replay and semantic health relevance |
 | `tests/along-weekly-completion.spec.ts` | Registered ready refusal before a real weekly update, update/recommendation ordering and original task/time preservation |

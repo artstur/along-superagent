@@ -154,7 +154,7 @@ it('offers one same-occurrence choice without a peer conflict and removes it whe
   f.store.atomic(()=>f.store.coordination.reconcile(userId,new Date().toISOString()))
   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)
 })
-it.each([26,27] as const)('stages on v%i, activates v28, then returns to standby on the same file without rewinding user actions',version=>{
+it.each([26,27] as const)('stages on v%i, activates v29, then returns to standby on the same file without rewinding user actions',version=>{
   const dir=mkdtempSync(join(tmpdir(),'along-review-bridge-'));directories.push(dir)
   const file=join(dir,'source.sqlite'),goalId='g_existing'
   const scope={sourceUserId:userId,sourceDeviceId:deviceId,goalIds:[goalId],migrationId:'memory-bridge-test',
@@ -177,7 +177,7 @@ it.each([26,27] as const)('stages on v%i, activates v28, then returns to standby
     const cold=new AlongStore(replicaFile,true)
     try{cold.importPersonalHandoff(packet27);expect(cold.exportPersonalHandoff(scope)).toEqual(packet27)}finally{cold.close()}
     store.close();store=new AlongStore(file,false)
-    expect(store.exportPersonalHandoff(scope).manifest.schemaVersion).toBe(28)
+    expect(store.exportPersonalHandoff(scope).manifest.schemaVersion).toBe(29)
     store.close();store=new AlongStore(file,true)
     remember('during_rollback')
     store.atomic(()=>store.memoryReviews.prepare(new Date().toISOString()))
