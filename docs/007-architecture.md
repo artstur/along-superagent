@@ -6,13 +6,28 @@ This is the developer guide to the implementation. It maps the concepts in [001 
 
 A governed statement revision and its wake token commit together in `along.sqlite`. The existing follow-up pump groups tokens by account, active goal and affected open task. A temporary exception keeps its expiry instant in the same outbox. Runtime restarts reuse an existing dispatch and Worker. The review records reference identifiers, current evidence state and task revisions. The Worker can keep a plan quietly, adjust a previously delegated clock, or publish one choice for a pending activity. The ChangeSet and suggestion paths recheck the actual current evidence and scope. See [memory review](../src/along/memory/plan-review.ts) and the [registered Worker regression](../tests/along-memory-plan-review.spec.ts).
 
-### Two-stage release for existing v27 data
+### Staging a revision against live v26 or v27 data
 
-1. Deploy this bundle as the rollback release with `ALONG_MEMORY_REVIEW_STANDBY=1` in its immutable image or release configuration. Open the existing database read/write through the original single writer. Verify the running bundle hash, v27 metadata, existing identifiers and normal business reads before promoting this release as the deployer's last successful fallback. It accepts v27 and v28 and admits no new memory review work.
-2. Promote the active release with the variable unset or set to `0`. Its regular migration adds two private tables in one transaction. The first active pump seeds outstanding future expiry tokens and processes new material revisions.
-3. On rollback, run the verified standby release against the same database and volume. v28 stays v28. Ordinary memory writes continue to record pending changes while the new review pump is disabled. Once the active release returns, it drains those changes once. Keep the previous v27-only bundle out of the rollback slot after activation. A shared mutable environment variable must be switched back to `1` by the rollback operation if release configuration is not image-local.
+The compatibility release can serve v26, v27 and v28. In standby, an existing v26 database retains its version and full on-disk table inventory. The connection uses a temporary ticket-read table. An existing open Worker must refresh its memory context after restart. The v27→v28 migration adds two private tables in a single transaction. Standby on a v28 database retains new memory writes and defers new review admission until activation.
 
-The registered regression `tests/along-memory-plan-review.spec.ts` exercises active → standby → active on one database and validates v27 and v28 cold-transfer packets. An empty standby v27 database can import a v27 packet. To import a v28 packet, initialize the empty destination with the v28-capable active release first.
+Use the existing Compose service and its existing business volume. The trusted operator sets `DB_PATH` to the verified absolute path of the running `along.sqlite` inside the container. Set `MODE_VALUE=standby` before deploying the bridge. The original v26 binary ignores the marker. Run the following as the UID that owns the business database.
+
+```sh
+docker exec -i along-superagent sh -s -- "$DB_PATH" "$MODE_VALUE" <<'SH'
+set -eu
+test -f "$1"
+marker="$(dirname "$1")/memory-review-active-bundle"
+umask 077
+temporary="$(mktemp "$marker.XXXXXX")"
+printf '%s\n' "$2" > "$temporary"
+mv "$temporary" "$marker"
+SH
+```
+
+1. Verify the bridge's actual bundle SHA-256, existing v26/v27 marker, original identifiers and business health. Require the deployer to record this v28-capable release as its successful fallback.
+2. Build and pin the active release. Obtain the SHA-256 of its actual installed `dsh-superagent/lib/index.js`. The active and rollback bundle hashes must differ for automatic selection in the same Compose configuration. If both hashes match, retain standby until a distinct active build is available.
+3. Set `MODE_VALUE` to the active bundle SHA-256 and run the same command. Restart the service on its designated active release. The matching bundle activates v28. A rollback to the pinned bridge sees a different bundle hash and immediately selects standby against the same data. For a deliberate hold, set the marker to `standby` and restart. The per-process setting `ALONG_MEMORY_REVIEW_STANDBY=1` also forces standby.
+4. On the active release verify the new schema and original task, pairing and reminder identities. On fallback verify v28 remains readable, ordinary business writes persist and no new memory review is admitted. The next active start drains those outstanding revisions. An empty standby destination importing v28 must first be initialized to v28 by an active build.
 
 ## Core classes and glue
 

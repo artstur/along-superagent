@@ -55,6 +55,12 @@ export class MemoryStore {
       userId,goalId??null,new Date(now).toISOString()).map(row=>this.memory(row))
   }
   recordTicketRead(ticketId:string,userId:string,goalId:string|undefined,version:number,statements:UsedMemoryEvidence[]):void {
+    this.atomic(()=>{
+      this.run("DELETE FROM memory_ticket_read WHERE ticket_id=? AND user_id=''",ticketId)
+      this.writeTicketRead(ticketId,userId,goalId,version,statements)
+    })
+  }
+  private writeTicketRead(ticketId:string,userId:string,goalId:string|undefined,version:number,statements:UsedMemoryEvidence[]):void {
     if (!statements.length) {
       this.run('DELETE FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')
       return
@@ -66,7 +72,7 @@ export class MemoryStore {
       ticketId,userId,goalId??'',version,JSON.stringify(statements),ticketId)
   }
   ticketRead(ticketId:string,userId:string,goalId?:string):{version:number;statements:UsedMemoryEvidence[]}|undefined {
-    const row=this.rows('SELECT workspace_version,statements FROM memory_ticket_read WHERE ticket_id=? AND user_id=? AND goal_id=?',ticketId,userId,goalId??'')[0]
+    const row=this.rows("SELECT workspace_version,statements FROM memory_ticket_read WHERE ticket_id=? AND ((user_id=? AND goal_id=?) OR user_id='') ORDER BY user_id DESC LIMIT 1",ticketId,userId,goalId??'')[0]
     return row ? {version:Number(row.workspace_version),statements:JSON.parse(String(row.statements))} : undefined
   }
   trackedTickets():string[] { return this.rows('SELECT DISTINCT ticket_id FROM memory_ticket_read').map(r=>String(r.ticket_id)) }
