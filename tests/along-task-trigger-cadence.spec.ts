@@ -116,3 +116,33 @@ it('separates Agent-inferred goal cadence from a literal user rule without relax
   expect(supportsRecurrence(text,text,'整理资料','整理资料','weekly',2,'agent')).toBe(false)
  expect(supportsRecurrence('每周一提醒整理资料','每周一提醒整理资料','整理资料','整理资料','weekly',4,'agent')).toBe(false)
 })
+
+it.each(['ack-lost','late-first-delivery'])('independent offline completion and weekly rollover: %s',async(kind)=>{
+ const {store,service,goal,plan,trigger,commit}=setup()
+ await commit([{op:'task.create',content:'周四预约周五瑜伽课',scheduled_at:'2027-01-07T09:00:00+08:00',repeat:'weekly',trigger,reminder_plan:plan}])
+ const task=store.goalDetail(userId,goal.id).tasks[0]!
+ const first=task.occurrence!,next=task.additionalOccurrences![0]!
+ const raw=new DatabaseSync(join(dirs.at(-1)!,'along.sqlite'))
+ try {
+  const old=raw.prepare("UPDATE task_occurrence SET arrangement=json_set(arrangement,'$.confirm_until',?) WHERE id=?")
+  old.run('2027-01-13T16:00:00.000Z',first.id)
+  old.run('2027-01-20T16:00:00.000Z',next.id)
+ } finally {raw.close()}
+ const issued='2027-01-07T15:59:59.999Z'
+ const envelope={event_id:'stable_offline_fact',schema_version:'1',event_type:'along.message',kind:'task.completed',goal_id:goal.id,task_id:task.id,occurred_at:issued,timezone:'Asia/Shanghai',payload:{event_type:'along.message',kind:'task.completed',task_id:task.id,occurrence_id:first.id,expected_revision:first.revision}}
+ const deliver=(data:typeof envelope)=>service.acceptEvent(data,{userId,deviceId})
+ vi.setSystemTime(new Date(issued))
+ if(kind==='ack-lost')expect(deliver(envelope)).toMatchObject({status:'accepted'})
+ vi.setSystemTime(new Date('2027-01-07T16:05:00.000Z'))
+ if(kind==='ack-lost') {
+  expect(deliver(envelope)).toMatchObject({status:'duplicate'})
+ } else {
+  expect(deliver(envelope)).toMatchObject({status:'rejected',reason:'occurrence_changed'})
+  expect(store.taskExecution(userId,task.id).count).toBe(0)
+  const expired=store.occurrences.byId(userId,task.id,first.id)!
+  expect(expired).toMatchObject({result:'unconfirmed',revision:first.revision+1})
+  expect(deliver({...envelope,event_id:'fresh_history_confirmation',occurred_at:new Date().toISOString(),payload:{...envelope.payload,expected_revision:expired.revision}})).toMatchObject({status:'accepted'})
+ }
+ expect(store.taskExecution(userId,task.id).count).toBe(1)
+ expect(store.getTask(userId,task.id)).toMatchObject({status:'open',occurrence:{id:next.id,result:'pending'}})
+})
