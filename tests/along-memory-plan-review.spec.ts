@@ -226,3 +226,69 @@ it('holds every bundle during staging then pins only the rollback build across o
   writeFileSync(marker,'fallback '+bundles[0]!.sha+'\n')
   expect(bundles.map(b=>standbyMemoryReview(file,b.path))).toEqual([true,false,false])
 })
+
+it.each([
+  ['散步强度你可以根据身体情况自动调整。时间保持不变。',false,false],
+  ['你可以根据当天状态自行调整散步强度。',false,false],
+  ['散步时间已定但强度你可以根据身体情况自动调整。',false,false],
+  ['我没有授权你自行更改散步时间。',true,false],
+  ['散步时间你可以根据情况自动调整强度。',false,false],
+  ['散步时间保持原样，其他细节你可以自行调整。',true,false],
+  ['散步的开始时刻请照旧。',true,false],
+  ['散步别改时间，只调整动作。',true,false],
+  ['散步的时间还是按原计划。',true,false],
+  ['这次散步只允许调整强度。',true,false],
+  ['散步时间你可以根据我的行程自动调整。',false,true],
+  ['你可以根据我的行程自行调整散步的开始时间。',false,true],
+] as const)('enforces the direct clock grant at both review and commit: %s',async(text,earlier,granted)=>{
+  const f=await setup(),match=f.goal('活动安排','散步')
+  const day=new Date(Date.now()+2*86400000).toISOString().slice(0,10),original=day+'T04:00:00.000Z',later=day+'T11:00:00.000Z'
+  f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:original})
+  f.store.health.savePlan(match.taskId,{state:'scheduled',source:'agent',repeat:'once',explanation:'已有安排',timezone:'Asia/Shanghai'})
+  for(const [i,command] of (earlier?['散步时间你可以根据我的行程自动调整。',text]:[text]).entries()){
+    const event_id='clock_scope_'+i
+    f.h.runtime.along!.service.acceptEvent({event_id,schema_version:'1',event_type:'along.user_message',goal_id:match.goalId,
+      occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',payload:{event_type:'along.user_message',text:command}},{userId,deviceId})
+    f.store.markDelivered('along:'+userId+':'+event_id,new Date().toISOString())
+  }
+  f.remember('new_fact','这周出差，散步要在晚上进行。',new Date(Date.now()+5*86400000).toISOString(),'散步')
+  await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
+  const id='worker-'+f.tickets()[0]!.id
+  await vi.waitFor(()=>expect(f.h.tools.has(id)).toBe(true))
+  const ctx=await f.h.runTool(id,'along_memory_review_context',{}) as {tasks:{clock_change_authorized:boolean}[];current_statements:{evidence_id:string}[]}
+  // The write path independently validates the grant; a Worker cannot grant itself a change.
+  const result=await f.h.runTool(id,'along_task_update',{task_id:match.taskId,scheduled_at:later,memory_evidence:[ctx.current_statements[0]!.evidence_id],reason:'适应出差时段'})
+  expect([ctx.tasks[0]?.clock_change_authorized,result.status,f.store.getTask(userId,match.taskId)?.scheduledAt],JSON.stringify(result))
+    .toEqual([granted,granted?'applied':'invalid',granted?later:original])
+})
+
+it.each(['temporary','preference'] as const)('reviews the next eight eligible clocks of the stated goal for a %s without a previous lexical or evidence link',async(category)=>{
+  const f=await setup(),first=f.goal('保持生活节奏','下楼走一圈'),peer=f.goal('通勤','规划路线')
+  const at=(hours:number)=>new Date(Date.now()+hours*3600000).toISOString()
+  const other=(name:string)=>f.store.insertTask({userId,goalId:first.goalId,content:name}).id
+  const targets=[first.taskId,...Array.from({length:8},(_,i)=>other('练习项目 '+i))]
+  const schedule=(taskId:string,clock:string,source:'user'|'agent'='agent')=>{
+    f.store.appendTaskRevision({userId,taskId,scheduledAt:clock})
+    f.store.health.savePlan(taskId,{state:'scheduled',source,explanation:'既有安排',repeat:'once',timezone:'Asia/Shanghai'})
+  }
+  targets.forEach((task,i)=>schedule(task,at(3+i)))
+  schedule(peer.taskId,at(2));schedule(other('保留预约'),at(1),'user')
+  schedule(other('下周事项'),at(7*24))
+  const done=other('完成事项');schedule(done,at(1));f.store.appendTaskRevision({userId,taskId:done,status:'done'})
+  const quote=category==='temporary'?'这周出差，这个目标只能在晚上进行。':'这个目标里我习惯晚饭后再开始。'
+  const src=f.store.appendMessage({userId,eventId:'scoped_availability',role:'user',direction:'inbound',text:quote})
+  f.store.atomic(()=>f.store.memory.save(userId,{topic:'可用时段',quote,goalId:first.goalId,assertion:'explicit',category,...(category==='temporary'?{expiresAt:at(4*24)}:{}),
+    sourceMessageIds:[src.id],backendIds:[],replaces:[],conflictsWith:[]},src.seq,[],'active'))
+  await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
+  const id='worker-'+f.tickets()[0]!.id
+  await vi.waitFor(()=>expect(f.h.tools.has(id)).toBe(true))
+  const ctx=await f.h.runTool(id,'along_memory_review_context',{}) as {tasks:{id:string;clock_change_authorized:boolean}[]}
+  expect(ctx.tasks.map(t=>t.id).sort()).toEqual(targets.slice(0,8).sort())
+  expect(ctx.tasks.every(t=>!t.clock_change_authorized)).toBe(true)
+  const initialClock=f.store.getTask(userId,first.taskId)!.scheduledAt
+  await f.h.runTool(id,'along_memory_review_finish',{outcome:'keep',reason:'当前无需代替用户作决定。'})
+  await f.pump()
+  expect(f.store.getTask(userId,first.taskId)!.scheduledAt).toBe(initialClock)
+  expect(f.store.messagesByGoal(userId,first.goalId).items).toEqual([])
+  expect(f.tickets()).toHaveLength(1)
+})
