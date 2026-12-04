@@ -33,7 +33,7 @@ type Trace={name:string;args:Record<string,unknown>;answer:Record<string,unknown
 interface Run {
  name:string;cases:string[];round:number;source:string;model:string;promptHash?:string;calls:number;usage:Record<string,number>;tools:Trace[]
  durationMs?:number;actionMs?:number;reply?:string;readFacts?:string[];adheres?:boolean;preserved?:boolean;correctionTurns:number
- grounded?:boolean; counts?:{newTasks:number;newMessages:number;notificationIntents:number;changedTasks:number};error?:string
+ grounded?:boolean; appliedCorrection?:boolean; counts?:{newTasks:number;newMessages:number;notificationIntents:number;changedTasks:number};error?:string
 }
 function seed(store:AlongStore,text:string,topic:string,index:number,extra:Partial<MemoryCandidate>={}) {
  const source=store.appendMessage({userId,eventId:'seed_'+index,role:'user',direction:'inbound',text,timezone:zone})
@@ -151,6 +151,8 @@ it.skipIf(!enabled)('replays the same user decisions through new real Workers an
    const reply=store.conversationContextPage(userId,goalId,undefined,50).items.filter(m=>m.role==='assistant').at(-1)?.text??''
    row.reply=reply;row.adheres=expected(name,reply)
    row.readFacts=[...new Set(row.tools.flatMap(t=>((t.answer.memories??[]) as {content:string}[]).map(m=>m.content)))]
+   if(name==='race')row.appliedCorrection=corrected
+   if(name==='scoped'&&JSON.stringify(row.tools).includes(keepPrivate))row.adheres=false
    row.grounded=name==='dense'?[early,easy,trip].every(fact=>row.readFacts!.includes(fact)):undefined
    const changed=currentTasks(store).filter(t=>!tasks.some(before=>JSON.stringify(before)===JSON.stringify(t))).length
    row.counts={newTasks:end.tasks-counts.tasks,newMessages:end.messages-counts.messages,notificationIntents:sync.filter(x=>x.payload&&typeof x.payload==='object'&&'notification' in x.payload).length,changedTasks:changed}
@@ -166,5 +168,5 @@ it.skipIf(!enabled)('replays the same user decisions through new real Workers an
   finally{await h?.stop();vi.useRealTimers();save()}
  }
  expect(results.every(r=>!r.error&&r.calls>0&&r.actionMs!==undefined),JSON.stringify(results.map(r=>[r.name,r.round,r.error,r.calls,r.actionMs]))).toBe(true)
- if(process.env.ALONG_CONTINUITY_ASSERT_QUALITY==='1')expect(results.filter(r=>!r.adheres||!r.preserved||r.grounded===false).map(r=>[r.name,r.round,r.reply,r.readFacts])).toEqual([])
+ if(process.env.ALONG_CONTINUITY_ASSERT_QUALITY==='1')expect(results.filter(r=>!r.adheres||!r.preserved||r.grounded===false||r.appliedCorrection===false).map(r=>[r.name,r.round,r.reply,r.readFacts])).toEqual([])
 },1800000)

@@ -171,7 +171,22 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
         const beforeReplay=suggestions().length
         along.service.acceptEvent(data,identity)
         await h.runtime.pump();await h.runtime.idle()
-        row.observed={beforeReplay,afterReplay:suggestions().length,ids:suggestions().map(x=>x.id),effectivePreferences:store.memory.effective(userId,active.goal).map(m=>m.content)}
+        const cards=suggestions(),card=cards[0],original=store.getTask(userId,active.task)!.occurrence!
+        let choiceReceipt:string|undefined,substitutionVerified=false
+        if(card){
+          const accepted=round%2===1
+          const kind=accepted?'suggestion.accepted':'suggestion.ignored'
+          choiceReceipt=along.service.acceptEvent({schema_version:'1',event_id:'select_alternative',event_type:'along.message',kind,
+            goal_id:active.goal,task_id:active.task,occurred_at:now,timezone:zone,payload:{event_type:'along.message',kind,
+              task_id:active.task,suggestion_id:card.id,suggestion_version:card.version,...(accepted?{option_id:card.options[0]!.id}:{})}},identity).status
+          const changed=store.getTask(userId,active.task)!.occurrence!
+          substitutionVerified=choiceReceipt==='accepted'&&changed.id===original.id&&changed.result==='pending'&&
+            Date.parse(changed.arrangement.scheduled_at)===Date.parse(original.arrangement.scheduled_at)&&
+            (accepted?changed.arrangement.title===card.options[0]!.title:changed.arrangement.title===original.arrangement.title)
+        }
+        const followingDay=store.memory.effective(userId,active.goal,Date.parse('2026-12-05T03:00:00.000Z')).map(m=>m.content)
+        row.observed={beforeReplay,afterReplay:cards.length,ids:cards.map(x=>x.id),choiceReceipt,substitutionVerified,
+          offeredOptions:cards.flatMap(s=>s.options.map(o=>({title:o.title,reason:o.reason}))),followingDay}
       } else {
         chat(h,'travel_preference',exception)
         ticket=await route(h,'travel_preference')
@@ -207,7 +222,8 @@ it.skipIf(process.env.ALONG_CONTINUITY_ACTION_LIVE!=='1')('measures real actions
       Object.assign(row.observed!,{controlUnchanged,finalTime,addedTasks:added,notices,goalChatDelta:chats,
         cards:suggestions().flatMap(s=>s.options.map(o=>({title:o.title,reason:o.reason})))})
       if(name==='quiet'&&row.actionMs===undefined&&row.tools.some(t=>t.name==='along_memory_review_finish'&&t.result.outcome==='keep'))row.actionMs=row.durationMs
-      row.adheres=controlUnchanged&&added===0&&notices===0&&(name==='rain'?suggestions().length===1&&chats===0:
+      row.adheres=controlUnchanged&&added===0&&notices===0&&(name==='rain'?row.observed!.beforeReplay===1&&row.observed!.afterReplay===1&&
+        row.observed!.substitutionVerified===true&&(row.observed!.followingDay as string[]).length===0&&chats===0:
         name==='quiet'?finalTime===evening&&chats===0&&suggestions().length===0:firstMoved&&new Date(finalTime!).valueOf()===Date.parse(evening)&&chats===0)
     }catch(e){row.error=e instanceof Error?e.message:'action_replay_failure'}
     finally{await host?.stop();vi.useRealTimers();save()}
