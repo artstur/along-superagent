@@ -560,6 +560,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
 | `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
+| `tests/along-memory-continuity-live.spec.ts` | Opt-in multi-round real-model comparison of scoped, current facts, expiry, corrections and anonymous scheduling context |
+| `tests/along-memory-action-live.spec.ts` | Governed change propagation, actionable feedback and silent preservation through registered Workers |
 | `tests/along-memory-coordination-live.spec.ts` | Opt-in model replay of useful or silent schedule coordination using real registered tools |
 | `tests/along-cross-task-feedback.spec.ts` | Feedback aggregation, source validation, withdrawal and actual Worker change evidence across comparable task IDs |
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
