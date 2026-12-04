@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync,rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AlongStore } from '../src/along/store.ts'
@@ -37,6 +38,34 @@ it('persists both booking weekdays from the ongoing goal and repairs a date-only
  expect(tasks.map(t=>t.reminderPlan)).toEqual(expect.arrayContaining([expect.objectContaining({repeat:'weekly',weekday:1}),expect.objectContaining({repeat:'weekly',weekday:4})]))
  expect(store.getTask(userId,thursday.id)).toMatchObject({id:thursday.id,status:'open',content:thursday.content,scheduledAt:thursday.scheduledAt})
  expect(store.messagesByGoal(userId,goal.id,{limit:100}).items).toHaveLength(before)
+})
+it('expires a generated weekly booking at local midnight and keeps the next reminder and any valid offline revision',async()=>{
+ const {store,goal,plan,trigger,commit}=setup()
+ await commit([{op:'task.create',content:'周四预约周五瑜伽课',scheduled_at:'2027-01-07T09:00:00+08:00',repeat:'weekly',trigger,reminder_plan:plan}])
+ const task=store.goalDetail(userId,goal.id).tasks[0]!
+ const first=task.occurrence!,next=task.additionalOccurrences![0]!
+ // Reopen records produced by the old generator, which used the next week's midnight.
+ const raw=new DatabaseSync(join(dirs.at(-1)!,'along.sqlite'))
+ try {
+   const former=raw.prepare("UPDATE task_occurrence SET arrangement=json_set(arrangement,'$.confirm_until',?) WHERE id=?")
+   former.run('2027-01-13T16:00:00.000Z',first.id)
+   former.run('2027-01-20T16:00:00.000Z',next.id)
+ } finally {raw.close()}
+ const lastMinute='2027-01-07T15:59:59.999Z'
+ vi.setSystemTime(new Date(lastMinute))
+ store.refreshOccurrenceDeadlines(userId,lastMinute)
+ expect(store.occurrences.byId(userId,task.id,first.id)).toMatchObject({
+   result:'pending',revision:first.revision,arrangement:{confirm_until:'2027-01-07T16:00:00.000Z'}
+ })
+ const midnight='2027-01-07T16:00:00.000Z'
+ vi.setSystemTime(new Date(midnight))
+ store.refreshOccurrenceDeadlines(userId,midnight)
+ expect(store.listTasks(userId,{goalId:goal.id,history:true}).items.map(t=>t.occurrence)).toEqual([
+   expect.objectContaining({id:first.id,result:'unconfirmed',revision:first.revision+1})
+ ])
+ expect(store.getTask(userId,task.id)).toMatchObject({status:'open',occurrence:{id:next.id,result:'pending',revision:next.revision,
+   arrangement:{remind_at:'2027-01-14T01:00:00.000Z',confirm_until:'2027-01-14T16:00:00.000Z'}}})
+ expect(store.taskExecution(userId,task.id).count).toBe(0)
 })
 it('completes only the reported weekly occurrence and retains the next cycle and count across duplicate feedback',async()=>{
  const {store,service,goal,plan,trigger,commit}=setup()

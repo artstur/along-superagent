@@ -39,12 +39,23 @@ import { FeedbackAlternatives } from './feedback-alternative.ts'
 import { ScheduleCoordination } from './schedule-coordination.ts'
 import { matchingWalks } from './walking-evidence.ts'
 import { TaskOccurrenceStore, type ManualOccurrence } from './task-occurrence.ts'
+import { civilDayBounds } from './task-schedule.ts'
 import { TaskTriggerStore, type TaskTriggerView } from './task-trigger.ts'
 import { CalculationStore } from './calculation-store.ts'
 import { SourceStateStore } from './source-state.ts'
 import { CalculationEvidenceStore } from './calculation-evidence.ts'
 
 const WORKSPACE_TICKET_CLEANUP_PREFIX = 'workspace_ticket_cleanup:'
+
+// Use the direct conversation that established the current clock, not a later
+// content-only edit (the user could have travelled since the original plan).
+const scheduleSourceZone = `SELECT m.timezone FROM task_revision v
+  LEFT JOIN message m ON m.user_id=v.user_id AND m.event_id=v.origin_event_id
+    AND m.audience='conversation' AND m.role='user' AND m.direction='inbound'
+  WHERE v.task_id=t.id AND v.user_id=t.user_id AND julianday(v.scheduled_at)=julianday(t.scheduled_at)
+    AND NOT EXISTS (SELECT 1 FROM task_revision prior WHERE prior.task_id=v.task_id AND prior.revision=v.revision-1
+      AND julianday(prior.scheduled_at)=julianday(v.scheduled_at))
+  ORDER BY v.revision DESC LIMIT 1`
 
 /** Page of rows for the paged reads; `nextCursor` feeds back through `PageCursor.cursor`/`beforeSeq`. */
 export interface Page<T> { items: T[]; nextCursor?: string }
@@ -251,6 +262,15 @@ export class AlongStore {
       const v26=standby&&alongSchemaVersion(this.db)===26
       migrateAlongSchema(this.db,standby?(v26?26:27):28)
       if(v26)openV26StandbyReads(this.db)
+      this.db.function('legacy_day_end',{deterministic:true},(at,zone)=>{
+        if (typeof at!=='string'||!Number.isFinite(Date.parse(at))) return null
+        if (typeof zone==='string') {
+          try { return civilDayBounds(at,zone)[1] } catch { /* Unusable legacy zone. */ }
+        }
+        // UTC-normalized records without a trusted scheduling zone keep a full
+        // two-day grace period; neither the cloud's clock zone nor today's device zone proves it.
+        return new Date(Date.parse(at)+48*3600_000).toISOString()
+      })
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
       this.memoryDocument = new MemoryDocument(this, this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
@@ -341,10 +361,21 @@ export class AlongStore {
       if (trigger.conditions.some(c=>c.kind==='task_completed'))
         trigger.unmetTaskIds=unmet.filter(c=>c.kind==='task_completed').map(c=>c.task_id)
     }
+    let reminderPlan=this.health.reminderPlan(this.text(row.id))
+    if (!occurrence&&trigger?.actor==='user'&&trigger.kind==='time'&&!trigger.conditions.length&&
+      reminderPlan?.state==='scheduled'&&reminderPlan.repeat==='once'&&!reminderPlan.timezone&&row.scheduled_at) {
+      const source=this.one(`SELECT (${scheduleSourceZone}) AS zone FROM user_task t WHERE t.id=?`,row.id)
+      if (typeof source?.zone==='string') {
+        try {
+          new Intl.DateTimeFormat('en',{timeZone:source.zone})
+          reminderPlan={...reminderPlan,timezone:source.zone}
+        } catch { /* Old events can have an unrecognized zone. */ }
+      }
+    }
     return { id: this.text(row.id), goalId: this.text(row.goal_id), userId: this.text(row.user_id),
       status: this.text(row.status) as TaskRow['status'], content: this.text(row.content), scheduledAt: this.opt(row.scheduled_at),
       lastFailure:this.issues.forTask(this.text(row.id)),...(occurrence?{occurrence}:{}), ...(additionalOccurrences.length?{additionalOccurrences}:{}),
-      reminderPlan: this.health.reminderPlan(this.text(row.id)),
+      reminderPlan,
       previousDailyOccurrence: this.health.previousDailyOccurrence(this.text(row.id), this.int(row.current_revision)),
       completedFeedbackEventId: this.opt(row.completed_feedback_event_id), currentRevision: this.int(row.current_revision),
       createdAt: this.text(row.created_at), updatedAt: this.text(row.updated_at),
@@ -1167,7 +1198,8 @@ export class AlongStore {
       values.push(filter.status==='open'?1:0)
     }
     if (filter.history&&!filter.automatic) {
-      this.refreshOccurrenceDeadlines(userId,new Date().toISOString())
+      const now=new Date().toISOString()
+      this.refreshOccurrenceDeadlines(userId,now)
       const key=decodeKeyCursor(cursor.cursor)
       const rows=this.all(`SELECT * FROM (
         SELECT t.*,o.id AS occurrence_id,COALESCE(json_extract(o.arrangement,'$.scheduled_at'),t.updated_at) AS history_at,
@@ -1179,12 +1211,18 @@ export class AlongStore {
           ) o ON o.task_id=t.id
         WHERE t.user_id=? AND (? IS NULL OR t.goal_id=?) AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?||t.goal_id) AND
           ((o.id IS NULL AND (t.status IN ('done','cancelled') OR EXISTS (SELECT 1 FROM task_trigger r
-              WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent' AND r.state IN ('settled','cancelled'))))
+              WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='agent' AND r.state IN ('settled','cancelled'))
+            OR (t.status='open' AND g.status='active' AND t.scheduled_at IS NOT NULL AND EXISTS (
+              SELECT 1 FROM task_trigger r JOIN task_reminder_plan p ON p.task_id=r.task_id
+              WHERE r.task_id=t.id AND json_extract(r.definition,'$.actor')='user' AND json_extract(r.definition,'$.kind')='time'
+                AND COALESCE(json_array_length(r.definition,'$.conditions'),0)=0
+                AND json_extract(p.plan,'$.state')='scheduled' AND json_extract(p.plan,'$.repeat')='once'
+                AND legacy_day_end(t.scheduled_at,COALESCE(json_extract(p.plan,'$.timezone'),(${scheduleSourceZone})))<=?))))
            OR o.result IN ('completed','ignored','missed')
            OR (t.status='open' AND (o.result='unconfirmed' OR
              (o.end_at<=? AND (g.status!='archived' OR o.end_at<=g.updated_at)))))
       ) WHERE (? IS NULL OR (history_at,history_id)<(?,?)) ORDER BY history_at DESC,history_id DESC LIMIT ?`,
-        userId,filter.goalId,filter.goalId,GOAL_DELETED_PREFIX,new Date().toISOString(),key?.[0],key?.[0],key?.[1],limit)
+        userId,filter.goalId,filter.goalId,GOAL_DELETED_PREFIX,now,now,key?.[0],key?.[0],key?.[1],limit)
       const items=rows.map(row=>{
         const task=this.taskRow(row)
         delete task.additionalOccurrences

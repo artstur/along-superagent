@@ -126,9 +126,9 @@ const reminderPlans = `SELECT t.id AS task_id,t.user_id,t.content,d.timezone,d.w
     AND NOT EXISTS (SELECT 1 FROM task_sleep_night x WHERE x.task_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM task_health_day x WHERE x.task_id=t.id)`
 
-function reminderWindow(row:Record<string,SQLOutputValue>,due:string,next:string):Arrangement {
+function reminderWindow(row:Record<string,SQLOutputValue>,due:string):Arrangement {
   const detail=String(row.content).trim()
-  const zone=String(row.timezone),[start]=civilDayBounds(due,zone),[end]=civilDayBounds(next,zone)
+  const [start,end]=civilDayBounds(due,String(row.timezone))
   return {title:Array.from(detail.split('\n')[0]!).slice(0,60).join('').trim(),detail,
     scheduled_at:due,prepare_at:start,action_at:start,confirm_until:end,remind_at:due}
 }
@@ -183,8 +183,13 @@ export class TaskOccurrenceStore {
     const insert=`INSERT INTO task_occurrence(id,task_id,slot,timezone,arrangement,revision,result,evidence_event_id) VALUES(?,?,?,?,?,1,?,?)`
     // The current occurrence is authoritative once created, including after a user undoes an imported completion.
     const importCompletion=this.db.prepare(`${insert} ON CONFLICT(id) DO NOTHING`)
+    // Normalizing only the generated cutoff preserves an offline confirmation's revision.
+    // A moved slot, changed time zone or an edited activity still invalidates old actions.
     const save=this.db.prepare(`${insert} ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,timezone=excluded.timezone,
-        arrangement=excluded.arrangement,revision=task_occurrence.revision+1
+        arrangement=excluded.arrangement,revision=task_occurrence.revision+CASE
+          WHEN task_occurrence.slot=excluded.slot AND task_occurrence.timezone=excluded.timezone
+            AND json_remove(task_occurrence.arrangement,'$.confirm_until')=json_remove(excluded.arrangement,'$.confirm_until')
+          THEN 0 ELSE 1 END
       WHERE task_occurrence.result='pending' AND (task_occurrence.slot<>excluded.slot OR task_occurrence.timezone<>excluded.timezone
         OR task_occurrence.arrangement<>excluded.arrangement)`)
     const completed=this.db.prepare(`SELECT x.due_at,x.completion_event_id FROM task_trigger_occurrence x
@@ -202,12 +207,12 @@ export class TaskOccurrenceStore {
       // wall_time is the saved recurrence anchor and changes only when the arrangement is revised.
       const [today]=civilDayBounds(now,zone),at=new Date(wall).toISOString()
       const following=(due:string,after=Date.parse(due))=>nextDailyTime(due,zone,after,wall,weekday)
-      const upsert=(due:string,next:string,evidence?:string)=>{
+      const upsert=(due:string,evidence?:string)=>{
         const date=new Intl.DateTimeFormat('sv-SE',{timeZone:zone,dateStyle:'short'}).format(new Date(due))
         const slot=`reminder:${weekday===undefined?'daily':'weekly'}:${date}`
         const id='occ_'+createHash('sha256').update(JSON.stringify([taskId,slot])).digest('hex').slice(0,40)
         const write=evidence?importCompletion:save
-        const result=write.run(id,taskId,slot,zone,JSON.stringify(reminderWindow(row,due,next)),evidence?'completed':'pending',evidence??null)
+        const result=write.run(id,taskId,slot,zone,JSON.stringify(reminderWindow(row,due)),evidence?'completed':'pending',evidence??null)
         if (evidence) changed.set(evidence,{task_id:taskId,id,legacy_event_id:evidence})
         else if (result.changes) changed.set(id,{task_id:taskId,id})
         return id
@@ -215,12 +220,12 @@ export class TaskOccurrenceStore {
       // Reuse the actual date of each legacy completion, even when it was recorded before the reminder.
       for (const fact of completed.all(taskId)) {
         const due=new Date(String(fact.due_at)).toISOString()
-        upsert(due,following(due),String(fact.completion_event_id))
+        upsert(due,String(fact.completion_event_id))
       }
       const floor=civilMinutesAfter(today,zone,weekday===undefined?-1440:-7*1440)
       let due=at>=floor?at:following(at,Date.parse(floor)-1),next=following(due)
       while (civilDayBounds(next,zone)[0]<=now) { due=next;next=following(due) }
-      const ids=[upsert(due,next),upsert(next,following(next))]
+      const ids=[upsert(due),upsert(next)]
       if (retire.all(taskId,0,now,JSON.stringify(ids)).length) changed.set(taskId,{task_id:taskId})
     }
     return [...changed.values()]
