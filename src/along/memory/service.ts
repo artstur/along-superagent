@@ -3,12 +3,14 @@ import { createHash } from 'node:crypto'
 import type { AlongStore, MessageRow } from '../store.ts'
 import { MemoryBackendError, MemoryCandidateSchema, type GovernedMemory, type MemoryBackend, type MemoryCandidate, type MemorySource, type UsedMemoryEvidence } from './model.ts'
 import { derivedMemories, feedbackMemoryId, tradingMemory, tradingMemoryId, type DerivedMemory } from './observations.ts'
-import { memoryTerms, relevantObservations, relevantStatements } from './recall.ts'
+import { decisionWindow, isLimit, memoryTerms, relevantObservations, relevantStatements } from './recall.ts'
 import { InteractiveRecall } from './interactive-recall.ts'
 import { civilDayBounds, civilMinutesAfter } from '../task-schedule.ts'
 import type { SourceReadScope } from '../source-state.ts'
 
 type Scope = { userId: string; goalId?: string; ticketId?:string; historyRequest?:string }
+type RecallView = ReturnType<AlongStore['memory']['recallView']>
+type DecisionHints = {userId:string;goalId?:string;workspace:number;query:string;ids:string[];degraded:boolean}
 type HistoricalMemory = Omit<GovernedMemory,'status'> & {status:GovernedMemory['status']|'expired'}
 type Presented<T> = T & {evidence_id?:string}
 const statement = (item: GovernedMemory) => ({
@@ -46,7 +48,8 @@ function evidenceMatches(item:MemoryEntry|undefined, evidence:UsedMemoryEvidence
 export function isCurrentMemoryEvidence(store:AlongStore,scope:Scope,used:UsedMemoryEvidence[]):boolean {
   const statements=store.memory.effective(scope.userId,scope.goalId).map(statement)
   const derived=scope.goalId && used.some(item=>item.kind!=='statement') ? derivedMemories(store,scope.userId,scope.goalId,Date.now()) : []
-  return used.every(item=>[...statements,...derived].some(row=>evidenceMatches(row,item)))
+  const current=new Map<string,MemoryEntry>([...statements,...derived].map(row=>[row.id,row]))
+  return used.every(item=>evidenceMatches(current.get(item.id),item))
 }
 
 /** Governs SDK proposals and serves only current, owned, applicable SQLite memories to planning callers. */
@@ -282,10 +285,10 @@ export class MemoryService {
     if (typeof query !== 'string' || !query.trim() || query.length > 2000) throw new Error('invalid memory query')
     const size = Math.max(1, Math.min(50, Math.floor(limit)))
     if (!Number.isFinite(size)) throw new Error('invalid memory limit')
-    let effective = this.store.memory.effective(scope.userId, scope.goalId) // validate ownership before calling a remote model
+    let view = this.store.memory.recallView(scope.userId, scope.goalId)
     const workspace = this.store.workspace(scope.userId).version
     let ids: string[] = [], degraded = this.store.memory.projectionPending(scope.userId)
-    if (!degraded && (!effective.length || effective.some(item => item.backendIds.length > 0))) {
+    if (!degraded && (!view.eligible.length || view.eligible.some(item => item.backendIds.length > 0))) {
       try {
         const input={userId:scope.userId,query,limit:size}
         ids=await (scope.ticketId ? this.interactiveRecall.search(this.backend,input) : this.backend.search(input))
@@ -293,36 +296,62 @@ export class MemoryService {
       catch { degraded = true }
       // Recheck the source and permissions only when an asynchronous lookup could have changed them.
       if (this.closed) throw new Error('memory service closed')
-      effective=this.store.memory.effective(scope.userId, scope.goalId)
+      view=this.store.memory.recallView(scope.userId, scope.goalId)
     }
     if (this.closed) throw new Error('memory service closed')
     degraded ||= this.store.memory.projectionPending(scope.userId) || this.store.workspace(scope.userId).version !== workspace
     if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) degraded = true
-    const ranks = new Map(degraded ? [] : ids.map((id, index) => [id, index]))
     const terms=memoryTerms(query)
+    const matched=this.semantic(view,terms,degraded?[]:ids)
+    degraded ||= !matched.length && view.eligible.some(item=>!item.backendIds.length || item.category==='temporary' || workspace>0)
+    const local=degraded?view.eligible:view.eligible.filter(item=>!item.backendIds.length || item.category==='temporary')
+    const ranked=this.current(view,[...matched,...relevantStatements(local,terms)])
+    const historical=this.store.memory.history(scope.userId,scope.goalId,Date.now())
+    const selected=decisionWindow(ranked,view.active,historical,undefined,size)
+    const memories=this.recalled(scope,selected.items,scope.ticketId,'supplement')
+    const history=this.history(scope,terms,memories,historical)
+    const now=Date.now()
+    const needsClarification=history.some(item=>item.status==='conflict' && (!item.expiresAt || Date.parse(item.expiresAt)>now))
+    return { memories, history:history.slice(0,size), degraded, needsClarification }
+  }
+  private semantic(view:RecallView,terms:string[],ids:string[]) {
+    if (!ids.length) return []
+    const ranks=new Map(ids.map((id,index)=>[id,index]))
     const groups=new Map<number,GovernedMemory[]>()
-    for(const item of effective) {
+    for(const item of view.eligible) {
       const rank=Math.min(...item.backendIds.map(id=>ranks.get(id)??Infinity))
       if (!Number.isFinite(rank)) continue
       const group=groups.get(rank)??[]
       group.push(item);groups.set(rank,group)
     }
     // One SDK node can describe a whole batch. Its ID alone does not rank siblings within that batch.
-    const matched=[...groups.entries()].sort(([a],[b])=>a-b).flatMap(([,rows])=>rows.length===1?rows:relevantStatements(rows,terms))
-    const unindexed = effective.filter(item => (item.backendIds.length===0 || item.category==='temporary') && !matched.includes(item))
-    degraded ||= matched.length === 0 && (unindexed.length > 0 || workspace > 0 && effective.length > 0)
-    const local=relevantStatements(degraded ? effective : unindexed,terms)
-    const ranked=degraded ? local : [...matched,...local]
-    const memories=this.recalled(scope,ranked.slice(0,size),scope.ticketId)
-    const history=this.history(scope,terms,memories)
-    const now=Date.now()
-    const needsClarification=history.some(item=>item.status==='conflict' && (!item.expiresAt || Date.parse(item.expiresAt)>now))
-    return { memories, history:history.slice(0,size), degraded, needsClarification }
+    return [...groups.entries()].sort(([a],[b])=>a-b).flatMap(([,rows])=>rows.length===1?rows:relevantStatements(rows,terms))
   }
-  private history(scope: Scope, terms?:string[], matched:GovernedMemory[]=[]): HistoricalMemory[] {
+  private current(view:RecallView,ranked:GovernedMemory[]) {
+    return [...new Set(ranked.map(row=>view.overrides.get(row.topic)??row))]
+  }
+  /** The SDK only ranks candidates. The caller re-reads the current ticket, input, and SQLite facts after waiting. */
+  async decisionHints(scope:Scope,query:string):Promise<DecisionHints|undefined> {
+    if (this.closed) throw new Error('memory service closed')
+    if (!query.trim() || scope.historyRequest) return
+    const view=this.store.memory.recallView(scope.userId,scope.goalId)
+    if (!view.eligible.length) return
+    const local=new Set(relevantStatements(view.eligible,memoryTerms(query)))
+    const indexed=view.eligible.filter(row=>row.backendIds.length)
+    // An incidental keyword match must not suppress a possible paraphrase of an indexed account constraint.
+    if (local.size && !indexed.some(row=>row.goalId===undefined && !local.has(row) && isLimit(view.overrides.get(row.topic)??row))) return
+    const hint={userId:scope.userId,goalId:scope.goalId,query,workspace:this.store.workspace(scope.userId).version}
+    if (indexed.length && !this.store.memory.projectionPending(scope.userId)) {
+      try {
+        const ids=await this.interactiveRecall.search(this.backend,{userId:scope.userId,query:query.slice(0,2000),limit:8})
+        if(Array.isArray(ids)&&ids.every(id=>typeof id==='string'))return {...hint,ids,degraded:false}
+      }catch{/* Optional index unavailable; context still uses current SQLite records. */}
+    }
+    return {...hint,ids:[],degraded:true}
+  }
+  private history(scope: Scope, terms?:string[], matched:GovernedMemory[]=[],rows=this.store.memory.history(scope.userId,scope.goalId,Date.now())): HistoricalMemory[] {
     const now=Date.now()
     const expired=(row:GovernedMemory)=>row.expiresAt!==undefined && Date.parse(row.expiresAt)<=now
-    const rows=this.store.memory.history(scope.userId,scope.goalId,now)
     const topics=new Set(matched.map(item=>JSON.stringify([item.goalId,item.topic])))
     const relevant=terms ? new Set(relevantStatements(rows,terms).map(item=>item.id)) : undefined
     const requested=scope.historyRequest ? new Set(relevantStatements(rows,memoryTerms(scope.historyRequest).filter(term=>!['偏好','记忆','记录','撤回','忘记','删除','追溯','回顾','查看','告诉','已经','曾经','过去','之前','原话','先前','原来','当时','memory','deleted','forgotten','withdrawn'].includes(term))).map(item=>item.id)) : undefined
@@ -343,7 +372,7 @@ export class MemoryService {
     const statements = this.store.memory.effective(scope.userId, scope.goalId).map(statement)
     const rows = [...statements, ...this.derived(scope)].sort((a, b) => a.id.localeCompare(b.id, 'en'))
     const page = rows.filter(item => cursor === undefined || item.id > cursor).slice(0, limit + 1)
-    return { items: this.recalled(scope, page.slice(0, limit), ticketId), next_cursor: page.length > limit ? page[limit - 1]!.id : null }
+    return { items: this.recalled(scope, page.slice(0, limit), ticketId,'supplement'), next_cursor: page.length > limit ? page[limit - 1]!.id : null }
   }
   /** Returns a projection only after the existing private read rechecks the bound scope and source. */
   sourceObservation(scope: SourceReadScope, requestId: string): DerivedMemory | undefined {
@@ -359,14 +388,21 @@ export class MemoryService {
     this.store.memory.releaseTicket(ticketId)
     for (const [id,read] of this.reads) if (read.ticketId===ticketId) this.reads.delete(id)
   }
-  private recalled<T extends MemoryEntry | GovernedMemory>(scope:Scope,items:T[],ticketId?:string):Presented<T>[] {
+  private recalled<T extends MemoryEntry | GovernedMemory>(scope:Scope,items:T[],ticketId?:string,mode:'context'|'supplement'='context'):Presented<T>[] {
     const presented=this.present(scope,items,ticketId)
     if (ticketId) {
       const statements=presented.flatMap(row=>{
         const evidence=row.evidence_id && this.reads.get(row.evidence_id)?.evidence
         return evidence && evidence.kind==='statement' ? [evidence] : []
       })
-      this.store.memory.recordTicketRead(ticketId,scope.userId,scope.goalId,this.store.workspace(scope.userId).version,statements)
+      const version=this.store.workspace(scope.userId).version
+      const prior=mode==='supplement'?this.store.memory.ticketRead(ticketId,scope.userId,scope.goalId):undefined
+      // A narrow lookup or the next catalogue page cannot vouch for the rest of the decision context.
+      // Reopening the normal context deliberately starts a fresh decision using today's evidence.
+      if (!prior || prior.version===version) {
+        const evidence=prior ? [...new Map([...prior.statements,...statements].map(row=>[row.id,row])).values()] : statements
+        this.store.memory.recordTicketRead(ticketId,scope.userId,scope.goalId,version,evidence)
+      }
     }
     return presented
   }
@@ -434,15 +470,28 @@ export class MemoryService {
     return { withdrawnIds: this.store.memory.forget(scope.userId, memoryId) }
   }
   /** Host context builder: current facts and labelled history stay distinct; unrelated old conversation remains readable. */
-  context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope:Scope,messages:T[],focus?:{query:string;taskId?:string}): {
+  context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope:Scope,messages:T[],focus?:{query:string;taskId?:string;hints?:DecisionHints}): {
     messages:T[]; memories:Presented<GovernedMemory>[]; history:HistoricalMemory[]; derived:DerivedMemory[]
+    recall?:{remaining:number;remaining_constraints:number;next_topics?:string[];degraded:boolean}
   } {
-    const eligible=this.store.memory.effective(scope.userId,scope.goalId)
+    if (this.closed) throw new Error('memory service closed')
+    const view=this.store.memory.recallView(scope.userId,scope.goalId)
     const terms=focus ? memoryTerms(focus.query) : undefined
-    const selected=terms ? relevantStatements(eligible,terms).slice(0,8) : eligible
+    const hint=focus?.hints
+    const usable=hint && hint.userId===scope.userId && hint.goalId===scope.goalId && hint.query===focus.query
+      && hint.workspace===this.store.workspace(scope.userId).version && !this.store.memory.projectionPending(scope.userId)
+    const historical=this.store.memory.history(scope.userId,scope.goalId,Date.now())
+    const ranked=terms ? this.current(view,[...this.semantic(view,terms,usable?hint.ids:[]),...relevantStatements(view.eligible,terms)]) : undefined
+    const degraded=!!hint && (!usable || hint.degraded)
+    if (degraded && ranked?.length===0 && scope.goalId) ranked.push(...view.active.filter(row=>row.goalId===scope.goalId)
+      .sort((a,b)=>b.sourceSeq-a.sourceSeq))
+    const window=ranked ? decisionWindow(ranked,view.active,historical,scope.goalId,8) : undefined
+    const selected=window?.items??view.active
     const derived=this.derived(scope)
     return { messages:messages.filter(message=>message.userId===scope.userId && this.store.memory.contextAllowed(scope.userId,message.id,message.text,scope.goalId)),
-      memories:this.recalled(scope,selected,scope.ticketId), history:this.history(scope,terms,selected).slice(0,20),
+      memories:this.recalled(scope,selected,scope.ticketId), history:this.history(scope,terms,selected,historical).slice(0,20),
+      ...(window&&(window.remaining||degraded)?{recall:{remaining:window.remaining,remaining_constraints:window.remainingConstraints,
+        ...(window.nextTopics.length?{next_topics:window.nextTopics}:{}),degraded}}:{}),
       derived:(terms ? relevantObservations(derived,terms,focus?.taskId) : derived).slice(0,8) }
   }
   async close(): Promise<void> {
