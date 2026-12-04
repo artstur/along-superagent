@@ -12,7 +12,7 @@ import type { AlongStore } from './store.ts'
 
 const id=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/)
 export const FEEDBACK_ALTERNATIVE=z.object({
-  task_id:id,occurrence_id:id,revision:z.number().int().positive(),input_version:z.number().int().nonnegative(),
+  task_id:id,occurrence_id:id,revision:z.number().int().positive(),input_version:z.number().int().nonnegative().describe('Use input_version from the current along_task_list or along_goal_read.goal; this is separate from the occurrence revision.'),
   title:z.string().trim().min(2).max(60),detail:z.string().trim().min(2).max(600),
 }).strict()
 type Advice=z.infer<typeof FEEDBACK_ALTERNATIVE>
@@ -107,9 +107,14 @@ export class FeedbackAlternatives {
   }
   offer(user:string,goal:string,event:string,input:Advice,memory?:UsedMemoryEvidence[]) {
     const now=new Date().toISOString()
+    if (this.store.getTask(user,input.task_id)?.goalId!==goal || this.store.getGoal(user,goal)?.status!=='active')
+      return {status:'quiet' as const,suggestion_pending:false}
+    const versionNow=this.store.inputVersion(goal)
+    if (input.input_version!==versionNow) return {status:'stale' as const,reason:'input_version_changed',suggestion_pending:false,
+      current_input_version:versionNow,guidance:'No suggestion was saved. Read along_task_list or along_goal_read again, reconsider the note, and retry with the observed input version if a substitute still fits.'}
     const target:FeedbackProposal={...input,kind:'feedback_alternative',source:event,...(memory?.length?{memory}:{})}
     const valid=this.current(user,goal,target,now)
-    if (!valid || normalize(input.title)===normalize(valid.item.arrangement.title)) return {status:'quiet' as const}
+    if (!valid || normalize(input.title)===normalize(valid.item.arrangement.title)) return {status:'quiet' as const,suggestion_pending:false}
     if (now<valid.item.arrangement.prepare_at) target.preview={title:'调整本次活动',detail:'原安排：'+valid.item.arrangement.title,
       scheduledAt:valid.item.arrangement.scheduled_at,timezone:valid.item.timezone}
     const key='sug_'+hash([user,goal,input.occurrence_id,'feedback_alternative'])
@@ -117,14 +122,14 @@ export class FeedbackAlternatives {
     const previous=this.db.prepare('SELECT * FROM task_suggestion WHERE id=? ORDER BY version DESC LIMIT 1').get(key)
     // A differently phrased explanation alone does not reopen a fallback the person already declined.
     if (previous?.state==='ignored' && !/(?:再|重新|另外|现在).{0,12}(?:推荐|建议|换个|给我.{0,3}(?:备选|方案))|another (?:option|suggestion)|suggest again/iu.test(valid.message.text))
-      return {status:'unchanged' as const}
+      return {status:'unchanged' as const,suggestion_pending:false}
     if (previous?.material===material && ['ignored','accepted','pending'].includes(String(previous.state)))
-      return {status:'unchanged' as const}
+      return {status:'unchanged' as const,suggestion_pending:previous.state==='pending'}
     const version=Number(previous?.version??0)+1
     const options=[{id:'alternative',title:input.title,reason:input.detail,conditions:['仅调整本次活动，保留原定时间']}]
     this.db.prepare(`INSERT INTO task_suggestion(id,version,user_id,goal_id,task_id,source_event,material,proposal,options,expires_at,state)
       VALUES(?,?,?,?,?,?,?,?,?,?,'pending')`).run(key,version,user,goal,input.task_id,event,material,JSON.stringify(target),JSON.stringify(options),valid.end)
     this.store.appendSync({userId:user,goalId:goal,taskId:input.task_id,kind:'task_updated',payload:{suggestion_id:key,suggestion_version:version}})
-    return {status:'suggested' as const,id:key,version}
+    return {status:'suggested' as const,id:key,version,suggestion_pending:true}
   }
 }
