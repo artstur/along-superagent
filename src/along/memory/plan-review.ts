@@ -14,15 +14,17 @@ import {scheduleNumber} from '../reminder-plan.ts'
 import {memoryTerms} from './recall.ts'
 import type {GovernedMemory, UsedMemoryEvidence} from './model.ts'
 
-// The per-volume file selects one bundle hash even when consecutive Docker releases use the
-// same Compose environment. A rollback bundle with a different hash automatically enters standby.
-export function standbyMemoryReview(dbPath:string):boolean {
+// Only the known rollback bundle stays in standby after activation. New ordinary releases
+// can keep serving memory reviews without an operator rewriting the shared volume marker.
+export function standbyMemoryReview(dbPath:string,bundlePath?:string):boolean {
   if(process.env.ALONG_MEMORY_REVIEW_STANDBY==='1')return true
   const marker=join(dirname(dbPath),'memory-review-active-bundle')
   if(!existsSync(marker))return false
   try{
-    const sha=readFileSync(marker,'utf8').trim()
-    return !/^[a-f0-9]{64}$/.test(sha)||sha!==createHash('sha256').update(readFileSync(fileURLToPath(import.meta.resolve('dsh-superagent')))).digest('hex')
+    const fallback=/^fallback ([a-f0-9]{64})$/.exec(readFileSync(marker,'utf8').trim())
+    if(!fallback)return true
+    const running=createHash('sha256').update(readFileSync(bundlePath??fileURLToPath(import.meta.resolve('dsh-superagent')))).digest('hex')
+    return running===fallback[1]
   }catch{return true}
 }
 
