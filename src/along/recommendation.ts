@@ -42,6 +42,17 @@ const routeMeasure=(fact:{label:string;value:string},origins:ResearchEvidence[])
 const recentPublication=(source:ResearchEvidence,now:number)=>source.publicationBasis==='page'&&!!source.publishedAt&&Date.parse(source.publishedAt)>=now-36*3600_000&&Date.parse(source.publishedAt)<=now+300_000
 const plainRouteTitle=(title:string)=>title.replace(/[（(【\[][^）)】\]]*(?:推荐|首选|备选|不建议|安全|优先)[^）)】\]]*[）)】\]]/g,'').replace(/^(?:推荐|首选|优先|安全路线)[:：]?\s*/,'').trim()||'待核实路线'
 const needsProjection=(kind:Recommendation['kind'],options:Recommendation['options'])=>kind==='hiking'&&(!options.length||options.some(option=>option.status!=='recommended'))
+/** A research receipt stays intact. Only show options still actionable for at least one proposed slot. */
+export function actionableRecommendation(value:Recommendation,declinedBySlot:string[][]):Recommendation {
+ if (!declinedBySlot.length) return value
+ const options=value.options.filter(option=>!declinedBySlot.every(ids=>ids.includes(option.id)))
+ if (options.length===value.options.length) return value
+ const ready=options.filter(option=>option.status==='recommended')
+ const status=ready.length?'ready':options.some(option=>option.status==='conditional')?'partial':'unavailable'
+ const summary=ready.length?'本次仍可考虑'+ready.map(option=>option.title).join('、')+'。':'本次没有新的可执行建议。'
+ return {...value,options,status,title:'本次可行选项',summary,
+   nextStep:ready.length?'可查看以下候选的依据和适用条件。':'保留当前安排。'}
+}
 /** Older clients receive the same conservative conclusion as the structured card. */
 export function recommendationText(value:Recommendation|undefined,proposed:string):string {
  if(!value||!needsProjection(value.kind,value.options))return proposed

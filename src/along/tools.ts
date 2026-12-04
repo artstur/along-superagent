@@ -9,6 +9,8 @@
  */
 import { healthInterpretation } from './health-context.ts'
 import { weeklyCompletionNotice } from './completion.ts'
+import type { ManualOccurrence } from './task-occurrence.ts'
+import { FEEDBACK_ALTERNATIVE } from './feedback-alternative.ts'
 import { SCHEDULE_ADVICE } from './schedule-coordination.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { recommendation, RECOMMENDATION_INPUT, hikingIntent, recommendationText, recommendationNotice } from './recommendation.ts'
@@ -71,10 +73,13 @@ export interface AlongToolsHost {
 /** The D5 seven health summary types; unknown types are stored with `adapter='pending'` by the receiver. */
 const HEALTH_TYPES = ['steps', 'workout', 'active_energy', 'weight', 'resting_heart_rate', 'wrist_temperature', 'sleep'] as const
 
+const occurrenceView=(item:ManualOccurrence)=>({...item,...(item.result==='unconfirmed'||item.result==='missed'
+  ?{activity_performed:'unknown' as const}: {})})
+
 const taskView = (task: TaskRow) => ({ task_id: task.id, status: task.status, revision: task.currentRevision,
   content: task.content, scheduled_at: task.scheduledAt, reminder_plan:task.reminderPlan, goal_id: task.goalId,
-  ...(task.occurrence?{occurrence:task.occurrence}:{}),
-  ...(task.additionalOccurrences?.length?{additional_occurrences:task.additionalOccurrences}:{}),
+  ...(task.occurrence?{occurrence:occurrenceView(task.occurrence)}:{}),
+  ...(task.additionalOccurrences?.length?{additional_occurrences:task.additionalOccurrences.map(occurrenceView)}:{}),
   ...(task.trigger?{trigger:task.trigger}:{}) })
 
 const revisionView = (revision: GoalRevisionRow) => ({ revision: revision.revision, title: revision.title,
@@ -268,6 +273,15 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         return {goals:[{goal_id:goal.id,status:goal.status}],...store.coordination.read(userId,goalId),
           named_sources:store.links.namedSources(store,userId,goalId,triggerEventId),next_cursor:null}
       }}),
+    alongTool({name:'along_feedback_alternative',description:'Offer a feasible substitute for ONE pending human activity at its original time after the current direct user input or task feedback explicitly reports that this occasion is infeasible. Read its occurrence and constraints. The user decides. Read input_version from the goal or task list. A stale result saved no proposal; reread the bound context and retry only if still appropriate. Only suggestion_pending:true confirms an offered choice. Stay quiet when a cause is unresolved without a feasible alternative, they declined or completed, said to leave it, or simply did not respond. Never infer a lasting preference.',
+      schema:FEEDBACK_ALTERNATIVE.extend({memory_evidence:MEMORY_EVIDENCE}).strict(),execute:async args=>store.atomic(()=>{
+        const bound=scope()
+        if (!bound.allowedGoalId || !bound.triggerEventId) return {status:'quiet'}
+        const {memory_evidence,...input}=args
+        const evidence=memory_evidence && verifyMemory(bound,memory_evidence)
+        if (needsMemoryRefresh(bound) || (memory_evidence && !evidence)) return {status:'invalid',reason:'memory_evidence_unavailable'}
+        return store.feedbackAlternatives.offer(bound.userId,bound.allowedGoalId,bound.triggerEventId,input,evidence)
+      })}),
     alongTool({name:'along_schedule_suggest',description:'Offer one actionable time adjustment to the current goal’s pending activity after reading its occurrence and current busy times. Use only supported opening times and actual constraints. The user can accept or ignore. No new reminder, direct chat or automatic reschedule.',
       schema:SCHEDULE_ADVICE.extend({memory_evidence:MEMORY_EVIDENCE}).strict(),execute:async args=>store.atomic(()=>{
         const bound=scope()
@@ -379,13 +393,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
       description: 'List the user\'s tasks with their stable ids, statuses and revisions — scoped to the bound goal when one is bound; use their task_id and revision for task.update and task.cancel in along_changes_commit.',
       schema: z.object({
         status: z.enum(['open', 'done', 'cancelled']).optional(),
-        history:z.boolean().optional().describe('Read settled or unconfirmed occurrences, including their actionEventId for a chat correction.'),
+        history:z.boolean().optional().describe('Read settled or unconfirmed occurrences. For unconfirmed or missed, actual human performance is unknown (activity_performed: unknown). Never say the person did or did not do it. ActionEventId anchors a chat correction.'),
         cursor:z.string().optional(),
       }).strict(),
       execute: async args => {
         const bound = scope()
         const page = store.listTasks(bound.userId, { goalId: bound.allowedGoalId, status: args.status,history:args.history }, { limit: 100,cursor:args.cursor })
-        return { tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
+        return { ...(bound.allowedGoalId?{input_version:store.inputVersion(bound.allowedGoalId)}:{}),tasks: page.items.map(taskView),...(page.nextCursor?{next_cursor:page.nextCursor}:{}) }
       },
     }),
     alongTool({

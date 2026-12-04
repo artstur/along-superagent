@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import type { FeedbackAlternatives, FeedbackProposal } from './feedback-alternative.ts'
+import { civilDayBounds } from './task-schedule.ts'
 import { ARRANGEMENT } from './task-occurrence.ts'
 import { shiftedActivity, type ScheduleCoordination, type ScheduleProposal } from './schedule-coordination.ts'
 import type { AlongStore } from './store.ts'
@@ -37,7 +39,7 @@ export function routeInstruction(text:string,quote:string) {
 }
 /** Version verified options and commit a scoped user decision with its occurrence effect. */
 export class SuggestionStore {
-  constructor(private readonly db:DatabaseSync,private readonly coordination:ScheduleCoordination) {}
+  constructor(private readonly db:DatabaseSync,private readonly coordination:ScheduleCoordination,private readonly feedback:FeedbackAlternatives) {}
   grant(task:string,scope:string,event:string,quote:string,delegated:boolean) {
     this.db.prepare(`INSERT INTO task_route_mandate VALUES(?,?,?,?,?) ON CONFLICT(task_id,scope) DO UPDATE SET
       event_id=excluded.event_id,quote=excluded.quote,delegated=excluded.delegated`).run(task,scope,event,quote,Number(delegated))
@@ -59,17 +61,34 @@ export class SuggestionStore {
       slot=[sourceTask,target.action_key]
     }
     const key='sug_'+digest([user,goal,...slot])
-    const options=result.options.filter(o=>o.status==='recommended' && o.sourceIds.length>0 && o.sourceIds.every(ref=>
+    const verified=result.options.filter(o=>o.status==='recommended' && o.sourceIds.length>0 && o.sourceIds.every(ref=>
       result.sources.some(s=>s.id===ref && Date.parse(s.expiresAt)>Date.parse(now))))
+    // Research ids change between model calls. A declined option is scoped to this occurrence or local action day.
+    const day=(p:Proposal)=>p.kind==='create'?civilDayBounds(p.arrangement.scheduled_at,p.timezone)[0]:p.occurrence_id
+    const label=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu,'')
+    const declined=new Set<string>()
+    const decisions=this.db.prepare("SELECT proposal,options FROM task_suggestion WHERE id=? AND state='ignored' AND corrected_by IS NULL").all(key)
+    for (const row of decisions) {
+      if (day(JSON.parse(String(row.proposal)))!==day(target)) continue
+      for (const option of JSON.parse(String(row.options)) as Option[]) declined.add(label(option.title))
+    }
+    const options=verified.filter(option=>!declined.has(label(option.title)))
+    const declinedIds=verified.filter(option=>declined.has(label(option.title))).map(option=>option.id)
+    if (verified.length && !options.length) {
+      const retired=this.db.prepare(`UPDATE task_suggestion SET state='unavailable' WHERE id=? AND state='pending'
+        AND version=(SELECT MAX(version) FROM task_suggestion WHERE id=?)`).run(key,key)
+      if (retired.changes) store.appendSync({userId:user,goalId:goal,taskId:sourceTask,kind:'task_updated',payload:{suggestion_id:key}})
+      return declinedIds
+    }
     const choices=options.map(({id,title,reason,conditions})=>({id,title,reason,conditions}))
     const window=target.kind==='create'?target.arrangement:undefined
     const material=digest([slot,scheduledAt,result.timeWindow,result.constraints,
       window && [target.kind==='create' && target.timezone,window.prepare_at,window.scheduled_at,window.action_at,window.action_until,window.confirm_until],options.map(o=>
       [o.id,o.title,o.conditions,o.facts.map(f=>[f.label,f.value]),o.checks.map(c=>[c.kind,c.status])]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])))])
     const previous=this.db.prepare('SELECT * FROM task_suggestion WHERE id=? ORDER BY version DESC LIMIT 1').get(key)
-    if(previous?.source_event===event) return
+    if(previous?.source_event===event) return declinedIds
     const same=previous?.material===material
-    if (same && previous.state!=='pending') return
+    if (same && previous.state!=='pending') return declinedIds
     const reuse=same && String(previous.expires_at)>now && (target.kind==='create' || previous.proposal===JSON.stringify(target))
     const version=Number(previous?.version??0)+(reuse?0:1)
     if(reuse) {
@@ -89,6 +108,7 @@ export class SuggestionStore {
       if ((!item.arrangement.route || owned?.revision===item.revision) && result.validUntil>now)
         this.decide(store,user,goal,sourceTask,key,version,'accepted',preferred.id,event,now,true)
     }
+    return declinedIds
   }
   visible(user:string,goal:string,now:string) {
     return this.db.prepare(`SELECT s.* FROM task_suggestion s JOIN user_task t ON t.id=s.task_id
@@ -98,13 +118,14 @@ export class SuggestionStore {
         SELECT 1 FROM task_occurrence o JOIN user_task a ON a.id=o.task_id WHERE a.user_id=s.user_id AND a.goal_id=s.goal_id AND a.status='open'
         AND o.id=json_extract(s.proposal,'$.occurrence_id') AND o.revision=json_extract(s.proposal,'$.revision') AND o.result='pending'))`)
       .all(user,goal,now).filter(row=>{
-        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
+        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal|FeedbackProposal
+        if (target.kind==='feedback_alternative') return Boolean(this.feedback.current(user,goal,target,now))
         return target.kind!=='reschedule'||Boolean(this.coordination.current(user,goal,target,now))
       }).map(row=>{
-        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
+        const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal|FeedbackProposal
         return {id:String(row.id),version:Number(row.version),sourceTaskId:String(row.task_id),expiresAt:String(row.expires_at),
           ...(target.kind==='reschedule'?{kind:'reschedule' as const}:{}),
-          ...(target.kind!=='create'?{occurrenceId:target.occurrence_id}:{title:target.arrangement.title,detail:target.arrangement.detail,scheduledAt:target.arrangement.scheduled_at,timezone:target.timezone}),options:JSON.parse(String(row.options)) as Option[]}
+          ...(target.kind==='feedback_alternative' && target.preview ? target.preview : target.kind!=='create'?{occurrenceId:target.occurrence_id}:{title:target.arrangement.title,detail:target.arrangement.detail,scheduledAt:target.arrangement.scheduled_at,timezone:target.timezone}),options:JSON.parse(String(row.options)) as Option[]}
       })
   }
   decide(store:AlongStore,user:string,goal:string,sourceTask:string,key:string,version:number,decision:'accepted'|'ignored',
@@ -114,11 +135,20 @@ export class SuggestionStore {
     if(!row || row.version!==version || store.getGoal(user,goal)?.status!=='active' || store.getTask(user,sourceTask)?.status==='cancelled') return 'suggestion_changed'
     if(row.state===decision && (row.option_id??undefined)===optionId) return 'duplicate'
     if(row.state!=='pending' || Date.parse(String(row.expires_at))<=Date.parse(now)) return 'suggestion_expired_or_replaced'
-    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
+    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal|FeedbackProposal
     const option=(JSON.parse(String(row.options)) as Option[]).find(o=>o.id===optionId)
     if(decision==='accepted' && !option) return 'invalid_suggestion_option'
     let taskId:string|undefined,occurrenceId:string|undefined,effect:Record<string,unknown>|undefined
-    if (target.kind==='reschedule') {
+    if (target.kind==='feedback_alternative') {
+      const item=this.feedback.current(user,goal,target,now)?.item
+      if (!item) return 'suggestion_target_changed'
+      if (decision==='accepted') {
+        const {route,...clock}=item.arrangement
+        store.occurrences.reschedule(item,{...clock,title:target.title,detail:target.detail},item.timezone)
+        taskId=item.taskId;occurrenceId=item.id
+        effect={taskId,occurrenceId,revision:item.revision+1,priorArrangement:item.arrangement}
+      }
+    } else if (target.kind==='reschedule') {
       const item=this.coordination.current(user,goal,target,now)?.item
       if (!item) return 'suggestion_target_changed'
       if (decision==='accepted') {
@@ -159,7 +189,7 @@ export class SuggestionStore {
   correct(store:AlongStore,user:string,goal:string,key:string,version:number,original:string,event:string,now:string) {
     const row=this.db.prepare('SELECT s.*, (SELECT MAX(n.version) FROM task_suggestion n WHERE n.id=s.id) AS latest FROM task_suggestion s WHERE user_id=? AND goal_id=? AND id=? AND version=?').get(user,goal,key,version)
     if (!row || row.corrected_by || row.decision_event!==original || row.state==='ignored' && (row.latest!==version || String(row.expires_at)<=now) || !['accepted','ignored'].includes(String(row.state))) return false
-    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal
+    const target=JSON.parse(String(row.proposal)) as Proposal|ScheduleProposal|FeedbackProposal
     const effect=row.effect && JSON.parse(String(row.effect))
     let restorable=true
     if (effect) {
@@ -169,7 +199,7 @@ export class SuggestionStore {
         (!effect.created || task.currentRevision===effect.taskRevision)
       if (restorable && item) {
         if (effect.created) store.appendTaskRevision({userId:user,taskId:task.id,status:'cancelled',originEventId:event})
-        else if (target.kind==='reschedule') {
+        else if (target.kind==='reschedule'||target.kind==='feedback_alternative') {
           store.occurrences.reschedule(item,ARRANGEMENT.parse(effect.priorArrangement),item.timezone)
           if (effect.priorArrangement.walking_evidence) store.reconcileWalking(user,{taskId:task.id})
           target.revision=item.revision+1

@@ -263,3 +263,52 @@ it('supplies cross-task feedback to the actual Worker and journals its cited cha
       .toMatchObject({ memory_evidence: [{ id: evidence.id, sourceIds: ['repeat_note', 'old_note'] }] })
   } finally { await host.stop() }
 }, 25_000)
+
+it('admits an authenticated activity note into a restricted Worker, records the original period decision and stays quiet on retries', async()=>{
+  const sources={along:{enabled:true,config:{}},github:{enabled:false,config:{}}}
+  const h=await startRuntime(s=>s.saveSettings({...s.settings(),sources,eval:{...s.settings().eval,mode:'auto'}}))
+  try {
+    h.runtime.sources.register(alongKind)
+    const settings=h.runtime.store.settings()
+    h.runtime.store.saveSettings({...settings,sources,eval:{...settings.eval,mode:'auto'},
+      policy:{...settings.policy,sources:{along:{allowed:[{id:userId}],admission:{}}}}})
+    const along=h.runtime.along!,db=along.service.alongStore
+    db.assertUser(userId,deviceId)
+    const goalId=db.insertGoal({userId,domain:'custom'}).id
+    db.appendGoalRevision({userId,goalId,title:'当日活动',status:'active'});db.ensureInputVersion(userId,goalId)
+    const taskId=task(db,{userId,goalId},'近期散步')
+    db.triggers.put(db.assertTaskOwner(userId,taskId),{actor:'user',kind:'waiting',capability:'reminder',resume:'user_input',reason:'等待本人完成'},db.inputVersion(goalId))
+    const at=(offset:number)=>new Date(Date.now()+offset).toISOString()
+    db.occurrences.planOnce(userId,taskId,{title:'邻里公园散步',detail:'按体力活动',prepare_at:at(-30000),action_at:at(3600000),
+      scheduled_at:at(3600000),action_until:at(7200000)},zone)
+    const occurrence=db.getTask(userId,taskId)!.occurrence!
+    const cursor=db.syncPage(userId,0,100).items.at(-1)?.seq??0
+    const first=feedbackEvent('current_weather',taskId,'这次因下雨去不了公园')
+    const submit=(id:string)=>along.service.acceptEvent({...first,event_id:id},{userId,deviceId})
+    expect(submit('current_weather')).toMatchObject({status:'accepted'})
+    await h.runtime.pump();await h.runtime.idle()
+    const origin='along:'+userId+':current_weather'
+    const ticket=()=>h.runtime.store.tickets.open().find(t=>t.origin.triggerId===origin)
+    await vi.waitFor(()=>expect(ticket()?.mandate.basis.via).toBe('feedback_review'),{timeout:10000})
+    const worker='worker-'+ticket()!.id
+    await vi.waitFor(()=>expect(h.tools.has(worker)).toBe(true),{timeout:5000})
+    expect([...h.tools.get(worker)!.keys()].sort()).toEqual(['along_conversation_read','along_feedback_alternative','along_goal_read','along_memory_search','along_task_list','orchestrator_report'].sort())
+    const advice={task_id:taskId,occurrence_id:occurrence.id,revision:occurrence.revision,title:'在室内散步',detail:'在原定时段改走室内通道'}
+    const stale=await h.runTool(worker,'along_feedback_alternative',{...advice,input_version:db.inputVersion(goalId)+1})
+    expect(stale).toMatchObject({status:'stale',reason:'input_version_changed',suggestion_pending:false})
+    expect(db.goalDetail(userId,goalId).suggestions).toEqual([])
+    const snapshot=await h.runTool(worker,'along_task_list',{})
+    expect(snapshot).toMatchObject({input_version:db.inputVersion(goalId),tasks:[{occurrence:{id:occurrence.id,revision:occurrence.revision}}]})
+    const out=await h.runTool(worker,'along_feedback_alternative',{...advice,input_version:snapshot.input_version})
+    expect(out).toMatchObject({status:'suggested',suggestion_pending:true})
+    expect(await h.runTool(worker,'orchestrator_report',{state:'ready',summary:'本期备选已保存'})).toMatchObject({notification:'internal_only'})
+    expect(submit('current_weather')).toMatchObject({status:'duplicate'})
+    expect(submit('second_note')).toMatchObject({status:'accepted'})
+    expect(db.getDelivery('along:'+userId+':second_note')).toBeUndefined()
+    await h.runtime.pump();await h.runtime.idle()
+    const changes=db.syncPage(userId,cursor,100).items
+    expect(changes.filter(row=>row.kind==='message'||typeof row.payload==='object'&&row.payload&&'notification' in row.payload)).toEqual([])
+    expect(db.goalDetail(userId,goalId).suggestions).toHaveLength(1)
+    expect(db.getTask(userId,taskId)?.occurrence).toEqual(occurrence)
+  } finally {await h.stop()}
+},25000)

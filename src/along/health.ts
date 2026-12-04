@@ -2,7 +2,7 @@
 import type {MemoryService} from './memory/service.ts'
 import {MEMORY_REVIEW_FINISH} from './memory/plan-review.ts'
 import { reconcileSourceGoalReviews,sourceReviewCurrent,sourceReviewContext,finishSourceReview,sourceReviewHistoryAlreadyPlanned,SOURCE_REVIEW_FINISH } from './source-goal-review.ts'
-import { recommendation, RECOMMENDATION_INPUT, hikingIntent, recommendationText, recommendationNotice } from './recommendation.ts'
+import { recommendation, actionableRecommendation, RECOMMENDATION_INPUT, hikingIntent, recommendationText, recommendationNotice } from './recommendation.ts'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -187,6 +187,11 @@ export class HealthFollowup {
     return {
       ...base,
       gate: (t, thread, tickets) => {
+        if (t.source==='along' && t.meta.event_type==='along.message' && t.meta.kind==='task.feedback') {
+          const note=this.host.store.feedbackAlternatives.boundNote(t)
+          return note && this.allowed(note.user,settings) ? {admissible:true,strength:'explicit',
+            basis:{via:'feedback_review',source:'along',scope:t.meta,eventId:note.event,goalId:note.goal}} : {admissible:false,reason:'not_human'}
+        }
         if (t.meta.event_type!=='along.memory_review'&&t.meta.event_type!=='along.source_ready_review'&&t.meta.event_type!=='along.task_trigger_review'&&t.meta.event_type !== 'along.task_due' && (!['along.health_summary_updated','along.health_reassessment','along.health_daily_review'].includes(String(t.meta.event_type)) || t.meta.health_dispatch === undefined))
           return base.gate(t, thread, tickets)
         const d = this.bound(t),
@@ -200,6 +205,11 @@ export class HealthFollowup {
           : { admissible: false, reason: 'untrusted_health_followup' }
       },
       revalidate: (m) => {
+        if (m.basis.via==='feedback_review') {
+          const trigger=this.host.repo.triggers.get(`along:${m.actor.id}:${m.basis.eventId}`)
+          const note=trigger && this.host.store.feedbackAlternatives.boundNote(trigger)
+          return m.actor.source==='along' && !!note && note.goal===m.basis.goalId && this.allowed(note.user,settings)
+        }
         if (m.basis.via !== 'memory_review'&&m.basis.via !== 'source_review'&&m.basis.via !== 'task_trigger_review'&&m.basis.via !== 'health' && m.basis.via !== 'task_due') return base.revalidate(m)
         const d = this.host.store.health.get(m.basis.eventId)
         return (
@@ -323,8 +333,15 @@ export class HealthFollowup {
   }
   assess(candidate: Candidate): boolean {
     if (candidate.triggers.length !== 1) return false
-    const t = candidate.triggers[0]!,
-      d = this.bound(t)
+    const t = candidate.triggers[0]!
+    const note=this.host.store.feedbackAlternatives.boundNote(t)
+    if (note && this.allowed(note.user)) {
+      this.host.engine().decide(t.id,{evalId:candidate.evalId,kind:'accept',title:'本次任务反馈',name:'activity-feedback',
+        scope:'Read this task’s explicit note and pending occurrence. Offer a feasible substitute through along_feedback_alternative if useful. Otherwise report ready quietly.',
+        reason:'Authenticated task feedback about the current pending occurrence',note:t.text})
+      return true
+    }
+    const d=this.bound(t)
     if (!d || d.result || t.meta.event_type === 'along.health_summary_updated') return false
     this.host.engine().decide(t.id, {
       evalId: candidate.evalId,
@@ -574,7 +591,15 @@ export class HealthFollowup {
       && s.summarizerVersion === 'along-health-v1' && healthSummaryIsCurrent(s) && Date.parse(s.metricVersion) >= Date.parse(dueAt))
   }
   assertActive(ticketId: string): void {
+    const feedbackTicket=this.host.repo.tickets.get(ticketId)
+    if (feedbackTicket?.mandate.basis.via==='feedback_review') {
+      const trigger=this.host.repo.triggers.get(feedbackTicket.origin.triggerId)
+      if (feedbackTicket.ended || this.host.paused() || this.host.closing() || !this.allowed(feedbackTicket.mandate.actor.id) ||
+          !trigger || !this.host.store.feedbackAlternatives.boundNote(trigger)) throw Error('task feedback is no longer current')
+      return
+    }
     const d = this.forTicket(ticketId)
+    if(feedbackTicket?.mandate.basis.via==='memory_review'&&!d?.memoryReview)throw Error('memory_review_unavailable')
     if (!d) return
     const ticket = this.host.repo.tickets.get(ticketId)
     if (
@@ -754,17 +779,20 @@ export class HealthFollowup {
               const destination=store.getTask(d.userId,proposal.task_id)
               return destination?.goalId===d.goalId && hikingIntent(destination.content)
             })
-            const structured=args.recommendation?recommendation(store.research,{userId:d.userId,goalId:d.goalId,ticketId,
+            const researched=args.recommendation?recommendation(store.research,{userId:d.userId,goalId:d.goalId,ticketId,
               ...(hiking?{requiredKind:'hiking' as const}:{})},args.recommendation):undefined
+            let structured=researched
             if(args.proposals) {
               if (!structured || !d.due || args.outcome==='ask' || definition?.actor!=='agent' || definition.capability!=='research') throw Error('proposal_requires_verified_research')
-              for (const proposal of args.proposals) store.suggestions.publish(store,d.userId,d.goalId,d.due.taskId,'followup_'+d.eventId,structured,proposal)
+              const evidence=structured
+              const declined=args.proposals.map(proposal=>store.suggestions.publish(store,d.userId,d.goalId,d.due!.taskId,'followup_'+d.eventId,evidence,proposal))
+              structured=actionableRecommendation(evidence,declined)
             }
             if(args.text&&args.text.length>1200&&!structured&&!calculation&&!historyReport)throw new Error('long task result text requires actual verified research or calculation evidence; reminder text remains bounded')
             if(definition?.actor==='agent'&&definition.capability==='research'&&args.outcome!=='ask'&&!structured?.sources.length&&!historyReport)
               throw new Error('research execution requires actual verified sources; report failed or blocked, not completion')
             const resultText=calculation?calculationResultText(calculation.calculation,privateCalculation):historyReport?okxHistoryResultText(historyReport,args.text!):args.text
-            const completeResultText=resultText?recommendationText(structured,resultText):undefined
+            const completeResultText=resultText?recommendationText(structured,structured && structured!==researched?structured.summary:resultText):undefined
             if(completeResultText&&completeResultText.length>MAX_TASK_RESULT_TEXT)throw new Error('Complete verified task result exceeds 16000 characters; reduce qualitative explanation while preserving verified facts')
             const presentation=d.due&&resultText&&args.outcome!=='ask'
               ?structured?recommendationPresentation(structured):calculation||historyReport?textPresentation(resultText):args.presentation??textPresentation(resultText)
@@ -772,7 +800,7 @@ export class HealthFollowup {
             const priorSources=JSON.stringify(store.goalDataSources(d.userId,d.goalId))
             if (d.due && args.outcome!=='ask') {
               const at=new Date().toISOString()
-              if (structured) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,structured,at)
+              if (researched) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,researched,at)
               else if (historyReport||calculation) store.issues.recovered(store,d.userId,d.goalId,d.due.taskId,at)
             }
             store.health.finish(d, args)

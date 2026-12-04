@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
 import {DatabaseSync} from 'node:sqlite'
 import {migrateAlongSchema} from '../src/along/migrate.ts'
+import {executorTools,type ExecutorToolsHost} from '../src/app/tools/executor.ts'
 import {settingsPolicy} from '../src/policy.ts'
 import {AlongStore} from '../src/along/store.ts'
 import {Store} from '../src/app/store.ts'
@@ -49,6 +50,12 @@ it('admits one private registered Worker for the matching pending task, keeps qu
   await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)},{timeout:4000})
   const ticket=f.tickets()[0]!,session='worker-'+ticket.id
   await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true))
+  expect(executorTools({} as ExecutorToolsHost,ticket)).toEqual([])
+  await expect(f.h.runTool(session,'orchestrator_report',{state:'progress',summary:'内部复评',pr_number:7})).rejects.toThrow('cannot claim a PR')
+  const unavailable=vi.spyOn(f.h.runtime.along!.healthFollowup,'forTicket').mockReturnValue(undefined)
+  await expect(f.h.runTool(session,'along_goal_read',{})).rejects.toThrow('memory_review_unavailable')
+  await expect(f.h.runTool(session,'orchestrator_report',{state:'ready',summary:'内部复评'})).rejects.toThrow('memory_review_unavailable')
+  unavailable.mockRestore()
   const context=await f.h.runTool(session,'along_memory_review_context',{})
   expect(context).toMatchObject({goal_id:match.goalId,tasks:[{id:match.taskId}],current_statements:[{content:'本周出差期间只能晚上运动'}]})
   expect(JSON.stringify(context)).not.toContain(other.taskId)

@@ -406,6 +406,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
 | `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
 | `src/along/task-health-rule.ts` | Validate chat-backed health rules, select the evidence for each metric and evaluate the condition. |
+| `src/along/feedback-alternative.ts` | Bind one optional replacement to the current user report and human occurrence. Recheck evidence on publication and acceptance. |
 | `src/along/task-suggestion.ts` | Version verified options and commit a scoped user decision with its occurrence effect. |
 | `src/along/task-issue.ts` | Keep dispatch failure receipts and project them onto the bound decision. |
 | `src/along/goal-event-link.ts` | Reconcile source facts against the receiving goal’s explicitly authorized dependency. |
@@ -589,6 +590,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-memory-plan-review.spec.ts` | Registered Worker admission, constrained changes, silent keep, supersession and restart |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
 | `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
+| `tests/along-memory-continuity-live.spec.ts` | Opt-in multi-round real-model comparison of scoped, current facts, expiry, corrections and anonymous scheduling context |
+| `tests/along-memory-action-live.spec.ts` | Governed change propagation, actionable feedback and silent preservation through registered Workers |
 | `tests/along-memory-coordination-live.spec.ts` | Opt-in model replay of useful or silent schedule coordination using real registered tools |
 | `tests/along-cross-task-feedback.spec.ts` | Feedback aggregation, source validation, withdrawal and actual Worker change evidence across comparable task IDs |
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
