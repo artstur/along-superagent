@@ -786,3 +786,32 @@ it('keeps earlier decision evidence current across targeted follow-up searches t
   service.context(scope,[],{query:'散步'})
   expect(service.needsMemoryRefresh(scope,scope.ticketId)).toBe(false)
 })
+it('uses the local-week boundary at the scheduled occurrence and verifies the quoted evidence against that same task clock',()=>{
+  const boundary='2031-01-05T16:00:00.000Z',inside='2031-01-05T15:59:59.999Z'
+  vi.spyOn(Date,'now').mockReturnValue(Date.parse('2031-01-04T04:00:00Z'))
+  const scope={userId:USER,goalId:GOAL,ticketId:'week_context'}
+  const save=(quote:string,temporary=false)=>{
+    const source=message(quote)
+    return store.memory.save(USER,candidate(source.id,quote,{topic:'活动时段',category:temporary?'temporary':'preference',
+      ...(temporary?{expiresAt:boundary}:{}),backendIds:[]}),source.seq,[],'active')
+  }
+  const standing=save('平时在午休活动'),exception=save('这周出差，只能晚上活动。',true)
+  const task=store.insertTask({userId:USER,goalId:GOAL,content:'安排活动',scheduledAt:inside})
+  const read=(time:string)=>service.context(scope,[],{query:'活动',taskId:task.id,scheduledAt:time}).memories
+  const old=read(inside)[0]!
+  expect(old.id).toBe(exception.id)
+  expect(service.verifyEvidence(scope,scope.ticketId,[old.evidence_id!])).toMatchObject([{taskWindow:{taskId:task.id,scheduledAt:inside}}])
+  store.appendTaskRevision({userId:USER,taskId:task.id,scheduledAt:boundary})
+  expect(service.verifyEvidence(scope,scope.ticketId,[old.evidence_id!])).toBeUndefined()
+  const restored=read(boundary)[0]!
+  expect(restored.id).toBe(standing.id)
+  const used=service.verifyEvidence(scope,scope.ticketId,[restored.evidence_id!])!
+  expect(used).toMatchObject([{id:standing.id,taskWindow:{scheduledAt:boundary}}])
+  expect(isCurrentMemoryEvidence(store,scope,used,inside)).toBe(false)
+  expect(isCurrentMemoryEvidence(store,scope,used,'2031-01-06T04:00:00Z')).toBe(true)
+  expect(service.context(scope,[],{query:'活动'}).memories[0]?.id).toBe(exception.id)
+  expect(service.context(scope,[],{query:'活动',scheduledAt:boundary}).memories[0]).not.toHaveProperty('evidence_id')
+  service.forget(scope,standing.id)
+  expect(read(boundary)).toEqual([])
+  expect(service.verifyEvidence(scope,scope.ticketId,[restored.evidence_id!])).toBeUndefined()
+})
