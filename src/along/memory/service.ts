@@ -18,6 +18,7 @@ const statement = (item: GovernedMemory) => ({
   content: item.content, category: item.category, expiresAt: item.expiresAt, revision: item.revision, sourceIds: item.sourceMessageIds,
 })
 type MemoryEntry = ReturnType<typeof statement> | DerivedMemory
+type TaskWindow = NonNullable<UsedMemoryEvidence['taskWindow']>
 const asEntry=(item:MemoryEntry|GovernedMemory):MemoryEntry => 'kind' in item ? item : statement(item)
 type MemoryRead = { ticketId: string; scope: Scope; workspaceVersion: number; evidence: UsedMemoryEvidence; source?: SourceReadScope }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -44,12 +45,35 @@ function evidenceMatches(item:MemoryEntry|undefined, evidence:UsedMemoryEvidence
     && JSON.stringify(item.sourceIds)===JSON.stringify(evidence.sourceIds)
 }
 
+/** Future applicability is valid only while this owned task still holds the host-read clock. */
+function taskWindowTime(store:AlongStore,scope:Scope,window:TaskWindow) {
+  if(!scope.goalId)return
+  const task=store.getTask(scope.userId,window.taskId)
+  if(task?.goalId!==scope.goalId || task.status!=='open'||!task.scheduledAt||Date.parse(task.scheduledAt)!==Date.parse(window.scheduledAt))return
+  return Math.max(Date.now(),Date.parse(window.scheduledAt))
+}
+function windowEvidence(store:AlongStore,scope:Scope,window:TaskWindow,proposedAt?:string) {
+  const original=taskWindowTime(store,scope,window)
+  const at=original===undefined || !proposedAt ? original : Math.max(Date.now(),Date.parse(proposedAt))
+  if(at===undefined || !Number.isFinite(at))return new Map<string,ReturnType<typeof statement>>()
+  return new Map(store.memory.effective(scope.userId,scope.goalId,at).map(row=>[row.id,statement(row)]))
+}
+
 /** A later suggestion acceptance can only reuse evidence that SQLite can independently reconstruct. */
-export function isCurrentMemoryEvidence(store:AlongStore,scope:Scope,used:UsedMemoryEvidence[]):boolean {
+export function isCurrentMemoryEvidence(store:AlongStore,scope:Scope,used:UsedMemoryEvidence[],proposedAt?:string):boolean {
   const statements=store.memory.effective(scope.userId,scope.goalId).map(statement)
   const derived=scope.goalId && used.some(item=>item.kind!=='statement') ? derivedMemories(store,scope.userId,scope.goalId,Date.now()) : []
   const current=new Map<string,MemoryEntry>([...statements,...derived].map(row=>[row.id,row]))
-  return used.every(item=>evidenceMatches(current.get(item.id),item))
+  const windows=new Map<string,ReturnType<typeof windowEvidence>>()
+  const at=(item:UsedMemoryEvidence,window:TaskWindow,time?:string)=>{
+    const key=JSON.stringify([window,time])
+    if(!windows.has(key))windows.set(key,windowEvidence(store,scope,window,time))
+    return evidenceMatches(windows.get(key)!.get(item.id),item)
+  }
+  return used.every(item=>{
+    if(!item.taskWindow)return evidenceMatches(current.get(item.id),item)
+    return at(item,item.taskWindow) && (!proposedAt || at(item,item.taskWindow,proposedAt))
+  })
 }
 
 /** Governs SDK proposals and serves only current, owned, applicable SQLite memories to planning callers. */
@@ -385,8 +409,8 @@ export class MemoryService {
     this.store.memory.releaseTicket(ticketId)
     for (const [id,read] of this.reads) if (read.ticketId===ticketId) this.reads.delete(id)
   }
-  private recalled<T extends MemoryEntry | GovernedMemory>(scope:Scope,items:T[],ticketId?:string,mode:'context'|'supplement'='context'):Presented<T>[] {
-    const presented=this.present(scope,items,ticketId)
+  private recalled<T extends MemoryEntry | GovernedMemory>(scope:Scope,items:T[],ticketId?:string,mode:'context'|'supplement'='context',window?:TaskWindow):Presented<T>[] {
+    const presented=this.present(scope,items,ticketId,undefined,window)
     if (ticketId) {
       const statements=presented.flatMap(row=>{
         const evidence=row.evidence_id && this.reads.get(row.evidence_id)?.evidence
@@ -397,20 +421,20 @@ export class MemoryService {
       // A narrow lookup or the next catalogue page cannot vouch for the rest of the decision context.
       // Reopening the normal context deliberately starts a fresh decision using today's evidence.
       if (!prior || prior.version===version) {
-        const evidence=prior ? [...new Map([...prior.statements,...statements].map(row=>[row.id,row])).values()] : statements
+        const evidence=prior ? [...new Map([...prior.statements,...statements].map(row=>[JSON.stringify([row.id,row.taskWindow]),row])).values()] : statements
         this.store.memory.recordTicketRead(ticketId,scope.userId,scope.goalId,version,evidence)
       }
     }
     return presented
   }
-  present<T extends MemoryEntry | GovernedMemory>(scope: Scope, items: T[], ticketId?: string, source?: SourceReadScope): (T & { evidence_id?: string })[] {
+  present<T extends MemoryEntry | GovernedMemory>(scope: Scope, items: T[], ticketId?: string, source?: SourceReadScope, taskWindow?:TaskWindow): (T & { evidence_id?: string })[] {
     if (!ticketId || !items.length) return items
     const workspaceVersion = this.store.workspace(scope.userId).version
     return items.map(item => {
       if (item.status !== 'active') return item
       const current=asEntry(item)
-      const evidence = { id: current.id, kind: current.kind, sourceIds: current.sourceIds, fingerprint: fingerprint(current) }
-      const evidenceId = 'me_' + digest([ticketId, scope.userId, scope.goalId, workspaceVersion, item.id, evidence.fingerprint]).slice(0, 40)
+      const evidence = { id: current.id, kind: current.kind, sourceIds: current.sourceIds, fingerprint: fingerprint(current),...(taskWindow?{taskWindow}:{}) }
+      const evidenceId = 'me_' + digest([ticketId, scope.userId, scope.goalId, workspaceVersion, item.id, evidence.fingerprint,...(taskWindow?[taskWindow]:[])]).slice(0, 40)
       this.reads.delete(evidenceId)
       this.reads.set(evidenceId, { ticketId, scope, workspaceVersion, evidence, source })
       if (this.reads.size > 2048) this.reads.delete(this.reads.keys().next().value!)
@@ -426,7 +450,8 @@ export class MemoryService {
       const read = this.reads.get(id)
       if (!read || read.ticketId !== ticketId || read.workspaceVersion !== version
         || read.scope.userId !== scope.userId || read.scope.goalId !== scope.goalId) return undefined
-      const current = read.source ? this.sourceObservation(read.source, read.evidence.sourceIds[0]!)
+      const current = read.evidence.taskWindow ? windowEvidence(this.store,scope,read.evidence.taskWindow).get(read.evidence.id)
+        : read.source ? this.sourceObservation(read.source, read.evidence.sourceIds[0]!)
         : [...statements, ...derived].find(item => item.id === read.evidence.id)
       if (!evidenceMatches(current,read.evidence)) return undefined
       used.push(read.evidence)
@@ -470,9 +495,13 @@ export class MemoryService {
   context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope:Scope,messages:T[],focus?:{query:string;taskId?:string;scheduledAt?:string;hints?:DecisionHints}): {
     messages:T[]; memories:Presented<GovernedMemory>[]; history:HistoricalMemory[]; derived:DerivedMemory[]
     recall?:{remaining:number;remaining_constraints:number;next_topics?:string[];degraded:boolean}
+    applies_at?:string
   } {
     if (this.closed) throw new Error('memory service closed')
-    const view=this.store.memory.recallView(scope.userId,scope.goalId)
+    const target=focus?.scheduledAt && Date.parse(focus.scheduledAt)>Date.now() ? focus.scheduledAt : undefined
+    const windowProof=focus?.taskId && target ? {taskId:focus.taskId,scheduledAt:target} : undefined
+    const verified=windowProof && taskWindowTime(this.store,scope,windowProof)!==undefined ? windowProof : undefined
+    const view=this.store.memory.recallView(scope.userId,scope.goalId,target?Date.parse(target):Date.now())
     const terms=focus ? memoryTerms(focus.query) : undefined
     const hint=focus?.hints
     const usable=hint && hint.userId===scope.userId && hint.goalId===scope.goalId && hint.query===focus.query
@@ -488,7 +517,8 @@ export class MemoryService {
     const selected=window?.items??view.active
     const derived=this.derived(scope)
     return { messages:messages.filter(message=>message.userId===scope.userId && this.store.memory.contextAllowed(scope.userId,message.id,message.text,scope.goalId)),
-      memories:this.recalled(scope,selected,scope.ticketId), history:this.history(scope,terms,selected,historical).slice(0,20),
+      ...(target?{applies_at:target}:{}),
+      memories:this.recalled(scope,selected,target&&!verified?undefined:scope.ticketId,'context',verified), history:this.history(scope,terms,selected,historical).slice(0,20),
       ...(window&&(window.remaining||degraded)?{recall:{remaining:window.remaining,remaining_constraints:window.remainingConstraints,
         ...(window.nextTopics.length?{next_topics:window.nextTopics}:{}),degraded}}:{}),
       derived:(terms ? relevantObservations(derived,terms,focus?.taskId) : derived).slice(0,8) }

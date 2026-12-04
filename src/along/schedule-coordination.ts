@@ -154,9 +154,10 @@ export class ScheduleCoordination {
     }
   }
   current(user:string,goal:string,input:ScheduleProposal,now:string) {
+    if(input.memory?.some(m=>m.taskWindow && m.taskWindow.taskId!==input.task_id))return
     if (this.store.getGoal(user,goal)?.status!=='active' || this.store.isGoalDeleted(goal) ||
         input.input_version!==this.store.inputVersion(goal) ||
-        input.memory?.length && !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},input.memory)) return
+        input.memory?.length && !isCurrentMemoryEvidence(this.store,{userId:user,goalId:goal},input.memory,input.scheduled_at)) return
     const task=this.store.getTask(user,input.task_id)
     if (!task||task.goalId!==goal||task.status!=='open'||task.trigger?.actor!=='user'||task.trigger.state==='cancelled') return
     const item=this.store.occurrences.byId(user,task.id,input.occurrence_id)

@@ -205,6 +205,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
           goal:{current_revision:detail.goal.currentRevision,input_version:store.inputVersion(detail.goal.id),title:detail.revision?.title,context:detail.revision?.context},
           observations:context.observed.summaries.map(summaryView),
           ...(memory?.memories.length?{memories:memory.memories}:{}),
+          ...(memory?.applies_at?{memory_applies_at:memory.applies_at}:{}),
           ...(memory?.recall?{memory_recall:memory.recall}:{}),
           ...(memory?.derived.length?{memory_observations:host.memory!.present(memoryScope,memory.derived,ticketId)}:{})}
       }}),
@@ -458,7 +459,14 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         }
         if (!store.isCurrentChatInput(bound.userId, source.eventId, goalId)) return { status: 'conflicted', reason: 'conflicted_input' }
         if (needsMemoryRefresh(bound) || (args.memory_evidence && !verifyMemory(bound,args.memory_evidence))) {
-          return { status:'invalid', reason:'memory_evidence_unavailable', guidance:'Refresh along_conversation_read and reconsider this reply using its current evidence.' }
+          const read=memoryReadScope(bound)
+          const target=bound.allowedGoalId?store.currentGoalRevision(bound.allowedGoalId)?.title:undefined
+          // Preview without a ticket: this cannot clear the old read guard or issue an actionable receipt.
+          const preview=host.memory?.context({userId:read.userId,goalId:read.goalId},[],{query:[read.query,target].join(' ')})
+          return {status:'invalid',reason:'memory_evidence_unavailable',reply_persisted:false,
+            next_tool:{name:'along_conversation_read',arguments:{}},
+            current_statement_preview:preview?.memories.map(m=>({content:m.content,expires_at:m.expiresAt}))??[],
+            guidance:'Call next_tool now. Discard the rejected draft and old evidence ids. Reconsider the original question using the refreshed memories, then send the revised answer via along_chat_reply.'}
         }
         const goal = goalId && store.getGoal(bound.userId, goalId)
         const taskId=args.task_id??(args.recommendation?store.getWorkLink(ticketId)?.taskId:undefined)

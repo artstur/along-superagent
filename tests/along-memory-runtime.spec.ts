@@ -331,6 +331,10 @@ it.each(['update','cancel','reply'] as const)('rechecks recalled memory immediat
     {text:'午休散步最适合你。',notify:'recommendation_ready',memory_evidence:[statement.evidence_id]}):
     await h.runTool(worker,'along_task_'+operation,operation==='update'?{...args,fields:{content:'午休散步'}}:args)
   expect(result).toMatchObject({status:'invalid',reason:'memory_evidence_unavailable'})
+  if(operation==='reply'){
+    expect(result).toMatchObject({reply_persisted:false,next_tool:{name:'along_conversation_read',arguments:{}}})
+    expect(JSON.stringify(result)).not.toContain(statement.evidence_id)
+  }
   const {memory_evidence:_ignored,...withoutReceipt}=args
   const omitted=operation==='reply'?await h.runTool(worker,'along_chat_reply',{text:'午休散步最适合你。'}):
     await h.runTool(worker,'along_task_'+operation,operation==='update'?{...withoutReceipt,fields:{content:'午休散步'}}:withoutReceipt)
