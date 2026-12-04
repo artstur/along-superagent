@@ -239,18 +239,18 @@ export class AlongStore {
    * Opens (or creates) the database at `path`, sets the durability PRAGMAs and migrates the schema.
    * @throws When the schema version is unsupported or migration fails; the handle is closed in every error case.
    */
-  constructor(path: string) {
+  constructor(path: string,standby=process.env.ALONG_MEMORY_REVIEW_STANDBY==='1') {
     this.dataDirectory = dirname(resolve(path))
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     try {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
-      migrateAlongSchema(this.db)
+      migrateAlongSchema(this.db,standby?27:28)
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
       this.memoryDocument = new MemoryDocument(this, this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
-      this.memoryReviews=new MemoryPlanReviews(this,this.db)
+      this.memoryReviews=new MemoryPlanReviews(this,this.db,standby)
       this.health = new HealthStore(this.db,eventId=>this.memoryReviews.get(eventId))
       this.research = new ResearchStore(this.db)
       this.issues=new TaskIssueStore(this.db)

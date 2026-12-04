@@ -107,7 +107,7 @@ const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
  * @throws `AlongSchemaError` when the version is unsupported, or when a migration fails (the transaction is
  * rolled back, so the database file is unchanged); the caller closes the handle.
  */
-export function migrateAlongSchema(db: DatabaseSync): void {
+export function migrateAlongSchema(db: DatabaseSync, requested:27|28=ALONG_SCHEMA_VERSION): void {
   const version = alongSchemaVersion(db)
   if (version !== undefined && version > ALONG_SCHEMA_VERSION) {
     throw new AlongSchemaError(`Unsupported along.sqlite schema version ${version}: this build supports up to ${ALONG_SCHEMA_VERSION}`)
@@ -116,15 +116,16 @@ export function migrateAlongSchema(db: DatabaseSync): void {
     throw new AlongSchemaError(`along.sqlite schema ${version} predates schema ${ALONG_OLDEST_SCHEMA}, which this build cannot migrate; ` +
       'restore a backup taken with scripts/along-backup.mjs or start with a new data directory')
   }
-  const migrating = version !== undefined && version < ALONG_SCHEMA_VERSION
+  const targetVersion=Math.max(requested,version??0)
+  const migrating = version !== undefined && version < targetVersion
   try {
     db.exec('BEGIN')
     try {
       db.exec(ALONG_DDL)
-      for (let target = (version ?? 0) + 1; target <= ALONG_SCHEMA_VERSION; target++) MIGRATIONS[target]?.(db)
-      if (version !== ALONG_SCHEMA_VERSION) {
+      for (let target = (version ?? 0) + 1; target <= targetVersion; target++) MIGRATIONS[target]?.(db)
+      if (version !== targetVersion) {
         db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-          .run(String(ALONG_SCHEMA_VERSION))
+          .run(String(targetVersion))
       }
       db.exec('COMMIT')
     } catch (error) {
@@ -134,6 +135,6 @@ export function migrateAlongSchema(db: DatabaseSync): void {
   } catch (error) {
     if (!migrating) throw error instanceof AlongSchemaError ? error : new AlongSchemaError(error instanceof Error ? error.message : String(error), { cause: error })
     const reason = error instanceof Error ? error.message : String(error)
-    throw new AlongSchemaError(`along.sqlite is unchanged at schema ${version}: its migration to schema ${ALONG_SCHEMA_VERSION} failed: ${reason}`, { cause: error })
+    throw new AlongSchemaError(`along.sqlite is unchanged at schema ${version}: its migration to schema ${targetVersion} failed: ${reason}`, { cause: error })
   }
 }

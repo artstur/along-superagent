@@ -117,7 +117,7 @@ export class HealthFollowup {
   private trigger(d: HealthDispatch): Trigger {
     if(d.memoryReview)return {id:`along:${d.userId}:${d.eventId}`,source:'along',actor:{source:'along',id:d.userId},human:false,at:d.createdAt,
       threads:[{source:'along',id:`goal/${d.goalId}/memory-review/${d.eventId}`}],
-      text:'Read along_memory_review_context. Check only the bound pending tasks against current effective evidence, real goal instructions and existing commitments. Keep quietly when the plan already fits. If a future Agent-chosen clock genuinely conflicts, use the narrow ChangeSet and current memory evidence. Finish with along_memory_review_finish. Never post background chat, create a task, infer completion or alert on keep.',
+      text:'Read along_memory_review_context. Check only the bound pending tasks against current effective evidence, real goal instructions and existing commitments. Keep quietly when the plan already fits. If a future Agent-chosen clock genuinely conflicts, use the narrow ChangeSet and current memory evidence. For a pending human activity, offer a single current-occurrence choice with along_schedule_suggest and its statement evidence IDs when appropriate. Use need_data when original authority or the necessary facts are missing. Finish with along_memory_review_finish. Never post background chat, create a task, infer completion or alert on keep.',
       meta:{event_type:'along.memory_review',goal_id:d.goalId,health_dispatch:d.eventId}}
     if(d.sourceReview)return {id:`along:${d.userId}:${d.eventId}`,source:'along',actor:{source:'along',id:d.userId},human:false,at:d.createdAt,
       threads:[{source:'along',id:`goal/${d.goalId}/source-review/${d.eventId}`}],
@@ -162,7 +162,7 @@ export class HealthFollowup {
   }
   private current(d: HealthDispatch): boolean {
     const store = this.host.store
-    if(d.memoryReview)return store.memoryReviews.current(d)
+    if(d.memoryReview)return !store.memoryReviews.standby&&store.memoryReviews.current(d)
     if(d.sourceReview)return sourceReviewCurrent(store,d)
     if(d.repair)return taskReviewCurrent(store,d)
     if (d.inputVersion !== store.inputVersion(d.goalId)) return false
@@ -394,6 +394,7 @@ export class HealthFollowup {
     // reserve before async admission creates a ticket/work link, so sibling recoveries cannot race.
     const submittedGoals=new Set<string>()
     for (const d of store.health.pending()) {
+      if(d.memoryReview&&store.memoryReviews.standby)continue
       if (!this.allowed(d.userId)) continue
       if(!this.activation.capabilityAvailable(d))continue
       const trigger = this.trigger(d)

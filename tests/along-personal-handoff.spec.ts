@@ -275,8 +275,6 @@ describe('personal schema-27 data continuity', () => {
     source.linkMessageToGoals(message.id, [GOAL], 'direct')
     source.memory.save(USER, { quote: message.text, topic: '训练偏好', category: 'preference', assertion: 'explicit',
       goalId: GOAL, sourceMessageIds: [message.id], replaces: [], conflictsWith: [], backendIds: ['mac_index'] }, message.seq, ['mac_index'], 'active')
-    expect(()=>source.exportPersonalHandoff(INPUT)).toThrow('handoff_business_not_drained')
-    source.atomic(()=>source.memoryReviews.prepare(new Date().toISOString()))
     target.importPersonalHandoff(source.exportPersonalHandoff(INPUT))
     const backend = { search: vi.fn(async () => []), extract: vi.fn(async () => ({ candidates: [], backendIds: [] })), clearUser: vi.fn(async () => {}), close: vi.fn(async () => {}) }
     const service = new MemoryService(target, backend)
