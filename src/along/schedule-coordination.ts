@@ -89,7 +89,7 @@ export class ScheduleCoordination {
       .all(user,goal,omit,GOAL_DELETED_PREFIX,to,from,from)
     return rows.map(r=>({start:String(r.start),...(r.end?{end:String(r.end)}:{})}))
   }
-  read(user:string,goal:string) {
+  read(user:string,goal:string,directEventId?:string) {
     const now=new Date().toISOString(),until=iso(Date.parse(now)+week)
     if (this.store.assertGoalOwner(user,goal).status!=='active'||this.store.isGoalDeleted(goal)) return {from:now,until,busy:[],linked:[],truncated:false}
     const windows:Window[]=[]
@@ -108,7 +108,17 @@ export class ScheduleCoordination {
       WHERE l.user_id=? AND l.goal_id=? AND t.user_id=l.user_id AND g.user_id=l.user_id AND t.status!='cancelled'
         AND g.status='active' AND json_extract(l.definition,'$.source.kind')='occurrence'`).all(user,goal)
     const completed=approved.some(row=>this.store.occurrences.byId(user,String(row.task_id),String(row.occurrence))?.result==='completed')
-    return {from:now,until,busy:windows.slice(0,100),truncated:windows.length>100,linked:completed?[{state:'completed' as const}]:[]}
+    const busy=windows.slice(0,100)
+    const result={from:now,until,busy,truncated:windows.length>100,linked:completed?[{state:'completed' as const}]:[]}
+    if(!directEventId)return result
+    const direct=this.directInput(user,goal)
+    if(!direct?.timezone||direct.eventId!==directEventId)return result
+    try {
+      const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:direct.timezone,year:'numeric',month:'2-digit',day:'2-digit',
+        hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZoneName:'longOffset'})
+      return {...result,timezone:direct.timezone,busy:busy.map(window=>({...window,local_start:clock.format(Date.parse(window.start)),
+        ...(window.end?{local_end:clock.format(Date.parse(window.end))}:{})}))}
+    } catch {return result} // Keep UTC for an unknown legacy timezone.
   }
   private directInput(user:string,goal:string) {
     const message=this.db.prepare(`SELECT m.event_id,m.text,m.timezone,m.received_at FROM message m
@@ -116,7 +126,7 @@ export class ScheduleCoordination {
       JOIN event_inbox e ON e.user_id=m.user_id AND e.event_id=m.event_id AND e.status='accepted' AND e.event_type='along.user_message'
       WHERE m.user_id=? AND m.role='user' AND m.direction='inbound' AND m.audience='conversation' ORDER BY m.seq DESC LIMIT 1`).get(goal,user)
     if (message&&this.store.isCurrentChatInput(user,String(message.event_id),goal))
-      return {text:String(message.text),timezone:message.timezone?String(message.timezone):undefined,receivedAt:String(message.received_at)}
+      return {eventId:String(message.event_id),text:String(message.text),timezone:message.timezone?String(message.timezone):undefined,receivedAt:String(message.received_at)}
   }
   private combination(user:string,goal:string,input:ScheduleProposal,message:ReturnType<ScheduleCoordination['directInput']>) {
     const pref=input.combine?.preference_quote,activity=input.combine?.activity_quote

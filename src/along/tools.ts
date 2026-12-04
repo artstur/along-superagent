@@ -268,12 +268,12 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
       })}),
     ...(!privateHistory&&(!automatic.length||dueWork&&(!execution||execution.capability==='research'))
       ?researchTools(store.research,researchScope,host.web??(()=>undefined)):[]),
-    alongTool({name:'along_goal_overview',description:'Read the bound goal’s coordination context. Other active goals contribute anonymous occupied times. named_sources contains references only for activities explicitly named in a current linking request. Use along_goal_read for this goal’s content.',
+    alongTool({name:'along_goal_overview',description:'Read the bound goal’s coordination context. Other active goals contribute anonymous occupied times. For a chat with timezone, quote local_start and local_end to the user. The start and end values ending in Z are UTC. named_sources contains only activities explicitly named in a current linking request. Use along_goal_read for this goal’s content.',
       schema:z.object({cursor:z.string().optional()}).strict(),execute:async args=>{
         const {userId,allowedGoalId:goalId,triggerEventId}=scope()
         if (!goalId || args.cursor) return {goals:[],busy:[],named_sources:[],next_cursor:null}
         const goal=store.assertGoalOwner(userId,goalId)
-        return {goals:[{goal_id:goal.id,status:goal.status}],...store.coordination.read(userId,goalId),
+        return {goals:[{goal_id:goal.id,status:goal.status}],...store.coordination.read(userId,goalId,triggerEventId),
           named_sources:store.links.namedSources(store,userId,goalId,triggerEventId),next_cursor:null}
       }}),
     alongTool({name:'along_schedule_suggest',description:'Offer one actionable time adjustment to the current goal’s pending activity after reading its occurrence and current busy times. Use only supported opening times and actual constraints. The user can accept or ignore. No new reminder, direct chat or automatic reschedule.',
