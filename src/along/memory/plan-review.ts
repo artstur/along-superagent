@@ -1,4 +1,7 @@
 /** Material memory changes are pointers into governed SQLite state. Nothing in this outbox grants permission to act. */
+import {existsSync,readFileSync} from 'node:fs'
+import {dirname,join} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
 import {z} from 'zod'
@@ -6,8 +9,22 @@ import type {AlongStore, TaskRow} from '../store.ts'
 import type {MemoryService} from './service.ts'
 import type {HealthDispatch} from '../health-store.ts'
 import type {AlongChangeSetInput, AlongCommitScope} from '../service.ts'
+import {healthLocalDate} from '../health-daily.ts'
+import {scheduleNumber} from '../reminder-plan.ts'
 import {memoryTerms} from './recall.ts'
 import type {GovernedMemory, UsedMemoryEvidence} from './model.ts'
+
+// The per-volume file selects one bundle hash even when consecutive Docker releases use the
+// same Compose environment. A rollback bundle with a different hash automatically enters standby.
+export function standbyMemoryReview(dbPath:string):boolean {
+  if(process.env.ALONG_MEMORY_REVIEW_STANDBY==='1')return true
+  const marker=join(dirname(dbPath),'memory-review-active-bundle')
+  if(!existsSync(marker))return false
+  try{
+    const sha=readFileSync(marker,'utf8').trim()
+    return !/^[a-f0-9]{64}$/.test(sha)||sha!==createHash('sha256').update(readFileSync(fileURLToPath(import.meta.resolve('dsh-superagent')))).digest('hex')
+  }catch{return true}
+}
 
 export const PLAN_REVIEW_DDL = `
 CREATE TABLE IF NOT EXISTS memory_plan_signal (
@@ -34,6 +51,7 @@ export function signalMemoryChange(db:DatabaseSync,id:string,reason:string,expir
     .run(reason,expiresAt?new Date(expiresAt).toISOString():null,id)
 }
 type Signal={id:string;generation:number;reason:string}
+type ClockGrant={kind:'delegated'}|{kind:'specified';localDate:string;clock:string;timezone:string}
 type TaskRef={id:string;revision:number;occurrences:string}
 export type MemoryGoalReview={signals:Signal[];tasks:TaskRef[];effectiveState:string;superseded:boolean}
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -73,25 +91,46 @@ export class MemoryPlanReviews {
     if(slots.length&&!pending.length)return
     return {id:task.id,revision:task.currentRevision,occurrences:digest(pending.map(row=>[row.id,row.revision]))}
   }
-  private canAdjustClock(task:TaskRow):boolean {
-    if(task.reminderPlan?.state!=='scheduled'||task.reminderPlan.source!=='agent')return false
-    // The original clock source is provenance, not an instruction to keep moving it. Only a real,
-    // same-goal direct instruction explicitly delegating ongoing changes can permit that write.
-    const rows=this.db.prepare(`SELECT m.text,m.id FROM message m JOIN message_goal_link l ON l.message_id=m.id AND l.user_id=m.user_id
+  private clockGrant(task:TaskRow):ClockGrant|undefined {
+    if(task.reminderPlan?.state!=='scheduled'||task.reminderPlan.source!=='agent')return
+    // Anchor a grant in actual direct instructions. The clock chosen by an earlier Agent only
+    // establishes provenance. Newer restrictive instructions and protected user clocks still win.
+    const rows=this.db.prepare(`SELECT m.text,m.id,m.timezone,COALESCE(m.occurred_at,m.received_at) AS at FROM message m
+      JOIN message_goal_link l ON l.message_id=m.id AND l.user_id=m.user_id
       JOIN event_inbox e ON e.event_id=m.event_id AND e.user_id=m.user_id AND e.event_type='along.user_message' AND e.status='accepted'
       WHERE m.user_id=? AND l.goal_id=? AND m.role='user' AND m.audience='conversation' AND m.direction='inbound'
       ORDER BY m.seq DESC LIMIT 40`).all(task.userId,task.goalId)
     for(const row of rows){
       const text=String(row.text)
-      if(/假如|比如|例如|如果|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text))continue
       if(!this.store.memory.contextAllowed(task.userId,String(row.id),text,task.goalId))continue
-      for(const clause of text.split(/[，,。；;!?！？\n]/u).reverse()){
-        if(/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(clause))return false
-        if(!clause.includes(task.content)||/假如|比如|例如|如果|据说|他说|她说|[“”「」?"’]/u.test(clause))continue
-        if(/(?:你可以|允许你|请你?|由你|交给你|你来).{0,22}(?:自动|自行|随时|按.{0,8}(?:变化|安排)).{0,8}(?:调整|改动|重排|改期)|(?:you may|you can|please).{0,22}(?:automatically reschedule|reschedule as needed)/iu.test(clause))return true
+      if(/不要.{0,6}(?:自动|改动|调整)|只(?:能|要|可)?(?:给我)?建议|先(?:问我|确认)|等我确认|ask me first|suggest(?:ions)? only|do not (?:move|reschedule)/iu.test(text))return
+      if(/假如|比如|例如|据说|他说|她说|没说|没有说|不是说|是不是|是否|能否|[？?“”「」]|\b(?:if|example|whether|hypothetically)\b/iu.test(text))continue
+      for(const sentence of text.split(/[。；;.!！\n]/u).reverse()){
+        // Scope this common contingency to a currently unsuitable time. Other conditions
+        // need a separately grounded mandate, so leave the schedule available for a proposal.
+        const normalized=sentence.replace(/(?:若|如果)(?:原(?:来)?的?)?(?:时间不合适|时段不合适|时间冲突)[，,]/gu,'')
+        if(/若|如果|只有|除非|[“”「」]/u.test(normalized))continue
+        for(const clause of normalized.split(/[，,]/u).reverse()){
+          const fixed=/(?:你可以|允许你|请你?)(?:直接|自行)?(?:(?:调整|改动|移动)(?:本次|这次)?([^，,。]{1,32}?)|(?:把|将)(?:本次|这次)?([^，,。]{1,32}?)(?:改|调整|移动))(?:到|至|为)(今天|今日|明天|明日|后天|\d{4}-\d{2}-\d{2})(?:的)?(凌晨|早上|上午|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,3})(?:(?::|：)(\d{2})|(?:点|时)(半|(?:[零一二两三四五六七八九十\d]{1,3})分?)?)\s*$/u.exec(clause)
+          if(fixed){
+            const action=(fixed[1]??fixed[2])!.trim()
+            if(action.length<2||!task.content.includes(action)||!row.timezone)continue
+            const peers=this.db.prepare("SELECT id FROM user_task WHERE user_id=? AND goal_id=? AND status='open' AND instr(content,?)>0 LIMIT 2")
+              .all(task.userId,task.goalId,action)
+            if(peers.length!==1||peers[0]!.id!==task.id)continue
+            const timezone=String(row.timezone),relative=fixed[3]!,base=healthLocalDate(String(row.at),timezone)
+            const localDate=relative.includes('-')?relative:new Date(Date.parse(base+'T00:00:00Z')+(/后天/.test(relative)?2:/明/.test(relative)?1:0)*86400000).toISOString().slice(0,10)
+            let hour=scheduleNumber(fixed[5]!)
+            if(/中午|下午|晚上/.test(fixed[4]??'')&&hour<12)hour+=12
+            if(fixed[4]==='凌晨'&&hour===12)hour=0
+            const minute=fixed[6]?Number(fixed[6]):fixed[7]==='半'?30:fixed[7]?scheduleNumber(fixed[7].replace(/分$/u,'')):0
+            if(hour>=0&&hour<24&&minute>=0&&minute<60)return {kind:'specified',localDate,clock:[hour,minute].map(v=>String(v).padStart(2,'0')).join(':'),timezone}
+            continue
+          }
+          if(clause.includes(task.content)&&/(?:你可以|允许你|请你?|由你|交给你|你来).{0,22}(?:自动|自行|随时|按.{0,8}(?:变化|安排)).{0,8}(?:调整|改动|重排|改期)|(?:you may|you can|please).{0,22}(?:automatically reschedule|reschedule as needed)/iu.test(clause))return {kind:'delegated'}
+        }
       }
     }
-    return false
   }
   private availabilityBound(userId:string,goalId:string,id:string,now:number):number|undefined {
     const fact=this.store.memory.effective(userId,goalId,now).find(m=>m.id===id)
@@ -212,7 +251,7 @@ export class MemoryPlanReviews {
     const facts=this.facts(d.userId,d.goalId,review.signals,Date.now())
     const current=memory?.present({userId:d.userId,goalId:d.goalId},facts,ticketId)??facts.map(f=>({...f,evidence_id:undefined}))
     return {goal_id:d.goalId,input_version:d.inputVersion,changes:[...new Set(review.signals.map(s=>s.reason))],
-      tasks:review.tasks.map(ref=>{const task=this.store.getTask(d.userId,ref.id)!;return {...task,clock_change_authorized:this.canAdjustClock(task)}}),
+      tasks:review.tasks.map(ref=>{const task=this.store.getTask(d.userId,ref.id)!;const grant=this.clockGrant(task);return {...task,clock_change_authorized:!!grant,clock_change_scope:grant}}),
       coordination:this.store.coordination.read(d.userId,d.goalId),
       current_statements:current.map(m=>({id:m.id,content:m.content,topic:m.topic,expires_at:m.expiresAt,evidence_id:m.evidence_id})),
       instruction:'Check the original task and recent direct instructions. Use the statement evidence IDs below. Offer one narrowly scoped time choice for an actionable human occurrence if its current time is unsuitable. Keep a fitting plan silently. Only move a future Agent-chosen clock within its original mandate and date. Preserve fixed commitments, other tasks, completion and recurrence. Use need_data for insufficient authority.'}
@@ -228,14 +267,19 @@ export class MemoryPlanReviews {
       if(!op||op.op!=='task.update'||!op.task_id||!op.fields||!d.memoryReview.tasks.some(ref=>ref.id===op.task_id)||
         Object.keys(op.fields).some(k=>k!=='scheduled_at'&&k!=='trigger')||op.fields.trigger!==undefined&&op.fields.trigger!=='keep')return 'outside_memory_review'
       const task=this.store.getTask(scope.userId,op.task_id),at=op.fields.scheduled_at,prior=task?.reminderPlan
-      if(!task?.scheduledAt||Date.parse(task.scheduledAt)<=Date.now()||prior?.state!=='scheduled'||!this.canAdjustClock(task)||typeof at!=='string'||!Number.isFinite(Date.parse(at))||
+      const grant=task&&this.clockGrant(task)
+      if(!task?.scheduledAt||Date.parse(task.scheduledAt)<=Date.now()||prior?.state!=='scheduled'||!grant||typeof at!=='string'||!Number.isFinite(Date.parse(at))||
         Date.parse(at)<=Date.now()||Date.parse(at)===Date.parse(task.scheduledAt))return 'memory_review_clock_not_delegated'
+      if(grant.kind==='specified'){
+        const clock=new Intl.DateTimeFormat('en-GB',{timeZone:grant.timezone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(at))
+        if(healthLocalDate(at,grant.timezone)!==grant.localDate||clock!==grant.clock||Date.parse(at)%60000!==0)return 'memory_review_only_specified_clock'
+      }
       if(this.store.taskRevisionOrigin(task.id,task.currentRevision)===d.eventId)return 'memory_review_already_adjusted'
       if(this.db.prepare("SELECT 1 FROM task_suggestion WHERE task_id=? AND json_extract(proposal,'$.memoryReview')=? AND state='pending'").get(task.id,d.eventId))return 'memory_review_choice_pending'
       const sourceClock=this.db.prepare(`SELECT m.timezone FROM task_revision r JOIN changeset c ON c.id=r.basis_changeset AND c.user_id=r.user_id
         JOIN message m ON m.event_id=c.trigger_event_id AND m.user_id=c.user_id AND m.audience='conversation' AND m.role='user'
         WHERE r.task_id=? AND r.scheduled_at IS NOT NULL AND m.timezone IS NOT NULL ORDER BY r.revision DESC LIMIT 1`).get(task.id)
-      const zone=this.store.health.daily(task.id)?.zone??prior.timezone??(sourceClock?String(sourceClock.timezone):undefined)
+      const zone=this.store.health.daily(task.id)?.zone??prior.timezone??(grant.kind==='specified'?grant.timezone:undefined)??(sourceClock?String(sourceClock.timezone):undefined)
       if(!zone)return 'memory_review_local_date_unknown'
       const day=new Intl.DateTimeFormat('en-CA',{timeZone:zone,dateStyle:'short'})
       if(day.format(new Date(at))!==day.format(new Date(task.scheduledAt)))return 'memory_review_preserve_occurrence_date'

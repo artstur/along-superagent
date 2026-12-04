@@ -3,13 +3,16 @@ import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
+import {DatabaseSync} from 'node:sqlite'
+import {migrateAlongSchema} from '../src/along/migrate.ts'
+import {settingsPolicy} from '../src/policy.ts'
 import {AlongStore} from '../src/along/store.ts'
 import {Store} from '../src/app/store.ts'
 
 const userId='u_1234abcd', deviceId='d_1234abcd'
 let host:Host|undefined
 const directories:string[]=[]
-afterEach(async()=>{await host?.stop(); host=undefined; vi.restoreAllMocks(); for(const dir of directories.splice(0))rmSync(dir,{recursive:true,force:true})})
+afterEach(async()=>{await host?.stop(); host=undefined; vi.restoreAllMocks(); vi.useRealTimers(); for(const dir of directories.splice(0))rmSync(dir,{recursive:true,force:true})})
 async function setup(dir?:string){
   const root=dir??mkdtempSync(join(tmpdir(),'along-memory-plan-'))
   if(!dir)directories.push(root)
@@ -72,9 +75,7 @@ it('moves only a delegated clock with cited evidence and rejects stale work befo
   const session='worker-'+f.tickets()[0]!.id
   await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true))
   const ctx=await f.h.runTool(session,'along_memory_review_context',{}) as {current_statements:{evidence_id:string}[]}
-  const commit=(id:string,at:string)=>f.h.runTool(session,'along_task_update',{task_id:id,base_revision:f.store.getTask(userId,id)!.currentRevision,
-    goal_revision:f.store.getGoal(userId,match.goalId)!.currentRevision,input_version:f.store.inputVersion(match.goalId),
-    fields:{scheduled_at:at},idempotency_key:'narrow_'+id,reason:'出差期间改到饭后散步。',memory_evidence:[ctx.current_statements[0]!.evidence_id]})
+  const commit=(id:string,at:string)=>f.h.runTool(session,'along_task_update',{task_id:id,scheduled_at:at,reason:'出差期间改到饭后散步。',memory_evidence:[ctx.current_statements[0]!.evidence_id]})
   expect(await commit(fixed.taskId,later)).toMatchObject({status:'invalid'})
   const result=await commit(match.taskId,later);expect(result,JSON.stringify(result)).toMatchObject({status:'applied'})
   expect(f.store.getTask(userId,match.taskId)?.scheduledAt).toBe(later)
@@ -96,6 +97,9 @@ it('recovers after restart, invalidates an in-flight read on correction and wake
   const again=await setup(f.root)
   await again.pump()
   expect(again.tickets().map(t=>t.id)).toEqual([orig.id])
+  const base=settingsPolicy(again.h.runtime.store.settings(),again.h.runtime.sources)
+  expect(base.revalidate(orig.mandate)).toBe(false)
+  expect(again.h.runtime.along!.healthFollowup.policy(base,again.h.runtime.store.settings()).revalidate(orig.mandate)).toBe(true)
   const boundary=Date.parse('2031-01-05T16:00:00.000Z')
   expect(again.store.memoryReviews.current(d,boundary-1)).toBe(true)
   expect(again.store.memoryReviews.current(d,boundary)).toBe(false)
@@ -130,8 +134,7 @@ it('offers one same-occurrence choice without a peer conflict and removes it whe
   await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true))
   const context=await f.h.runTool(session,'along_memory_review_context',{}) as {tasks:{id:string;clock_change_authorized:boolean}[];current_statements:{evidence_id:string}[]}
   expect(context.tasks).toMatchObject([{id:task.id,clock_change_authorized:false}])
-  expect(await f.h.runTool(session,'along_task_update',{task_id:task.id,base_revision:task.currentRevision,goal_revision:f.store.getGoal(userId,match.goalId)!.currentRevision,
-    input_version:f.store.inputVersion(match.goalId),idempotency_key:'no_time_grant',reason:'行程变化',fields:{scheduled_at:future(27)},memory_evidence:[context.current_statements[0]!.evidence_id]})).toMatchObject({status:'invalid',reason:'memory_review_clock_not_delegated'})
+  expect(await f.h.runTool(session,'along_task_update',{task_id:task.id,reason:'行程变化',scheduled_at:future(27),memory_evidence:[context.current_statements[0]!.evidence_id]})).toMatchObject({status:'invalid',reason:'memory_review_clock_not_delegated'})
   const args={task_id:task.id,occurrence_id:item.id,revision:item.revision,input_version:f.store.inputVersion(match.goalId),scheduled_at:future(27),memory_evidence:[context.current_statements[0]!.evidence_id]}
   expect(await f.h.runTool(session,'along_schedule_suggest',args)).toMatchObject({status:'suggested'})
   expect(await f.h.runTool(session,'along_schedule_suggest',args)).toMatchObject({status:'unchanged'})
@@ -142,11 +145,12 @@ it('offers one same-occurrence choice without a peer conflict and removes it whe
   f.store.atomic(()=>f.store.coordination.reconcile(userId,new Date().toISOString()))
   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)
 })
-it('stages on v27, activates v28, then returns to standby on the same file without rewinding user actions',()=>{
+it.each([26,27] as const)('stages on v%i, activates v28, then returns to standby on the same file without rewinding user actions',version=>{
   const dir=mkdtempSync(join(tmpdir(),'along-review-bridge-'));directories.push(dir)
   const file=join(dir,'source.sqlite'),goalId='g_existing'
   const scope={sourceUserId:userId,sourceDeviceId:deviceId,goalIds:[goalId],migrationId:'memory-bridge-test',
     targetOrigin:'https://along.example.com',createdAt:new Date().toISOString(),activationPermitSHA256:'a'.repeat(64),hostCompanionSHA256:'b'.repeat(64)}
+  const oldDb=new DatabaseSync(file);migrateAlongSchema(oldDb,version);oldDb.close()
   let store=new AlongStore(file,true)
   try {
     store.assertUser(userId,deviceId)
@@ -158,8 +162,10 @@ it('stages on v27, activates v28, then returns to standby on the same file witho
     }
     remember('before')
     const packet27=store.exportPersonalHandoff(scope)
-    expect(packet27.manifest.schemaVersion).toBe(27)
-    const cold=new AlongStore(join(dir,'standby-cold.sqlite'),true)
+    expect(packet27.manifest.schemaVersion).toBe(version)
+    const replicaFile=join(dir,'standby-cold.sqlite'),replica=new DatabaseSync(replicaFile)
+    migrateAlongSchema(replica,version);replica.close()
+    const cold=new AlongStore(replicaFile,true)
     try{cold.importPersonalHandoff(packet27);expect(cold.exportPersonalHandoff(scope)).toEqual(packet27)}finally{cold.close()}
     store.close();store=new AlongStore(file,false)
     expect(store.exportPersonalHandoff(scope).manifest.schemaVersion).toBe(28)
@@ -178,4 +184,26 @@ it('stages on v27, activates v28, then returns to standby on the same file witho
     store.close();store=new AlongStore(file,true)
     expect(store.exportPersonalHandoff(scope)).toEqual(packet28)
   } finally {store.close()}
+})
+it('binds the original one-off alternative to the named activity and exactly 19:00 today',async()=>{
+  vi.useFakeTimers({toFake:['Date']});vi.setSystemTime('2026-12-04T03:00:00Z')
+  const f=await setup(),match=f.goal('日常活动','午间运动散步')
+  const text='今天安排一次散步。我通常午休运动，若时间不合适，你可以直接调整本次散步到今天19点，其他事项保持原安排。'
+  f.h.runtime.along!.service.acceptEvent({event_id:'exact_alternative',schema_version:'1',event_type:'along.user_message',goal_id:match.goalId,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.user_message',text}},{userId,deviceId})
+  f.store.markDelivered('along:'+userId+':exact_alternative',new Date().toISOString())
+  f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:'2026-12-04T04:00:00.000Z'})
+  f.store.health.savePlan(match.taskId,{state:'scheduled',source:'agent',repeat:'once',explanation:'原先午休时段'})
+  f.remember('trip','本周出差只能晚上运动','2026-12-06T16:00:00.000Z')
+  await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
+  const session='worker-'+f.tickets()[0]!.id
+  await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true))
+  expect(f.h.tools.get(session)!.has('along_changes_commit')).toBe(false)
+  const ctx=await f.h.runTool(session,'along_memory_review_context',{}) as {tasks:{clock_change_scope:unknown}[];current_statements:{evidence_id:string}[]}
+  expect(ctx.tasks[0]!.clock_change_scope).toEqual({kind:'specified',localDate:'2026-12-04',clock:'19:00',timezone:'Asia/Shanghai'})
+  const update=(at:string)=>f.h.runTool(session,'along_task_update',{task_id:match.taskId,scheduled_at:at,memory_evidence:[ctx.current_statements[0]!.evidence_id],reason:'采用之前指定的晚间散步时间'})
+  expect(await update('2026-12-04T10:00:00Z')).toMatchObject({status:'invalid',reason:'memory_review_only_specified_clock'})
+  expect(await update('2026-12-05T11:00:00Z')).toMatchObject({status:'invalid',reason:'memory_review_only_specified_clock'})
+  expect(await update('2026-12-04T11:00:00Z')).toMatchObject({status:'applied'})
+  expect(f.store.getTask(userId,match.taskId)?.scheduledAt).toBe('2026-12-04T11:00:00Z')
 })

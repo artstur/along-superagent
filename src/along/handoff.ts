@@ -108,9 +108,9 @@ const rows = (db: DatabaseSync, table: string): HandoffRow[] => {
 // Manifest validation already checked every original table. Later tables start empty on import.
 const currentTables = (data:HandoffData):HandoffData =>
   Object.fromEntries(HANDOFF_TABLES.map(table=>[table,data[table]??[]])) as HandoffData
-function installedVersion(db:DatabaseSync):27|28 {
+function installedVersion(db:DatabaseSync):26|27|28 {
   const version=alongSchemaVersion(db)
-  if(version!==27&&version!==28)return fail('handoff_unsupported_schema')
+  if(version!==26&&version!==27&&version!==28)return fail('handoff_unsupported_schema')
   return version
 }
 const allData = (db: DatabaseSync): HandoffData => {
