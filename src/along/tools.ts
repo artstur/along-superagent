@@ -191,8 +191,9 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const bound=scope()
         const task=store.getTask(bound.userId,dueWork.taskId)
         const query=task?[task.content,store.currentGoalRevision(task.goalId)?.title].join(' '):''
-        const hints=task && task.goalId===bound.allowedGoalId ? await host.memory?.decisionHints({userId:bound.userId,goalId:task.goalId,ticketId},query) : undefined
-        scope()
+        const lookup=task && task.goalId===bound.allowedGoalId ? host.memory?.decisionHints({userId:bound.userId,goalId:task.goalId,ticketId},query) : undefined
+        const hints=lookup instanceof Promise ? await lookup : lookup
+        if (lookup instanceof Promise) scope()
         const context=host.healthFollowup?.taskContext(ticketId)
         if(!context)throw new Error('no task execution is bound to this planning work; persist triggers, read them back, reply and report ready so the Host can dispatch the occurrence separately')
         const detail=store.goalDetail(context.task.userId,context.task.goalId)
@@ -351,9 +352,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
           const target=bound.allowedGoalId ? store.currentGoalRevision(bound.allowedGoalId)?.title : undefined
           return {memoryScope,query:[memoryScope.query,target].join(' ')}
         }
-        const initial=focus(scope())
-        const hints=await host.memory?.decisionHints(initial.memoryScope,initial.query)
-        const bound = scope()
+        let bound=scope(),current=focus(bound)
+        const lookup=host.memory?.decisionHints(current.memoryScope,current.query)
+        const hints=lookup instanceof Promise ? await lookup : lookup
+        if (lookup instanceof Promise) {
+          bound=scope()
+          current=focus(bound)
+        }
         const limit = args.limit ?? 20
         if (bound.allowedGoalId === undefined && bound.triggerEventId === undefined) throw new Error('no conversation is bound to this ticket')
         const history = bound.allowedGoalId === undefined
@@ -373,7 +378,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
             ...(payload?.occurrence_id?{occurrence_id:payload.occurrence_id,expected_revision:payload.expected_revision}:{}),
             text:message.text,at:message.occurredAt??message.receivedAt}]
         })
-        const {memoryScope,query}=focus(bound)
+        const {memoryScope,query}=current
         const context=host.memory?.context(memoryScope,conversation,{query,hints})
         const timezone=page.items.at(-1)?.timezone??[...page.items].reverse().find(m=>m.timezone)?.timezone
         let civil:Record<string,string>={}

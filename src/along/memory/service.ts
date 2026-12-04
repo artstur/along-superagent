@@ -331,9 +331,9 @@ export class MemoryService {
     return [...new Set(ranked.map(row=>view.overrides.get(row.topic)??row))]
   }
   /** The SDK only ranks candidates. The caller re-reads the current ticket, input, and SQLite facts after waiting. */
-  async decisionHints(scope:Scope,query:string):Promise<DecisionHints|undefined> {
+  decisionHints(scope:Scope,query:string):Promise<DecisionHints>|DecisionHints|undefined {
     if (this.closed) throw new Error('memory service closed')
-    if (!query.trim() || scope.historyRequest) return
+    if (!query.trim() || scope.historyRequest || !this.store.memory.hasIndexedCandidate(scope.userId,scope.goalId)) return
     const view=this.store.memory.recallView(scope.userId,scope.goalId)
     if (!view.eligible.length) return
     const local=new Set(relevantStatements(view.eligible,memoryTerms(query)))
@@ -341,13 +341,10 @@ export class MemoryService {
     // An incidental keyword match must not suppress a possible paraphrase of an indexed account constraint.
     if (local.size && !indexed.some(row=>row.goalId===undefined && !local.has(row) && isLimit(view.overrides.get(row.topic)??row))) return
     const hint={userId:scope.userId,goalId:scope.goalId,query,workspace:this.store.workspace(scope.userId).version}
-    if (indexed.length && !this.store.memory.projectionPending(scope.userId)) {
-      try {
-        const ids=await this.interactiveRecall.search(this.backend,{userId:scope.userId,query:query.slice(0,2000),limit:8})
-        if(Array.isArray(ids)&&ids.every(id=>typeof id==='string'))return {...hint,ids,degraded:false}
-      }catch{/* Optional index unavailable; context still uses current SQLite records. */}
-    }
-    return {...hint,ids:[],degraded:true}
+    const unavailable={...hint,ids:[],degraded:true}
+    if (!indexed.length || this.store.memory.projectionPending(scope.userId)) return unavailable
+    return this.interactiveRecall.search(this.backend,{userId:scope.userId,query:query.slice(0,2000),limit:8})
+      .then(ids=>Array.isArray(ids)&&ids.every(id=>typeof id==='string') ? {...hint,ids,degraded:false} : unavailable,()=>unavailable)
   }
   private history(scope: Scope, terms?:string[], matched:GovernedMemory[]=[],rows=this.store.memory.history(scope.userId,scope.goalId,Date.now())): HistoricalMemory[] {
     const now=Date.now()
@@ -482,7 +479,8 @@ export class MemoryService {
       && hint.workspace===this.store.workspace(scope.userId).version && !this.store.memory.projectionPending(scope.userId)
     const historical=this.store.memory.history(scope.userId,scope.goalId,Date.now())
     const ranked=terms ? this.current(view,[...this.semantic(view,terms,usable?hint.ids:[]),...relevantStatements(view.eligible,terms)]) : undefined
-    const degraded=!!hint && (!usable || hint.degraded)
+    const unindexed=!scope.historyRequest && !!terms?.length && ranked?.length===0 && view.eligible.length>0 && !view.eligible.some(row=>row.backendIds.length)
+    const degraded=!!hint && (!usable || hint.degraded) || unindexed
     if (degraded && ranked?.length===0 && scope.goalId) ranked.push(...view.active.filter(row=>row.goalId===scope.goalId)
       .sort((a,b)=>b.sourceSeq-a.sourceSeq))
     const window=ranked ? decisionWindow(ranked,view.active,historical,scope.goalId,8) : undefined
