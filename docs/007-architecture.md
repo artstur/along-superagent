@@ -524,6 +524,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-task-trigger-runtime.spec.ts` | Actual Runtime/Engine/tool chain from new goal to immediate calculation, persisted result and idempotent publication |
 | `tests/along-gap-contract.spec.ts` | Future research publishes only after its persisted clock across restart; user-input waits survive restart and resume the original task once |
 | `tests/along-task-occurrence.spec.ts` | Activity preparation, weekly rollover, skips, historical completion, DST, rescheduling, replay and migration |
+| `tests/along-task-issue-recovery.spec.ts` | Failure-receipt recovery scope: the same dispatch retrying into a result clears it, a final failure stays, and an older dispatch finishing late never clears a newer failure |
+| `tests/along-task-issue-recovery-runtime.spec.ts` | Real Runtime/Engine/tools: a due dispatch that fails once and then retries into a durable result sends the page a clearing update |
 | `tests/along-task-trigger-review.spec.ts` | Private bridge maintenance admission, same-goal evidence, immutable task fields, durable postconditions, schema-12 migration and stale scope refusal |
 | `tests/along-task-trigger-review-runtime.spec.ts` | Real Runtime registered review Worker, exact tool boundary, same-Ticket retry and restart recovery without chat, notifications or execution counts |
 | `tests/along-task-trigger-cadence.spec.ts` | Continuing goal cadence, prior-evidence repair, two-week occurrence completion and non-recurring counterexamples |
