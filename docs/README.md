@@ -42,6 +42,7 @@
 - [阶段 D：长期记忆实施](along/006-memory-implementation.md)
 - [阶段 B：聊天与自动生效](along/007-phase-b-integration.md)
 - [阶段 C：健康变化跟进](https://github.com/artstur/Along/blob/main/docs/stage-c-tech-design.md)
+- [跨会话记忆、目标协同与验收 Prompt](along/027-memory-coordination.md)
 - [定时记忆维护](along/008-scheduled-maintenance.md)
 - [代码质量与文档整理记录](along/010-code-quality.md)
 

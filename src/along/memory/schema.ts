@@ -83,3 +83,15 @@ CREATE TABLE IF NOT EXISTS memory_backfill (
   PRIMARY KEY(user_id, workspace_version, strategy_version)
 );
 `
+
+/** Only the last ordinary recall of each live ticket/scope. Contains IDs and fingerprints, never quotations. */
+export const MEMORY_TICKET_READ_DDL = `
+CREATE TABLE IF NOT EXISTS memory_ticket_read (
+  ticket_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  goal_id TEXT NOT NULL,
+  workspace_version INTEGER NOT NULL,
+  statements TEXT NOT NULL,
+  PRIMARY KEY(ticket_id,user_id,goal_id)
+);
+`

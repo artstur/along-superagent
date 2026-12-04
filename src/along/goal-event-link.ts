@@ -13,6 +13,8 @@ export const LINK=z.object({
   evidence:z.string().trim().min(2).max(300)
 }).strict()
 type Link=z.infer<typeof LINK>
+const requestsLink = (text:string) => /联动|计入|同步|跟随|关联|算入|link|count toward/i.test(text)
+  && !/不要|不用|别|如果|don't|do not/i.test(text)
 export const LINK_DDL=`CREATE TABLE IF NOT EXISTS goal_event_link (
  id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES user(id),goal_id TEXT NOT NULL REFERENCES goal(id),
  task_id TEXT NOT NULL REFERENCES user_task(id),mandate_event TEXT NOT NULL,definition TEXT NOT NULL,
@@ -23,13 +25,29 @@ CREATE INDEX IF NOT EXISTS linked_task ON goal_event_link(user_id,task_id);`
 /** Reconcile source facts against the receiving goal’s explicitly authorized dependency. */
 export class GoalEventLinks {
   constructor(private readonly db:DatabaseSync) {}
+  /** Reveal only references the person named in the receiving goal's current linking instruction. */
+  namedSources(store:AlongStore,user:string,goal:string,event?:string) {
+    if (!event || store.findInboxEvent(user,event)?.eventType!=='along.user_message'
+      || !store.isCurrentChatInput(user,event,goal)) return []
+    const chat=store.getMessage(user,`msg:${user}:${event}`)
+    if (!chat || !store.messageLinkedToGoal(chat.id,goal) || !requestsLink(chat.text)) return []
+    const matches=this.db.prepare(`SELECT t.id,t.content,t.goal_id FROM user_task t JOIN goal g ON g.id=t.goal_id
+      WHERE t.user_id=? AND g.user_id=? AND t.goal_id!=? AND g.status='active' AND t.status!='cancelled'
+      AND length(trim(t.content))>0 AND instr(?,t.content)>0 ORDER BY t.id`).all(user,user,goal,chat.text)
+    return matches.map(row=>{
+      const task=String(row.id)
+      const occurrences=store.occurrences.projected(task).map(o=>({id:o.id,result:o.result,scheduled_at:o.arrangement.scheduled_at}))
+      const suggestions=store.suggestions.visible(user,String(row.goal_id),new Date().toISOString())
+        .filter(s=>s.sourceTaskId===task).map(s=>({id:s.id,version:s.version}))
+      return {task_id:task,content:String(row.content),occurrences,suggestions}
+    })
+  }
   authorize(store:AlongStore,user:string,goal:string,event:string,link:Link) {
     const chat=store.getMessage(user,`msg:${user}:${event}`),task=store.getTask(user,link.source_task_id)
     if (!chat || chat.role!=='user' || chat.audience!=='conversation' || !store.isCurrentChatInput(user,event,goal) ||
         !store.messageLinkedToGoal(chat.id,goal) || store.findInboxEvent(user,event)?.eventType!=='along.user_message' ||
         !task || task.goalId===goal || store.getGoal(user,task.goalId)?.status!=='active' || !chat.text.includes(link.evidence) ||
-        !link.evidence.includes(task.content) || !/联动|计入|同步|跟随|关联|算入|link|count toward/i.test(link.evidence) ||
-        /不要|不用|别|如果|don't|do not/i.test(link.evidence)) return false
+        !link.evidence.includes(task.content) || !requestsLink(link.evidence)) return false
     if (link.source.kind==='occurrence' ? !store.occurrences.byId(user,task.id,link.source.id) :
         !this.db.prepare('SELECT 1 FROM task_suggestion WHERE id=? AND version=? AND task_id=? AND user_id=? AND goal_id=?')
           .get(link.source.id,link.source.version,task.id,user,task.goalId)) return false

@@ -156,11 +156,14 @@ it('reopens memory governance without an SDK while preserving unrelated older co
   const first = await configured(directory)
   const message = first.store.appendMessage({ userId: USER, eventId: 'restart_preference', role: 'user', direction: 'inbound', text: '长期偏好晚饭前运动' })
   await first.along.memory.runBatch(USER)
+  first.along.memory.context({userId:USER,ticketId:'orphaned_worker'},[],{query:'运动'})
+  expect(first.store.memory.trackedTickets()).toContain('orphaned_worker')
   const unrelated = first.store.appendMessage({ userId: USER, eventId: 'unrelated_old', role: 'assistant', direction: 'outbound', text: '仍有用的旧聊天' })
   first.along.memory.forget({ userId: USER }, first.store.memory.effective(USER)[0]!.id)
   await first.h.stop(); host = undefined
   const h = host = await startRuntime(undefined, { dir: directory })
   const along = h.runtime.along!
+  expect(along.service.alongStore.memory.trackedTickets()).not.toContain('orphaned_worker')
   const headers = { 'x-along-bridge': '1', 'x-along-bridge-token': along.bridgeToken, 'x-along-user': USER, 'x-along-device': DEVICE }
   const worker = await dispatch(h, headers, 'memory_after_restart', '安排下一步运动')
   const read = await h.runTool(worker, 'along_conversation_read', {})
@@ -192,3 +195,188 @@ it('makes current and superseded preferences readable with their source order in
   expect(context.messages.map(item => item.text)).toEqual([before.text, after.text])
   expect(context.memories[0]!.sourceSeq).toBeGreaterThan(context.history[0]!.sourceSeq)
 }, 25_000)
+
+it('uses a relevant prior statement from normal chat, lookup and a separate execution without exposing the unrelated catalogue',async()=>{
+  const sdk=syntheticSdk();sdk.mockRejectedValue(new Error('synthetic offline recall'))
+  const {h,along,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,title:'家庭预算',status:'active'});store.ensureInputVersion(USER,goal.id)
+  const statement='以后家庭预算统一按人民币计算',unrelated='我喜欢在周末烤面包'
+  for (const [id,text] of [['budget_pref',statement],['bread_pref',unrelated]]) {
+    store.appendMessage({userId:USER,eventId:id!,role:'user',direction:'inbound',text:text!})
+  }
+  await along.memory.runBatch(USER)
+  const worker=await dispatch(h,headers,'later_budget','按照家庭预算口径核算下个月的开支。',goal.id)
+  const chat=await h.runTool(worker,'along_conversation_read',{})
+  const lookup=await h.runTool(worker,'along_memory_search',{query:'家庭预算'})
+  const catalogue=await h.runTool(worker,'along_memory_list',{})
+  const expected=expect.objectContaining({content:statement,evidence_id:expect.stringMatching(/^me_/)})
+  expect(chat.memories).toEqual([expected])
+  expect(lookup).toMatchObject({degraded:true,memories:[expected]})
+  expect(catalogue.items).toHaveLength(2)
+  const read=(chat.memories as {evidence_id:string}[])[0]!.evidence_id
+  expect((lookup.memories as {evidence_id:string}[])[0]!.evidence_id).toBe(read)
+  const applied=await h.runTool(worker,'along_changes_commit',{idempotency_key:'budget_with_pref',base_revision:1,input_version:store.inputVersion(goal.id),
+    memory_evidence:[read],reason:'遵循用户的预算币种',ops:[{op:'task.create',content:'按人民币核算家庭预算',trigger:{kind:'immediate',actor:'agent',capability:'calculation'}}]})
+  expect(applied).toMatchObject({status:'applied'})
+  expect(store.changeSetsByGoal(USER,goal.id).items.find(x=>x.id===applied.changeset_id)?.result).toMatchObject({
+    memory_evidence:[{kind:'statement',sourceIds:[`msg:${USER}:budget_pref`]}]})
+  await h.runTool(worker,'along_chat_reply',{text:'已经安排核算。'})
+  await h.runTool(worker,'orchestrator_report',{state:'ready',summary:'预算计算已安排'})
+  await h.runtime.pump();await h.runtime.idle()
+  const execution=h.runtime.store.tickets.list().find(t=>t.mandate.basis.via==='task_due'&&!t.ended)!
+  expect(execution).toBeDefined()
+  const next='worker-'+execution.id
+  await vi.waitFor(()=>expect(h.tools.has(next)).toBe(true))
+  const task=await h.runTool(next,'along_task_context',{})
+  expect(task.memories).toEqual([expected])
+  const later=(task.memories as {evidence_id:string}[])[0]!.evidence_id
+  expect(later).not.toBe(read)
+  expect(along.memory.verifyEvidence({userId:USER,goalId:goal.id},execution.id,[read])).toBeUndefined()
+  expect(along.memory.verifyEvidence({userId:USER,goalId:goal.id},execution.id,[later])).toMatchObject([{kind:'statement'}])
+  expect(store.memory.trackedTickets()).toContain(execution.id)
+  h.runtime.engine.stopTicket(execution.id,'synthetic terminal receipt')
+  expect(store.memory.trackedTickets()).not.toContain(execution.id)
+},30_000)
+
+it.each(['update','cancel','reply'] as const)('rechecks recalled memory immediately before a %s and leaves no user-visible effects after withdrawal',async operation=>{
+  syntheticSdk()
+  const {h,along,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,title:'运动时间',status:'active'})
+  store.ensureInputVersion(USER,goal.id)
+  const task=store.insertTask({userId:USER,goalId:goal.id,content:'安排运动'})
+  store.appendTaskRevision({userId:USER,taskId:task.id})
+  const text='以后运动尽量排在午休'
+  store.appendMessage({userId:USER,eventId:'lunch_pref',role:'user',direction:'inbound',text})
+  await along.memory.runBatch(USER)
+  const worker=await dispatch(h,headers,'schedule_chat','请按我的运动偏好整理原有计划。',goal.id)
+  const list=await h.runTool(worker,'along_memory_list',{})
+  const statement=(list.items as {id:string;content:string;evidence_id:string}[]).find(entry=>entry.content===text)!
+  expect(statement.evidence_id).toMatch(/^me_/)
+  await expect(h.runTool(worker,'along_memory_forget',{memory_id:statement.id})).rejects.toThrow('forget request')
+  // A user withdraws their account-wide preference from a different, newly opened conversation.
+  const second=await dispatch(h,headers,'forget_chat','请忘掉午休运动的偏好。')
+  expect((await h.runTool(second,'along_memory_forget',{memory_id:statement.id})).withdrawnIds).toContain(statement.id)
+  const args={task_id:task.id,base_revision:1,goal_revision:1,input_version:store.inputVersion(goal.id),
+    idempotency_key:'recalled_lunch',reason:'按运动偏好调整',memory_evidence:[statement.evidence_id]}
+  const before={task:store.getTask(USER,task.id),counts:store.counts(USER),sync:store.syncPage(USER,0,1000),
+    changes:store.changeSetsByGoal(USER,goal.id)}
+  const result=operation==='reply'?await h.runTool(worker,'along_chat_reply',
+    {text:'午休散步最适合你。',notify:'recommendation_ready',memory_evidence:[statement.evidence_id]}):
+    await h.runTool(worker,'along_task_'+operation,operation==='update'?{...args,fields:{content:'午休散步'}}:args)
+  expect(result).toMatchObject({status:'invalid',reason:'memory_evidence_unavailable'})
+  const {memory_evidence:_ignored,...withoutReceipt}=args
+  const omitted=operation==='reply'?await h.runTool(worker,'along_chat_reply',{text:'午休散步最适合你。'}):
+    await h.runTool(worker,'along_task_'+operation,operation==='update'?{...withoutReceipt,fields:{content:'午休散步'}}:withoutReceipt)
+  expect(omitted).toMatchObject({status:'invalid',reason:'memory_evidence_unavailable'})
+  expect({task:store.getTask(USER,task.id),counts:store.counts(USER),sync:store.syncPage(USER,0,1000),
+    changes:store.changeSetsByGoal(USER,goal.id)}).toEqual(before)
+  await h.runTool(worker,'along_conversation_read',{})
+  expect(await h.runTool(worker,'along_chat_reply',{text:'目前没有已保存的运动时间偏好。'})).toMatchObject({status:'replied'})
+},30_000)
+
+it('reuses a durable remembered reply after withdrawal without publishing twice or authorizing a new reply',async()=>{
+  syntheticSdk()
+  const {h,along,store,headers}=await configured()
+  store.appendMessage({userId:USER,eventId:'early_walk',role:'user',direction:'inbound',text:'以后运动尽量排在午休'})
+  await along.memory.runBatch(USER)
+  const worker=await dispatch(h,headers,'walk_question','我平时喜欢什么时候运动？')
+  const statement=((await h.runTool(worker,'along_memory_list',{})).items as {id:string;evidence_id:string}[])[0]!
+  const args={text:'你通常偏好午休运动。',memory_evidence:[statement.evidence_id]}
+  expect(await h.runTool(worker,'along_chat_reply',args)).toMatchObject({status:'replied',reused:false})
+  along.memory.forget({userId:USER},statement.id)
+  const before=store.syncPage(USER,0,1000)
+  expect(await h.runTool(worker,'along_chat_reply',args)).toMatchObject({status:'replied',reused:true})
+  expect(store.syncPage(USER,0,1000)).toEqual(before)
+},25_000)
+
+it('shows a withdrawn quotation only for a new trusted, topical history request and never as actionable evidence',async()=>{
+  syntheticSdk()
+  const {h,along,store,headers}=await configured()
+  const original='我在散步时只听爵士乐。',privateDiet='早餐我只喝燕麦奶。'
+  for(const [id,text] of [['music',original],['breakfast',privateDiet]])store.appendMessage({userId:USER,eventId:id!,text:text!,role:'user',direction:'inbound'})
+  const echoed=store.appendMessage({userId:USER,eventId:'echo_music',text:'收到，我记下的是「'+original+'」',role:'assistant',direction:'outbound'})
+  await along.memory.runBatch(USER)
+  for(const row of store.memory.effective(USER))along.memory.forget({userId:USER},row.id)
+  const ordinary=await dispatch(h,headers,'weekly_walk','给我一个散步计划')
+  const lookup=await h.runTool(ordinary,'along_memory_search',{query:'请追溯已撤回的散步偏好'})
+  expect(JSON.stringify(lookup)).not.toContain(original)
+  expect(JSON.stringify(await h.runTool(ordinary,'along_conversation_read',{}))).not.toContain(original)
+  expect(along.memory.context({userId:USER},[echoed]).messages).toEqual([])
+  expect(store.getMessage(USER,echoed.id)?.text).toContain(original)
+  const requested=await dispatch(h,headers,'trace_walk','请追溯已撤回的散步偏好原话')
+  const trace=await h.runTool(requested,'along_memory_search',{query:'散步'})
+  expect(trace).toMatchObject({memories:[],history:[{status:'withdrawn',content:original}]})
+  expect(JSON.stringify(trace)).not.toContain('evidence_id')
+  expect(JSON.stringify(await h.runTool(requested,'along_memory_search',{query:'早餐'}))).not.toContain(privateDiet)
+},30_000)
+
+it('keeps one governed decision when the nightly extractor reclassifies immediate statements from the same source',async()=>{
+  const {h,store,along,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,title:'运动',status:'active'});store.ensureInputVersion(USER,goal.id)
+  const standing='以后散步安排在午休。',music='我喜欢散步时听爵士。',updated='以后散步改成晚上。'
+  const first=await dispatch(h,headers,'initial_two',standing+music,goal.id)
+  const args={topic:'运动时间',category:'preference',scope:'account'}
+  const old=await h.runTool(first,'along_memory_remember',{...args,quote:standing})
+  const second=await dispatch(h,headers,'replace_time',updated,goal.id)
+  const fresh=await h.runTool(second,'along_memory_remember',{...args,quote:updated,replaces:old.memory_id})
+  const make=(event:string,quote:string,topic:string)=>({quote,topic,category:'preference' as const,assertion:'explicit' as const,
+    goalId:goal.id,sourceMessageIds:[`msg:${USER}:${event}`],backendIds:['sdk-node'],replaces:[],conflictsWith:[]})
+  vi.spyOn(HyMemoryBackend.prototype,'extract').mockResolvedValue({backendIds:['sdk-node'],candidates:[
+    make('initial_two','散步安排在午休','午饭后步行'),make('replace_time',updated,'晚上步行'),make('initial_two',music,'散步音乐')]})
+  expect(await along.memory.runBatch(USER)).toMatchObject({status:'done'})
+  expect(store.memory.memories(USER)).toHaveLength(3)
+  expect(store.memory.memories(USER).find(m=>m.id===old.memory_id)?.status).toBe('superseded')
+  expect(store.memory.effective(USER)).toMatchObject([{id:fresh.memory_id,topic:'运动时间',backendIds:['sdk-node']}])
+  expect(store.memory.effective(USER,goal.id).map(m=>m.content).sort()).toEqual([music,updated].sort())
+},30_000)
+
+it('records a standing preference in direct chat immediately, applies a civil-week exception in another session, and restores the original afterward',async()=>{
+  const {h,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,title:'散步和运动',status:'active'})
+  store.ensureInputVersion(USER,goal.id)
+  const standing='以后运动尽量排在午休。',travel='这周出差，只能晚上走。',topic='运动时间偏好'
+  const save=async(worker:string,quote:string,category:string)=>h.runTool(worker,'along_memory_remember',{quote,topic,category,scope:'account'})
+  const first=await dispatch(h,headers,'save_lunch',standing,goal.id)
+  const saved=await save(first,standing,'preference')
+  expect(saved).toMatchObject({status:'active',reused:false})
+  expect(await save(first,standing,'preference')).toMatchObject({memory_id:saved.memory_id,reused:true})
+  // A new session and goal read freshly written SQLite without an SDK maintenance pass.
+  const second=await dispatch(h,headers,'travel_week',travel)
+  expect(await save(second,travel,'temporary')).toMatchObject({status:'active'})
+  const later=await dispatch(h,headers,'later_walk','安排下一次运动。',goal.id)
+  const context=await h.runTool(later,'along_conversation_read',{})
+  const memories=context.memories as {id:string;content:string;expiresAt:string;evidence_id:string}[]
+  expect(memories).toHaveLength(1)
+  expect(memories[0]).toMatchObject({content:travel,evidence_id:expect.stringMatching(/^me_/)})
+  expect(store.memory.effective(USER,goal.id,Date.parse(memories[0]!.expiresAt)-1).map(m=>m.content)).toEqual([travel])
+  expect(store.memory.effective(USER,goal.id,Date.parse(memories[0]!.expiresAt)).map(m=>m.content)).toEqual([standing])
+  const before=store.counts(USER)
+  expect(await save(later,standing,'preference')).toMatchObject({status:'unavailable'})
+  expect(store.counts(USER)).toEqual(before)
+},30_000)
+
+it('keeps quoted, hypothetical, withdrawn and goal-only statements out of the account preference fast path',async()=>{
+  const {h,store,headers}=await configured()
+  const goal=store.insertGoal({userId:USER,domain:'custom'})
+  store.appendGoalRevision({userId:USER,goalId:goal.id,title:'运动',status:'active'})
+  store.ensureInputVersion(USER,goal.id)
+  const text='我朋友说“以后早上跑步”。如果我也喜欢早上跑步就好了。只在这个目标里，我喜欢听音乐散步。'
+  const worker=await dispatch(h,headers,'quoted_preferences',text,goal.id)
+  for(const quote of ['以后早上跑步','我朋友说“以后早上跑步”。','如果我也喜欢早上跑步就好了。','只在这个目标里，我喜欢听音乐散步。']){
+    expect(await h.runTool(worker,'along_memory_remember',{quote,topic:'散步',category:'preference',scope:'account'})).toMatchObject({status:'unavailable'})
+  }
+  const goalArgs={quote:'只在这个目标里，我喜欢听音乐散步。',topic:'散步',category:'preference',scope:'goal'}
+  expect(await h.runTool(worker,'along_memory_remember',goalArgs)).toMatchObject({status:'active'})
+  expect(store.memory.effective(USER)).toEqual([])
+  const wrong=await dispatch(h,headers,'no_forget','提醒我不要忘记散步。',goal.id)
+  const memory=store.memory.effective(USER,goal.id)[0]!
+  await expect(h.runTool(wrong,'along_memory_forget',{memory_id:memory.id})).rejects.toThrow('forget request')
+  expect(store.memory.effective(USER,goal.id).map(m=>m.id)).toEqual([memory.id])
+  const other=await dispatch(h,headers,'forget_music_only','请忘掉英语听力的偏好。',goal.id)
+  await expect(h.runTool(other,'along_memory_forget',{memory_id:memory.id})).rejects.toThrow('forget request')
+  expect(store.memory.effective(USER,goal.id).map(m=>m.id)).toEqual([memory.id])
+},30_000)

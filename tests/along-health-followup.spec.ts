@@ -517,9 +517,10 @@ it('splits one summary across two goals, allows read-only coordination, and cont
   for (const t of tickets) await vi.waitFor(() => expect(h.tools.has(`worker-${t.id}`)).toBe(true), { timeout: 10_000 })
   const a = `worker-${first.id}`,
     b = `worker-${second.id}`
-  expect(await h.runTool(a, 'along_goal_overview', {})).toMatchObject({
-    goals: expect.arrayContaining([{ goal_id: other.id, title: '改善睡眠', status: 'active', tasks: [] }])
-  })
+  const overview = await h.runTool(a, 'along_goal_overview', {})
+  expect(overview).toMatchObject({ goals: [{goal_id:goal.id,status:'active'}], named_sources:[] })
+  expect(JSON.stringify(overview)).not.toContain('改善睡眠')
+  expect(JSON.stringify(overview)).not.toContain(other.id)
   await expect(h.runTool(a, 'along_goal_read', { goal_id: other.id })).rejects.toThrow('outside this work')
   await h.runTool(a, 'along_health_read', {})
   await h.runTool(b, 'along_health_read', {})

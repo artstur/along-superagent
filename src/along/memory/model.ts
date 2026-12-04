@@ -16,11 +16,11 @@ export const MemoryCandidateSchema = z.object({
 }).strict()
 export type MemoryCandidate = z.infer<typeof MemoryCandidateSchema>
 export type MemoryStatus = 'active' | 'candidate' | 'conflict' | 'superseded' | 'withdrawn'
-export interface MemorySource { id: string; text: string; seq: number; goalIds: string[]; feedbackGoalId?: string }
+export interface MemorySource { id: string; text: string; seq: number; goalIds: string[]; feedbackGoalId?: string; receivedAt?:string; timezone?:string }
 export interface GovernedMemory {
   id: string; userId: string; content: string; topic: string; goalId?: string; expiresAt?: string
   status: MemoryStatus; revision: number; sourceMessageIds: string[]; sourceSeq: number
-  backendIds: string[]; category: 'preference' | 'fact'; assertion: MemoryCandidate['assertion']
+  backendIds: string[]; category: 'preference' | 'fact' | 'temporary'; assertion: MemoryCandidate['assertion']
 }
 export interface UsedMemoryEvidence {
   id: string
