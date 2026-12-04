@@ -28,10 +28,12 @@ import { TaskReviewError } from './task-repair.ts'
 import { LOCATION_EVENT_TYPE } from './event-contract.ts'
 import { acceptLocation } from './location.ts'
 import { SourceStateError } from './source-state.ts'
+import { ContinuityError, type ContinuityRuntime } from './continuity.ts'
 
 /** What the Runtime assembly hands this API: the business service (503 until assembled), the bridge token read
  * from `alongBridgeTokenFile`, and the Settings facade used to add the paired user to `sources.along.allowed`. */
 export interface AlongApiHost {
+  readonly continuity?:ContinuityRuntime
   /** The assembled Along business service; `undefined` until the local-deployment assembly finishes → 503. */
   readonly along?: AlongService
   /** Reports whether the Runtime is accepting work into the Engine through the registered Along Source. */
@@ -203,7 +205,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   // Match readiness before the goal-ID route. The listener and store may be up before the Source can take work.
   if (method === 'GET' && path === 'goals/along-status-probe') {
     if (!host.along || !host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
-    return ok({ service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1,
+    return ok({ service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, continuity: 1,
       workspaceVersion: host.along.alongStore.workspace(identity.userId).version })
   }
   if (method === 'POST' && path === 'pairing') return registerPairing(host, identity, await body())
@@ -211,6 +213,25 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
+  if(method==='POST'&&['requests/status','requests/resume','results/status','results/seen'].includes(path)) {
+    const raw=await body()
+    if(claimsIdentity(raw))throw new AlongApiError(400,'identity_in_body')
+    const id=z.string().min(1).max(128),revision=z.string().regex(/^[a-f0-9]{64}$/),workspace_version=z.int().nonnegative()
+    const schema=path==='requests/status'?z.strictObject({event_ids:z.array(id.regex(EVENT_ID_SHAPE)).min(1).max(50),workspace_version}):
+      path==='requests/resume'?z.strictObject({event_id:id.regex(EVENT_ID_SHAPE),workspace_version,revision}):
+      path==='results/status'?z.strictObject({task_ids:z.array(id).min(1).max(50),workspace_version}):
+      z.strictObject({task_id:id,result_id:id,result_revision:revision,workspace_version})
+    const input=schema.parse(raw)
+    store.userProfile(identity)
+    if('event_ids' in input)return ok({version:1,items:store.continuity.requests(identity.userId,input.event_ids,input.workspace_version,host.continuity)})
+    if('event_id' in input) {
+      if(!host.ready()||!host.continuity)throw new AlongApiError(503,'along_source_not_ready')
+      const item=store.continuity.resume(identity.userId,input.event_id,input.workspace_version,input.revision,host.continuity)
+      host.requestPass?.();return ok({version:1,item})
+    }
+    if('task_ids' in input)return ok({version:1,items:store.continuity.results(identity.userId,input.task_ids,input.workspace_version)})
+    return ok(store.atomic(()=>({version:1,status:store.continuity.seen(identity.userId,input.task_id,input.result_id,input.result_revision,input.workspace_version)})))
+  }
   if (method === 'POST' && path === 'location-events') return receiptResponse(acceptLocation(store, identity, await body()))
   if (method === 'POST' && path === 'memory/document') {
     z.strictObject({}).parse(await body())
@@ -329,6 +350,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
 /** Maps any route error to the contract's status codes; missing and not-owned share one 404 body (BC-07-05),
  * internals never leak into the body the Host may relay to the phone. */
 function failure(error: unknown): AlongSourceResponse {
+  if(error instanceof ContinuityError)return {status:error.status,body:{error:error.code}}
   if (error instanceof OwnershipError) return { status: 404, body: { error: 'not_found' } }
   if (error instanceof TaskReviewError) return {status:400,body:{error:error.code}}
   if (error instanceof SourceStateError) return { status: 400, body: { error: error.code } }

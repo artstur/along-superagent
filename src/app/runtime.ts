@@ -62,6 +62,7 @@ import { ALONG_SOURCE, createWorkLink, eventIdFromTriggerId, type WorkLinkModule
 import { HealthFollowup } from '../along/health.ts'
 import { researchWeb, researchCapability } from '../along/web-research.ts'
 import { AlongMaintenance } from '../along/maintenance.ts'
+import type { ContinuityRuntime } from '../along/continuity.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -254,6 +255,7 @@ export class Runtime extends Service implements SourceHost {
           }
           along.maintenance.tick()
           along.healthFollowup.tick()
+          if(!this.paused()&&this.alongSourceAvailable())workspace.continuity.tick(this.continuityRuntime())
         }
         engine.evaluateDue()
         evals.set(evalsHealth(store))
@@ -367,11 +369,34 @@ export class Runtime extends Service implements SourceHost {
       this.ctx.logger.warn('along workspace ticket cleanup: %s', String(error))
     }
   }
-  /** The loopback API's host view: the assembled facade (503 before it exists), the bridge token and the Settings
-   * facade that adds a paired user to `sources.along.allowed` (design §2.4.1). */
+  /** Read only durable execution facts; recovery uses the existing Engine and current policy. */
+  private continuityRuntime():ContinuityRuntime {
+    const routing=(userId:string,eventId:string)=>{
+      const trigger=this.store.triggers.get(`along:${userId}:${eventId}`)
+      if(!trigger||!trigger.human||trigger.actor.source!==ALONG_SOURCE||trigger.actor.id!==userId)return undefined
+      const disposition=this.store.triggers.disposition(trigger.id),thread=this.store.threads.get(`${ALONG_SOURCE}:${trigger.threads[0]!.id}`)
+      const decision=disposition?.decisionId?this.store.decisions.get(disposition.decisionId):undefined
+      const live=thread?.evaluating?.triggerIds.includes(trigger.id)
+      const state=disposition?.filtered?'filtered':live?'evaluating':thread?.pending.includes(trigger.id)?'queued':
+        decision?.triggerIds.includes(trigger.id)&&decision.kind==='unavailable'?'unavailable':decision?.kind==='ignore'||decision?.kind==='stop'?'declined':'queued'
+      return {state:state as 'queued'|'evaluating'|'unavailable'|'declined'|'filtered',at:decision?.at??disposition?.at??trigger.at,
+        revision:live?thread!.evaluating!.id:decision?.id??trigger.id,
+        canResume:!this.paused()&&this.alongSourceAvailable()&&!!thread&&settingsPolicy(this.store.settings(),this.sources).gate(trigger,thread,[]).admissible}
+    }
+    return {
+      routing,
+      reevaluate:(userId,eventId)=>{if(routing(userId,eventId)?.canResume)this.engine.reevaluate(`along:${userId}:${eventId}`)},
+      tickets:userId=>this.store.tickets.idsForActor(ALONG_SOURCE,userId).flatMap(id=>{const t=this.store.tickets.get(id);return t?[t]:[]}),
+      permitted:ticket=>!this.paused()&&this.alongSourceAvailable()&&settingsPolicy(this.store.settings(),this.sources).revalidate(ticket.mandate),
+      retry:ticketId=>{this.engine.retryTicket(ticketId)},
+      continue:(ticketId,key,text)=>this.engine.noteOnce(ticketId,key,text),
+      resume:(ticketId,triggerId)=>{this.engine.attach(ticketId,triggerId,'Finish the missing direct reply of this original request within its existing mandate.')},
+    }
+  }
+  /** Authenticated Host bridge with server-bound scope; the management plane remains private. */
   private alongApiHost(): AlongApiHost {
     const runtime = this
-    return { get along() { return runtime.along?.service },
+    return { get along() { return runtime.along?.service }, continuity:this.continuityRuntime(),
       ready: () => runtime.alongPumpStop !== undefined && runtime.alongSourceAvailable(),
       workspaceTicketIds: userId => runtime.store.tickets.idsForActor(ALONG_SOURCE, userId),
       goalTicketIds: (userId, goalId) => {
