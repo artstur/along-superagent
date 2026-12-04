@@ -3,6 +3,7 @@ import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
+import {AlongStore} from '../src/along/store.ts'
 import {Store} from '../src/app/store.ts'
 
 const userId='u_1234abcd', deviceId='d_1234abcd'
@@ -26,9 +27,9 @@ async function setup(dir?:string){
     store.appendTaskRevision({userId,taskId:task.id})
     return {goalId:g.id,taskId:task.id}
   }
-  function remember(eventId:string,quote:string,expiresAt?:string){
+  function remember(eventId:string,quote:string,expiresAt?:string,topic='运动时间'){
     const msg=store.appendMessage({userId,eventId,role:'user',direction:'inbound',text:quote})
-    return store.atomic(()=>store.memory.save(userId,{topic:'运动时间',quote,assertion:'explicit',category:expiresAt?'temporary':'preference',expiresAt,
+    return store.atomic(()=>store.memory.save(userId,{topic,quote,assertion:'explicit',category:expiresAt?'temporary':'preference',expiresAt,
       sourceMessageIds:[msg.id],backendIds:[],replaces:[],conflictsWith:[]},msg.seq,[],'active'))
   }
   const tickets=()=>h.runtime.store.tickets.list().filter(t=>String(t.mandate.basis.via)==='memory_review')
@@ -61,6 +62,10 @@ it('moves only a delegated clock with cited evidence and rejects stale work befo
     f.store.appendTaskRevision({userId,taskId:item.taskId,scheduledAt:old})
     f.store.health.savePlan(item.taskId,{state:'scheduled',source,explanation:'原安排',repeat:'once',timezone:'Asia/Shanghai'})
   }
+  const direct='散步时间你可以根据我的行程自动调整。'
+  f.h.runtime.along!.service.acceptEvent({event_id:'delegate_clock',schema_version:'1',event_type:'along.user_message',goal_id:match.goalId,occurred_at:new Date().toISOString(),timezone:'Asia/Shanghai',
+    payload:{event_type:'along.user_message',text:direct}},{userId,deviceId})
+  f.store.markDelivered('along:'+userId+':delegate_clock',new Date().toISOString())
   f.remember('lunch','平时午休运动')
   const exception=f.remember('trip','本周出差期间只能晚上运动',new Date(Date.now()+5*86400000).toISOString())
   await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
@@ -78,7 +83,7 @@ it('moves only a delegated clock with cited evidence and rejects stale work befo
   await f.h.runTool(session,'orchestrator_report',{state:'ready',summary:'已复评。'})
   f.store.memory.forget(userId,exception.id)
   await f.pump()
-  expect(f.store.messagesByGoal(userId,match.goalId).items).toHaveLength(0)
+  expect(f.store.messagesByGoal(userId,match.goalId).items.map(m=>m.text)).toEqual([direct])
 })
 it('recovers after restart, invalidates an in-flight read on correction and wakes an expired local exception once',async()=>{
   const f=await setup(),match=f.goal('运动安排','散步'),old=f.remember('lunch','平时午休运动')
@@ -107,15 +112,20 @@ it('recovers after restart, invalidates an in-flight read on correction and wake
 })
 it('offers one same-occurrence choice without a peer conflict and removes it when its basis expires',async()=>{
   const f=await setup(),match=f.goal('运动安排','傍晚散步')
+  f.goal('日语阅读','整理生词卡片')
   const task=f.store.getTask(userId,match.taskId)!,future=(hours:number)=>new Date(Date.now()+hours*3600000).toISOString()
   f.store.triggers.put(task,{kind:'waiting',actor:'user',capability:'reminder',resume:'user_input',reason:'等待本次完成记录'},f.store.inputVersion(match.goalId))
   f.store.occurrences.planOnce(userId,task.id,{title:'散步',detail:'轻松散步',scheduled_at:future(24),prepare_at:future(23),action_at:future(24),confirm_until:future(30)},'Asia/Shanghai')
   const item=f.store.getTask(userId,task.id)!.occurrence!
-  f.remember('trip','本周出差只能晚间运动',future(72))
+  f.store.health.savePlan(task.id,{state:'scheduled',source:'agent',repeat:'once',explanation:'根据上次规划选择时间',timezone:'Asia/Shanghai'})
+  f.remember('trip','出差只在饭后有空。',future(72),'在途可用窗口')
   await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
   const session='worker-'+f.tickets()[0]!.id
   await vi.waitFor(()=>expect(f.h.tools.has(session)).toBe(true))
-  const context=await f.h.runTool(session,'along_memory_review_context',{}) as {current_statements:{evidence_id:string}[]}
+  const context=await f.h.runTool(session,'along_memory_review_context',{}) as {tasks:{id:string;clock_change_authorized:boolean}[];current_statements:{evidence_id:string}[]}
+  expect(context.tasks).toMatchObject([{id:task.id,clock_change_authorized:false}])
+  expect(await f.h.runTool(session,'along_task_update',{task_id:task.id,base_revision:task.currentRevision,goal_revision:f.store.getGoal(userId,match.goalId)!.currentRevision,
+    input_version:f.store.inputVersion(match.goalId),idempotency_key:'no_time_grant',reason:'行程变化',fields:{scheduled_at:future(27)},memory_evidence:[context.current_statements[0]!.evidence_id]})).toMatchObject({status:'invalid',reason:'memory_review_clock_not_delegated'})
   const args={task_id:task.id,occurrence_id:item.id,revision:item.revision,input_version:f.store.inputVersion(match.goalId),scheduled_at:future(27),memory_evidence:[context.current_statements[0]!.evidence_id]}
   expect(await f.h.runTool(session,'along_schedule_suggest',args)).toMatchObject({status:'suggested'})
   expect(await f.h.runTool(session,'along_schedule_suggest',args)).toMatchObject({status:'unchanged'})
@@ -125,4 +135,41 @@ it('offers one same-occurrence choice without a peer conflict and removes it whe
   f.store.memory.forget(userId,f.store.memory.memories(userId)[0]!.id)
   f.store.atomic(()=>f.store.coordination.reconcile(userId,new Date().toISOString()))
   expect(f.store.suggestions.visible(userId,match.goalId,new Date().toISOString())).toHaveLength(0)
+})
+it('stages on v27, activates v28, then returns to standby on the same file without rewinding user actions',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'along-review-bridge-'));directories.push(dir)
+  const file=join(dir,'source.sqlite'),goalId='g_existing'
+  const scope={sourceUserId:userId,sourceDeviceId:deviceId,goalIds:[goalId],migrationId:'memory-bridge-test',
+    targetOrigin:'https://along.example.com',createdAt:new Date().toISOString(),activationPermitSHA256:'a'.repeat(64),hostCompanionSHA256:'b'.repeat(64)}
+  let store=new AlongStore(file,true)
+  try {
+    store.assertUser(userId,deviceId)
+    store.insertGoal({userId,goalId,domain:'custom'});store.appendGoalRevision({userId,goalId,title:'既有目标',status:'active'})
+    const task=store.insertTask({userId,goalId,content:'散步'});store.appendTaskRevision({userId,taskId:task.id})
+    const remember=(id:string)=>{
+      const m=store.appendMessage({userId,eventId:id,role:'user',direction:'inbound',text:id+'散步'})
+      store.atomic(()=>store.memory.save(userId,{quote:m.text,topic:'散步',category:'fact',assertion:'explicit',sourceMessageIds:[m.id],backendIds:[],replaces:[],conflictsWith:[]},m.seq,[],'active'))
+    }
+    remember('before')
+    const packet27=store.exportPersonalHandoff(scope)
+    expect(packet27.manifest.schemaVersion).toBe(27)
+    const cold=new AlongStore(join(dir,'standby-cold.sqlite'),true)
+    try{cold.importPersonalHandoff(packet27);expect(cold.exportPersonalHandoff(scope)).toEqual(packet27)}finally{cold.close()}
+    store.close();store=new AlongStore(file,false)
+    expect(store.exportPersonalHandoff(scope).manifest.schemaVersion).toBe(28)
+    store.close();store=new AlongStore(file,true)
+    remember('during_rollback')
+    store.atomic(()=>store.memoryReviews.prepare(new Date().toISOString()))
+    expect(store.health.pending()).toHaveLength(0)
+    expect(store.memory.memories(userId)).toHaveLength(2)
+    store.close();store=new AlongStore(file,false)
+    store.atomic(()=>store.memoryReviews.prepare(new Date().toISOString()))
+    expect(store.health.pending().map(d=>d.memoryReview?.tasks.map(t=>t.id))).toEqual([[task.id]])
+    const d=store.health.pending()[0]!
+    store.memoryReviews.context(d,'bridge_test')
+    store.memoryReviews.finish({...d,readSnapshot:[]},{outcome:'keep',reason:'原安排合适。'})
+    const packet28=store.exportPersonalHandoff(scope)
+    store.close();store=new AlongStore(file,true)
+    expect(store.exportPersonalHandoff(scope)).toEqual(packet28)
+  } finally {store.close()}
 })

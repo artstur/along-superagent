@@ -6,6 +6,14 @@ This is the developer guide to the implementation. It maps the concepts in [001 
 
 A governed statement revision and its wake token commit together in `along.sqlite`. The existing follow-up pump groups tokens by account, active goal and affected open task. A temporary exception keeps its expiry instant in the same outbox. Runtime restarts reuse an existing dispatch and Worker. The review records reference identifiers, current evidence state and task revisions. The Worker can keep a plan quietly, adjust a previously delegated clock, or publish one choice for a pending activity. The ChangeSet and suggestion paths recheck the actual current evidence and scope. See [memory review](../src/along/memory/plan-review.ts) and the [registered Worker regression](../tests/along-memory-plan-review.spec.ts).
 
+### Two-stage release for existing v27 data
+
+1. Deploy this bundle as the rollback release with `ALONG_MEMORY_REVIEW_STANDBY=1` in its immutable image or release configuration. Open the existing database read/write through the original single writer. Verify the running bundle hash, v27 metadata, existing identifiers and normal business reads before promoting this release as the deployer's last successful fallback. It accepts v27 and v28 and admits no new memory review work.
+2. Promote the active release with the variable unset or set to `0`. Its regular migration adds two private tables in one transaction. The first active pump seeds outstanding future expiry tokens and processes new material revisions.
+3. On rollback, run the verified standby release against the same database and volume. v28 stays v28. Ordinary memory writes continue to record pending changes while the new review pump is disabled. Once the active release returns, it drains those changes once. Keep the previous v27-only bundle out of the rollback slot after activation. A shared mutable environment variable must be switched back to `1` by the rollback operation if release configuration is not image-local.
+
+The registered regression `tests/along-memory-plan-review.spec.ts` exercises active → standby → active on one database and validates v27 and v28 cold-transfer packets. An empty standby v27 database can import a v27 packet. To import a v28 packet, initialize the empty destination with the v28-capable active release first.
+
 ## Core classes and glue
 
 Core classes own domain concepts and external boundaries behind small interfaces. Glue translates tool arguments, HTTP requests, Source payloads and DeepSeek Harness events into calls to those classes, then turns results into cards, views and messages.
