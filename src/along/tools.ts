@@ -437,7 +437,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     alongTool({
       name: 'along_chat_reply',
       description: 'Persist the user-facing answer to this work\'s original chat. Read along_conversation_read first. Respond to observations or ask one essential question without creating a goal. After applied changes describe the result. One answer per original event; retries with identical text reuse it. Identity and conversation are host-bound. Superseded inputs return conflicted_input: let the newer work answer.',
-      schema: z.object({ text: z.string().trim().min(1).max(1200),
+      schema: z.object({ text: z.string().trim().min(1).max(1200).describe('Use the requested answer format. If asked for just one option, send only its name. Apply memory quietly; explain it when the user asks or a meaningful change needs explanation. Evidence receipts belong in memory_evidence.'),
         memory_evidence: MEMORY_EVIDENCE,
         recommendation: RECOMMENDATION_INPUT.optional().describe('Structured live recommendation. Read the research skill; use only source ids and exact quotes from this ticket’s Along web tools. URLs and times are supplied by the host.'),
         notify: z.enum(['recommendation_ready', 'task_result']).optional().describe('Only when delivering the requested recommendation or an actionable execution result in a goal. Omit for an ordinary chat answer, acknowledgement or plan edit.'),
