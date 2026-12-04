@@ -28,6 +28,7 @@ import { TaskReviewError } from './task-repair.ts'
 import { LOCATION_EVENT_TYPE } from './event-contract.ts'
 import { acceptLocation } from './location.ts'
 import { SourceStateError } from './source-state.ts'
+import { CHAT_IMAGE_STAGE_BODY_BYTES, ChatImageError, decodeCanonicalBase64 } from './chat-image.ts'
 
 /** What the Runtime assembly hands this API: the business service (503 until assembled), the bridge token read
  * from `alongBridgeTokenFile`, and the Settings facade used to add the paired user to `sources.along.allowed`. */
@@ -54,7 +55,7 @@ export interface AlongSourceRequest {
   query: URLSearchParams
   headers: Record<string, string | string[] | undefined>
   /** Reads the JSON body; only invoked for the POST routes that need one. */
-  body: () => Promise<unknown>
+  body: (maxBytes?: number) => Promise<unknown>
 }
 export interface AlongSourceResponse { status: number; body: unknown }
 
@@ -197,17 +198,46 @@ async function registerPairing(host: AlongApiHost, identity: AlongIdentity, body
   return { status: 200, body: { registered: true, user_id: input.user_id, device_id: input.device_id } }
 }
 
+/**
+ * POST /chat/images/stage → keep one uploaded chat image until its `along.user_message` envelope arrives
+ * (ATS-216). The phone generates the candidate `event_id` first, so a lost response is replayed under the same
+ * id: identical bytes return the original reference, different bytes are a 409. The body ceiling of this one
+ * route is the base64 of the image ceiling plus its small JSON envelope; every other route keeps 128 KiB.
+ */
+const ChatImageStageSchema = z.object({
+  event_id: z.string().regex(EVENT_ID_SHAPE),
+  workspace_version: z.number().int().min(0),
+  media_type: z.string().min(1).max(64),
+  data_base64: z.string().min(1),
+}).strict()
+
+function stageChatImage(host: AlongApiHost, identity: AlongIdentity, body: unknown): AlongSourceResponse {
+  if (claimsIdentity(body)) throw new AlongApiError(400, 'identity_in_body')
+  const service = host.along
+  if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
+  const input = ChatImageStageSchema.parse(body)
+  if (input.workspace_version !== service.alongStore.workspace(identity.userId).version) {
+    throw new AlongApiError(409, 'workspace_version_changed')
+  }
+  const data = decodeCanonicalBase64(input.data_base64)
+  const staged = service.alongStore.stageChatImage({ userId: identity.userId, deviceId: identity.deviceId,
+    eventId: input.event_id, workspaceVersion: input.workspace_version, mediaType: input.media_type, data })
+  if (staged.conflict) throw new AlongApiError(409, 'conflict')
+  return { status: 200, body: { attachment_id: staged.attachment_id, expires_at: staged.expires_at } }
+}
+
 async function route(host: AlongApiHost, identity: AlongIdentity, method: string, path: string,
-  query: URLSearchParams, body: () => Promise<unknown>): Promise<AlongSourceResponse> {
+  query: URLSearchParams, body: (maxBytes?: number) => Promise<unknown>): Promise<AlongSourceResponse> {
   const ok = (value: unknown): AlongSourceResponse => ({ status: 200, body: value })
   // Match readiness before the goal-ID route. The listener and store may be up before the Source can take work.
   if (method === 'GET' && path === 'goals/along-status-probe') {
     if (!host.along || !host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
-    return ok({ service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1,
+    return ok({ service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, chatImages: 1,
       workspaceVersion: host.along.alongStore.workspace(identity.userId).version })
   }
   if (method === 'POST' && path === 'pairing') return registerPairing(host, identity, await body())
   if (method === 'POST' && path === 'events') return acceptEvent(host.along, identity, await body())
+  if (method === 'POST' && path === 'chat/images/stage') return stageChatImage(host, identity, await body(CHAT_IMAGE_STAGE_BODY_BYTES))
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const store = service.alongStore
@@ -333,6 +363,7 @@ function failure(error: unknown): AlongSourceResponse {
   if (error instanceof TaskReviewError) return {status:400,body:{error:error.code}}
   if (error instanceof SourceStateError) return { status: 400, body: { error: error.code } }
   if (error instanceof AlongApiError) return { status: error.status, body: { error: error.code } }
+  if (error instanceof ChatImageError) return { status: 400, body: { error: error.code } }
   if (error instanceof SettingsConflict) return { status: 409, body: { error: 'conflict' } }
   if (error instanceof UserError) return { status: 400, body: { error: 'invalid_request' } }
   if (error instanceof z.ZodError) return { status: 400, body: { error: 'invalid_request' } }
@@ -342,13 +373,13 @@ function failure(error: unknown): AlongSourceResponse {
   return { status: 500, body: { error: 'internal_error' } }
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   let size = 0
   const chunks: Buffer[] = []
   for await (const chunk of req) {
     const bytes = Buffer.from(chunk)
     size += bytes.length
-    if (size > MAX_BODY_BYTES) throw new AlongApiError(400, 'request_too_large')
+    if (size > maxBytes) throw new AlongApiError(400, 'request_too_large')
     chunks.push(bytes)
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
@@ -384,7 +415,7 @@ export function registerAlongSource(ctx: Context, host: AlongApiHost): () => voi
       path: url.pathname.slice('/along-source/api/'.length),
       query: url.searchParams,
       headers: req.headers,
-      body: () => readJsonBody(req),
+      body: (maxBytes?: number) => readJsonBody(req, maxBytes),
     })
     writeJson(res, response.status, response.body)
   } })

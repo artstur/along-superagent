@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isoTime } from '../core/model.ts'
 import { alongSchemaVersion,openV26StandbyReads,migrateAlongSchema } from './migrate.ts'
-import { GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
+import { ALONG_SCHEMA_VERSION, GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { EVENT_ID_SHAPE, LOCATION_EVENT_TYPE } from './event-contract.ts'
 import type { LocationObservation } from './location.ts'
 import type { AlongIdentity } from './service.ts'
@@ -44,6 +44,9 @@ import { TaskTriggerStore, type TaskTriggerView } from './task-trigger.ts'
 import { CalculationStore } from './calculation-store.ts'
 import { SourceStateStore } from './source-state.ts'
 import { CalculationEvidenceStore } from './calculation-evidence.ts'
+import { CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_STAGE_CAP, CHAT_IMAGE_STAGE_TTL_MS, ChatImageError,
+  chatImageDigest, inspectStagedImage, isChatImageMediaType, newChatImageId,
+  type ChatImageMediaType } from './chat-image.ts'
 
 const WORKSPACE_TICKET_CLEANUP_PREFIX = 'workspace_ticket_cleanup:'
 
@@ -260,7 +263,8 @@ export class AlongStore {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
       const v26=standby&&alongSchemaVersion(this.db)===26
-      migrateAlongSchema(this.db,standby?(v26?26:27):28)
+      // A standby reader stays on the frozen cold-transfer schema; the ordinary writer migrates to the current one.
+      migrateAlongSchema(this.db,standby?(v26?26:27):ALONG_SCHEMA_VERSION)
       if(v26)openV26StandbyReads(this.db)
       this.db.function('legacy_day_end',{deterministic:true},(at,zone)=>{
         if (typeof at!=='string'||!Number.isFinite(Date.parse(at))) return null
@@ -774,6 +778,8 @@ export class AlongStore {
           userId, userId, goalId, goalId, userId, goalId)
         this.run('DELETE FROM health_review_schedule WHERE user_id=? AND goal_id=?', userId, goalId)
         this.run('DELETE FROM goal_progress WHERE user_id=? AND goal_id=?', userId, goalId)
+        // ATS-216: deleting a goal invalidates the staged images of its own messages; other goals keep theirs.
+        this.dropChatImages(userId, goalId)
         this.run('INSERT INTO meta(key,value) VALUES(?,?)', GOAL_DELETED_PREFIX + goalId, userId)
         this.appendSync({userId, goalId, kind: 'goal_updated', payload: {deleted: true}})
       }
@@ -814,6 +820,8 @@ export class AlongStore {
         this.raiseInputVersion(userId, goalId, originEventId)
       }
       this.run("UPDATE delivery SET status='filtered',last_error='workspace_reset' WHERE user_id=? AND status IN ('pending','failed')", userId)
+      // ATS-216: a reset invalidates every staged image of the account, so an old reference stops resolving.
+      this.dropChatImages(userId)
       this.run('DELETE FROM health_review_schedule WHERE user_id=?', userId)
       this.run('DELETE FROM goal_progress WHERE user_id=?', userId)
       this.memory.retirePending(userId, new Date().toISOString())
@@ -1485,6 +1493,99 @@ export class AlongStore {
   }
 
   // ---- event inbox (rows written by the inbox module's receive state machine) ---------------------------------------------
+
+  // ---- chat image staging (ATS-216) ---------------------------------------------------------------------------------------
+
+  /**
+   * Stages one uploaded chat image against the candidate `event_id` the phone will send with it.
+   *
+   * Idempotent per `(user_id, event_id)`: replaying the same bytes after a lost response returns the original
+   * reference and expiry, while replaying different bytes for the same id is refused (`conflict`) so a retry can
+   * never silently swap the image a queued event already points at. Unbound rows are swept before the write, and
+   * the per-user cap drops the oldest unbound rows so a phone that keeps uploading without sending cannot grow
+   * the database without bound.
+   */
+  stageChatImage(input: { userId: string; deviceId: string; eventId: string; workspaceVersion: number;
+    mediaType: string; data: Uint8Array }): { attachment_id: string; expires_at: string; conflict: boolean } {
+    if (!isChatImageMediaType(input.mediaType)) throw new ChatImageError('unsupported_media_type')
+    if (input.data.byteLength > CHAT_IMAGE_MAX_BYTES) throw new ChatImageError('image_too_large')
+    const { width, height } = inspectStagedImage(input.data, input.mediaType)
+    const digest = chatImageDigest(input.data)
+    return this.atomic(() => {
+      const now = Date.now()
+      this.purgeExpiredChatImages(now)
+      const existing = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', input.userId, input.eventId)
+      if (existing !== undefined) {
+        // A bound or delivered row is the image an already-accepted event carries: its bytes must not change.
+        const reusable = this.text(existing.digest) === digest && this.text(existing.status) !== 'failed'
+        return { attachment_id: this.text(existing.attachment_id), expires_at: this.text(existing.expires_at), conflict: !reusable }
+      }
+      const unbound = this.all("SELECT attachment_id FROM chat_image_stage WHERE user_id = ? AND status = 'staged' ORDER BY created_at DESC", input.userId)
+      for (const row of unbound.slice(CHAT_IMAGE_STAGE_CAP - 1)) this.run('DELETE FROM chat_image_stage WHERE attachment_id = ?', this.text(row.attachment_id))
+      const attachmentId = newChatImageId()
+      const expiresAt = new Date(now + CHAT_IMAGE_STAGE_TTL_MS).toISOString()
+      this.run(`INSERT INTO chat_image_stage (attachment_id, user_id, device_id, event_id, workspace_version, media_type, bytes, width, height, digest, data, status, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)`,
+        attachmentId, input.userId, input.deviceId, input.eventId, input.workspaceVersion, input.mediaType,
+        input.data.byteLength, width, height, digest, input.data, new Date(now).toISOString(), expiresAt)
+      return { attachment_id: attachmentId, expires_at: expiresAt, conflict: false }
+    })
+  }
+
+  /** The staged row of one `(user, event)`, or `undefined` — the receive machine's binding check and the Worker's source. */
+  findStagedChatImage(userId: string, eventId: string): {
+    attachmentId: string; mediaType: ChatImageMediaType; bytes: number; width: number; height: number
+    workspaceVersion: number; status: string; expiresAt: string; digest: string
+  } | undefined {
+    const row = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', userId, eventId)
+    if (row === undefined) return undefined
+    return { attachmentId: this.text(row.attachment_id), mediaType: this.text(row.media_type) as ChatImageMediaType,
+      bytes: this.int(row.bytes), width: this.int(row.width), height: this.int(row.height),
+      workspaceVersion: this.int(row.workspace_version), status: this.text(row.status), expiresAt: this.text(row.expires_at),
+      digest: this.text(row.digest) }
+  }
+
+  /** Binds the staged row to its accepted event inside the receive transaction, so accept and binding commit together. */
+  bindChatImage(userId: string, eventId: string, at: string): void {
+    this.run("UPDATE chat_image_stage SET status = 'bound', bound_at = ? WHERE user_id = ? AND event_id = ? AND status = 'staged'",
+      at, userId, eventId)
+  }
+
+  /** The staged bytes of one `(user, event)` for Worker delivery; the row's bytes are verified against its digest. */
+  chatImageBytes(userId: string, eventId: string): { attachmentId: string; mediaType: ChatImageMediaType; data: Uint8Array } | undefined {
+    const row = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', userId, eventId)
+    if (row === undefined) return undefined
+    const data = new Uint8Array(row.data as Uint8Array)
+    if (chatImageDigest(data) !== this.text(row.digest)) return undefined
+    return { attachmentId: this.text(row.attachment_id), mediaType: this.text(row.media_type) as ChatImageMediaType, data }
+  }
+
+  /** Marks the row delivered once a Worker persisted its image into a DSH message; its bytes may then be swept. */
+  markChatImageDelivered(userId: string, eventId: string): void {
+    this.run("UPDATE chat_image_stage SET status = 'delivered' WHERE user_id = ? AND event_id = ? AND status IN ('staged','bound')", userId, eventId)
+  }
+
+  /** Terminal failure of one staged image (unreadable bytes, unsupported route, provider refusal); the row stops being retried. */
+  failChatImage(userId: string, eventId: string, reason: string): void {
+    this.atomic(() => {
+      this.run("UPDATE chat_image_stage SET status = 'failed' WHERE user_id = ? AND event_id = ? AND status IN ('staged','bound')", userId, eventId)
+      this.appendDeliveryFailedSync(userId, eventId, reason)
+    })
+  }
+
+  /** Drops unbound rows past their expiry and released rows whose delivery already confirmed; returns the count removed. */
+  purgeExpiredChatImages(now = Date.now()): number {
+    const result = this.run(`DELETE FROM chat_image_stage WHERE (status = 'staged' AND expires_at <= ?)
+      OR status = 'delivered' OR status = 'failed'`, new Date(now).toISOString())
+    return Number(result.changes)
+  }
+
+  /** Invalidates every staged image of a workspace (reset/delete): old references must stop resolving. */
+  dropChatImages(userId: string, goalId?: string): void {
+    if (goalId === undefined) { this.run('DELETE FROM chat_image_stage WHERE user_id = ?', userId); return }
+    this.run(`DELETE FROM chat_image_stage WHERE user_id = ? AND event_id IN (
+      SELECT event_id FROM event_inbox WHERE user_id = ? AND goal_id = ?)`, userId, userId, goalId)
+  }
 
   /** Finds the stored Inbox row for `(user_id, event_id)` — the dedup/conflict/rejected-retry source (BC-08-02/03). */
   findInboxEvent(userId: string, eventId: string): InboxEventRow | undefined {

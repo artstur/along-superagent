@@ -108,7 +108,10 @@ export const HealthSummaryPayloadSchema = z.object({
  * store's non-empty message constraint mid-transaction (校验只加严，失败前移到 Schema 层). */
 const PayloadSchema = z.discriminatedUnion('event_type', [
   z.object({ event_type: z.literal('along.user_message'),
-    text: z.string().min(1).max(800).refine(value => value.trim() !== '') }).strict(),
+    text: z.string().min(1).max(800).refine(value => value.trim() !== ''),
+    // ATS-216: the small reference of one staged image, uploaded before this envelope was queued. The bytes never
+    // travel in an event, so the ordinary body ceilings, the payload hash and the durable phone queue stay unchanged.
+    attachment_id: EVENT_ID_SCHEMA.optional() }).strict(),
   z.object({ event_type: z.literal('along.health_summary_updated'),
     summaries: z.array(HealthSummaryPayloadSchema).min(1).max(20) }).strict(),
   z.object({ event_type: z.literal('along.message'), kind: z.enum(MESSAGE_KINDS), task_id: EVENT_ID_SCHEMA.optional(),
@@ -275,6 +278,9 @@ export function envelopeForTrigger(envelope: ReceivedEnvelope, identity: BoundId
       ...(envelope.task_id !== undefined ? { task_id: envelope.task_id } : {}),
       ...(envelope.message_id !== undefined ? { message_id: envelope.message_id } : {}),
       ...(envelope.causation_id !== undefined ? { causation_id: envelope.causation_id } : {}),
+      // ATS-216: Router cards and the Worker input carry only this marker; the reference itself stays server-side
+      // and the Worker resolves the bytes from the accepted event, so no id reaches a model context.
+      ...(payload.event_type === 'along.user_message' && payload.attachment_id !== undefined ? { has_image: true } : {}),
       ...(payload.event_type==='along.message' && payload.suggestion_id ? {suggestion_id:payload.suggestion_id,suggestion_version:payload.suggestion_version,option_id:payload.option_id}:{}),
       ...(payload.event_type==='along.message' && payload.occurrence_id ? {
         occurrence_id:payload.occurrence_id, expected_revision:payload.expected_revision,
