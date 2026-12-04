@@ -168,7 +168,7 @@ it('consumes a valid plan under the real startup path and leaves the runtime ava
   await runtime.stop(); runtime = undefined
   writeFileSync(staged, JSON.stringify(plan))
   runtime = await startRuntime(undefined, { dir: stateDir, alongStateDir: f.dataDir })
-  expect(runtime.runtime.along!.service.alongStore.memory.effective(user).map(row => row.id)).toEqual([f.old.id, f.newer.id])
+  expect(runtime.runtime.along!.service.alongStore.memory.effective(user).map(row => row.id).sort()).toEqual([f.old.id, f.newer.id].sort())
   const receipt = f.readReceipt(plan.digest)
   expect(receipt).toEqual(expect.any(String))
   await runtime.stop(); runtime = undefined

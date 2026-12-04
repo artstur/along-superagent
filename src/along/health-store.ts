@@ -1,3 +1,4 @@
+import type {MemoryGoalReview} from './memory/plan-review.ts'
 import type { SourceGoalReview,SourceGoalReviewRequest } from './source-goal-review.ts'
 import type { ReminderPlan } from './reminder-plan.ts'
 import type { DatabaseSync } from 'node:sqlite'
@@ -13,6 +14,7 @@ export interface TaskRepairReview {
 export interface HealthDispatch {
   dailyReview?: DailyHealthReview
   reassessment?: { sourceDispatchId: string; reason: string }
+  memoryReview?:MemoryGoalReview
   sourceReview?:SourceGoalReview
   repair?:TaskRepairReview
   due?: DueTask
@@ -27,7 +29,7 @@ export interface HealthDispatch {
 }
 /** AlongStore-owned persistence sharing the business transaction and database lifetime. */
 export class HealthStore {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync,private readonly getMemoryReview:(eventId:string)=>MemoryGoalReview|undefined) {}
   private sourceReviewSchema():boolean {return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_goal_review'").get()}
   currentSourceEventId(userId:string,goalId:string):string|undefined {const row=this.db.prepare("SELECT event_id FROM source_state_current WHERE user_id=? AND goal_id=? AND provider='okx'").get(userId,goalId);return row?String(row.event_id):undefined}
   /** Only metadata is scanned; private source read data never enters the dispatch outbox. */
@@ -89,7 +91,7 @@ export class HealthStore {
       row &&
       this.db
         .prepare(
-          `SELECT snapshot, json_extract(result,'$.outcome') AS outcome FROM health_dispatch WHERE goal_id=? AND input_version=? AND result IS NOT NULL AND json_extract(result,'$.outcome') IS NOT 'router_unavailable' AND NOT EXISTS (SELECT 1 FROM task_review r WHERE r.event_id=health_dispatch.event_id) ${this.repairSchema()?'AND NOT EXISTS (SELECT 1 FROM task_trigger_review r WHERE r.event_id=health_dispatch.event_id)':''} ${this.sourceReviewSchema()?'AND NOT EXISTS (SELECT 1 FROM source_goal_review r WHERE r.event_id=health_dispatch.event_id)':''} ORDER BY created_at DESC,event_id DESC LIMIT 1`
+          `SELECT snapshot, json_extract(result,'$.outcome') AS outcome FROM health_dispatch WHERE goal_id=? AND input_version=? AND result IS NOT NULL AND substr(event_id,1,14)!='memory_review_' AND json_extract(result,'$.outcome') IS NOT 'router_unavailable' AND NOT EXISTS (SELECT 1 FROM task_review r WHERE r.event_id=health_dispatch.event_id) ${this.repairSchema()?'AND NOT EXISTS (SELECT 1 FROM task_trigger_review r WHERE r.event_id=health_dispatch.event_id)':''} ${this.sourceReviewSchema()?'AND NOT EXISTS (SELECT 1 FROM source_goal_review r WHERE r.event_id=health_dispatch.event_id)':''} ORDER BY created_at DESC,event_id DESC LIMIT 1`
         )
         .get(goalId, Number(row.input_version))
     return row
@@ -109,11 +111,13 @@ export class HealthStore {
   get(eventId: string): HealthDispatch | undefined {
     const r = this.db.prepare('SELECT * FROM health_dispatch WHERE event_id=?').get(eventId)
     const due = r && this.db.prepare('SELECT * FROM task_review WHERE event_id=?').get(eventId)
+    const memoryReview=r&&this.getMemoryReview(eventId)
     const source=r&&this.sourceReviewSchema()?this.db.prepare('SELECT * FROM source_goal_review WHERE event_id=?').get(eventId):undefined
     const repair=r&&this.repairSchema()?this.db.prepare('SELECT * FROM task_trigger_review WHERE event_id=?').get(eventId):undefined
     const daily=r&&this.db.prepare('SELECT * FROM health_daily_review WHERE event_id=?').get(eventId)
     return r
       ? {
+          ...(memoryReview?{memoryReview}:{}),
           ...(daily?{dailyReview:{timezone:String(daily.timezone),localDate:String(daily.local_date),scheduledAt:String(daily.scheduled_at)}}:{}),
           ...(r.reassessment_of==null?{}:{reassessment:{sourceDispatchId:String(r.reassessment_of),reason:String(r.reassessment_reason)}}),
           ...(source?{sourceReview:{provider:'okx' as const,sourceEventId:String(source.source_event_id),generation:Number(source.generation),revision:Number(source.revision),reference:String(source.reference),deviceId:String(source.device_id),
@@ -175,7 +179,7 @@ export class HealthStore {
     const source=this.get(input.sourceDispatchId)
     const goal=this.db.prepare('SELECT user_id,status,domain FROM goal WHERE id=?').get(input.goalId)
     const version=this.db.prepare('SELECT version FROM input_version WHERE goal_id=?').get(input.goalId)?.version
-    if(!source||!source.result||source.due||source.repair||source.sourceReview||source.reassessment||
+    if(!source||!source.result||source.due||source.repair||source.sourceReview||source.memoryReview||source.reassessment||
       source.userId!==input.userId||source.goalId!==input.goalId||source.inputVersion!==input.inputVersion||
       goal?.user_id!==input.userId||goal.status!=='active'||goal.domain==='finance'||Number(version)!==input.inputVersion)
       throw new Error('health reassessment scope or input changed')
@@ -300,6 +304,7 @@ export class HealthStore {
       .run(d.goalId, d.userId, d.inputVersion, JSON.stringify(types), JSON.stringify(baseline), reason, new Date().toISOString())
   }
   finish(d: HealthDispatch, result: NonNullable<HealthDispatch['result']>): void {
+    if(d.memoryReview){this.db.prepare('UPDATE health_dispatch SET result=? WHERE event_id=?').run(JSON.stringify(result),d.eventId);return}
     const observed=d.readSnapshot??d.snapshot,snapshot=observed.filter(row=>result.types.includes(row.type))
     const prior=this.reviewSchedule(d.goalId)
     const priorState=this.state(d.goalId)
