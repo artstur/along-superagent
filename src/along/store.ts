@@ -13,13 +13,14 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isoTime } from '../core/model.ts'
-import { migrateAlongSchema } from './migrate.ts'
+import { alongSchemaVersion,openV26StandbyReads,migrateAlongSchema } from './migrate.ts'
 import { GOAL_DELETED_PREFIX, goalDeleteReceiptPrefix, nicknameRevisionKey } from './schema.ts'
 import { EVENT_ID_SHAPE, LOCATION_EVENT_TYPE } from './event-contract.ts'
 import type { LocationObservation } from './location.ts'
 import type { AlongIdentity } from './service.ts'
 import type { HealthContext } from './health-context.ts'
 import { MemoryDocument } from './memory/document.ts'
+import {MemoryPlanReviews,standbyMemoryReview} from './memory/plan-review.ts'
 import { MemoryStore } from './memory/store.ts'
 import { activateHandoffCheckpoint, applyHandoffSourceHolds, assertHandoffImportable, exportHandoffData, importHandoffData,
   sourceHandoffStatus as readSourceHandoffStatus, type SourceHandoffStatus, type HandoffExportInput, type HandoffManifest, type HandoffTargetReceipt, type PersonalHandoff } from './handoff.ts'
@@ -216,6 +217,7 @@ const jsonOrUndefined = (value: unknown): string | null => value === undefined ?
  * so a second process cannot open the same database (single writer).
  */
 export class AlongStore {
+  readonly memoryReviews:MemoryPlanReviews
   private readonly db: DatabaseSync
   private readonly dataDirectory: string
   /** Memory persistence shares this store's handle, savepoints and lifetime. */
@@ -239,18 +241,21 @@ export class AlongStore {
    * Opens (or creates) the database at `path`, sets the durability PRAGMAs and migrates the schema.
    * @throws When the schema version is unsupported or migration fails; the handle is closed in every error case.
    */
-  constructor(path: string) {
+  constructor(path: string,standby=standbyMemoryReview(path)) {
     this.dataDirectory = dirname(resolve(path))
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     try {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON')
-      migrateAlongSchema(this.db)
+      const v26=standby&&alongSchemaVersion(this.db)===26
+      migrateAlongSchema(this.db,standby?(v26?26:27):28)
+      if(v26)openV26StandbyReads(this.db)
       this.memory = new MemoryStore(this.db, work => this.atomic(work))
       this.memoryDocument = new MemoryDocument(this, this.db)
       this.maintenance = new MaintenanceStore(this.db, work => this.atomic(work))
-      this.health = new HealthStore(this.db)
+      this.memoryReviews=new MemoryPlanReviews(this,this.db,standby)
+      this.health = new HealthStore(this.db,eventId=>this.memoryReviews.get(eventId))
       this.research = new ResearchStore(this.db)
       this.issues=new TaskIssueStore(this.db)
       this.links=new GoalEventLinks(this.db)

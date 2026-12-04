@@ -13,12 +13,12 @@ import { readTradingWindowFees } from './okx-memory.ts'
 export const HANDOFF_FORMAT = 'along-personal-handoff/v1' as const
 export const HANDOFF_FENCE = 'personal-handoff.json'
 export const HANDOFF_CHECKPOINT_KEY = 'personal_handoff_checkpoint'
-/** Closed schema-27 list. Any future/foreign table fails closed before a package can be created. */
+/** Closed schema-28 list. Any future/foreign table fails closed before a package can be created. */
 export const HANDOFF_TABLES = [
   'changeset', 'delivery', 'due_notice', 'event_inbox', 'goal', 'goal_data_sources', 'goal_event_link', 'goal_progress', 'goal_revision',
   'health_daily_review', 'health_dispatch', 'health_followup', 'health_review_schedule', 'health_summary',
   'input_version', 'maintenance_batch', 'maintenance_schedule', 'memory', 'memory_attempt', 'memory_backfill', 'memory_blocked_source',
-  'memory_cleanup', 'memory_detail', 'memory_document', 'memory_operation', 'memory_processed', 'memory_revision', 'memory_suppression',
+  'memory_cleanup', 'memory_detail', 'memory_document', 'memory_goal_review', 'memory_operation', 'memory_plan_signal', 'memory_processed', 'memory_revision', 'memory_suppression',
   'memory_ticket_read', 'message', 'message_audience_audit', 'message_goal_link', 'meta', 'okx_memory_window', 'research_reply', 'research_request',
   'research_source', 'run_record', 'source_goal_review', 'source_state_current', 'source_state_event', 'source_state_read',
   'sync_outbox', 'task_calculation', 'task_calculation_source', 'task_daily', 'task_decision_context', 'task_health_day', 'task_occurrence', 'task_once', 'task_reminder_plan',
@@ -26,7 +26,8 @@ export const HANDOFF_TABLES = [
 ] as const
 type Table = typeof HANDOFF_TABLES[number]
 const dynamicTables = ['task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context']
-const schema26Tables = HANDOFF_TABLES.filter(name => name !== 'memory_ticket_read')
+const schema27Tables=HANDOFF_TABLES.filter(name=>name!=='memory_goal_review'&&name!=='memory_plan_signal')
+const schema26Tables = schema27Tables.filter(name => name !== 'memory_ticket_read')
 const schema25Tables = schema26Tables.filter(name => name !== 'memory_backfill' && name !== 'memory_document')
 const schema24Tables = schema25Tables.filter(name => name !== 'okx_memory_window')
 const schema23Tables = schema24Tables.filter(name => name !== 'task_health_day')
@@ -37,7 +38,7 @@ const schema19Tables = schema20Tables.filter(name => name !== 'task_weekly_arran
 const schema18Tables = schema19Tables.filter(name => name !== 'task_occurrence')
 const manifestTables = (version:number):readonly Table[] => version===18 ? schema18Tables : version===19 ? schema19Tables :
   version===20 ? schema20Tables : version===21 ? schema21Tables : version===22 ? schema22Tables : version===23 ? schema23Tables :
-  version===24 ? schema24Tables : version===25 ? schema25Tables : version===26 ? schema26Tables : HANDOFF_TABLES
+  version===24 ? schema24Tables : version===25 ? schema25Tables : version===26 ? schema26Tables : version===27 ? schema27Tables : HANDOFF_TABLES
 type Cell = null | string | number
 export type HandoffRow = Record<string, Cell>
 export type HandoffData = Record<Table, HandoffRow[]>
@@ -107,9 +108,14 @@ const rows = (db: DatabaseSync, table: string): HandoffRow[] => {
 // Manifest validation already checked every original table. Later tables start empty on import.
 const currentTables = (data:HandoffData):HandoffData =>
   Object.fromEntries(HANDOFF_TABLES.map(table=>[table,data[table]??[]])) as HandoffData
+function installedVersion(db:DatabaseSync):26|27|28 {
+  const version=alongSchemaVersion(db)
+  if(version!==26&&version!==27&&version!==28)return fail('handoff_unsupported_schema')
+  return version
+}
 const allData = (db: DatabaseSync): HandoffData => {
   readDBCheckpoint(db) // Recognized deployment marker must itself be valid; never silently skip corrupt metadata.
-  const data = Object.fromEntries(HANDOFF_TABLES.map(table => [table, rows(db, table)])) as HandoffData
+  const data = currentTables(Object.fromEntries(manifestTables(installedVersion(db)).map(table => [table, rows(db, table)])) as HandoffData)
   data.meta = data.meta.filter(row => row.key !== HANDOFF_CHECKPOINT_KEY)
   return data
 }
@@ -136,14 +142,14 @@ function validateTargetReceipt(manifest: HandoffManifest, receipt: HandoffTarget
 }
 
 export function assertHandoffSchema(db: DatabaseSync): void {
-  if (ALONG_SCHEMA_VERSION !== 27 || alongSchemaVersion(db) !== ALONG_SCHEMA_VERSION) return fail('handoff_unsupported_schema')
+  const version=installedVersion(db),inventory=manifestTables(version)
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => String(row.name))
-  if (!same(tables, HANDOFF_TABLES)) return fail('handoff_unsupported_tables')
+  if (!same(tables, inventory)) return fail('handoff_unsupported_tables')
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('view','trigger') LIMIT 1").get()) return fail('handoff_unsupported_schema_object')
   const reference = new DatabaseSync(':memory:')
   try {
-    migrateAlongSchema(reference)
-    for (const table of HANDOFF_TABLES) {
+    migrateAlongSchema(reference,version)
+    for (const table of inventory) {
       const shape = (database: DatabaseSync) => columns(database, table).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
       if (!same(shape(db), shape(reference))) return fail('handoff_unsupported_columns')
       if (!same(db.prepare(`PRAGMA foreign_key_list(${quote(table)})`).all(), reference.prepare(`PRAGMA foreign_key_list(${quote(table)})`).all())) return fail('handoff_unsupported_foreign_keys')
@@ -202,7 +208,7 @@ function hasPendingHealthDispatch(data: HandoffData): boolean {
 }
 
 function assertBusinessDrained(data: HandoffData): void {
-  if (data.memory_ticket_read.length || data.work_link.some(row => row.ended_at === null) || data.run_record.some(row => row.ended_at === null) ||
+  if (data.memory_plan_signal.some(row=>row.dirty===1) || data.memory_ticket_read.length || data.work_link.some(row => row.ended_at === null) || data.run_record.some(row => row.ended_at === null) ||
     data.delivery.some(row => !['delivered', 'filtered'].includes(String(row.status))) ||
     hasPendingHealthDispatch(data) || data.maintenance_batch.some(row => row.status === 'pending') ||
     data.memory_operation.some(row => row.status === 'pending') || data.memory_attempt.some(row => row.finished_at === null) ||
@@ -276,7 +282,7 @@ function validateManifest(value: unknown): HandoffManifest {
   const tables = manifestTables(manifest.schemaVersion)
   const keys = ['format', 'migrationId', 'sourceUserId', 'sourceDeviceId', 'schemaVersion', 'targetOrigin', 'createdAt', 'goalIds',
     'activationPermitSHA256', 'hostCompanionSHA256', 'snapshotSHA256', 'syncPrefixSHA256', 'syncHighWaterMark', 'sourceHolds', 'tables'].sort()
-  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,24,25,26,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
+  if (!same(Object.keys(manifest).sort(), keys) || manifest.format !== HANDOFF_FORMAT || ![18,19,20,21,22,23,24,25,26,27,ALONG_SCHEMA_VERSION].includes(manifest.schemaVersion) ||
     !Array.isArray(manifest.goalIds) || !hex(manifest.snapshotSHA256) || !hex(manifest.syncPrefixSHA256) ||
     !Number.isSafeInteger(manifest.syncHighWaterMark) || manifest.syncHighWaterMark < 0 || !Array.isArray(manifest.tables) ||
     manifest.tables.length !== tables.length || !Array.isArray(manifest.sourceHolds)) return fail('handoff_invalid_manifest')
@@ -301,18 +307,19 @@ function validateManifest(value: unknown): HandoffManifest {
 /** AlongStore calls this while holding its transaction and the administrative caller holds both cold directory locks. */
 export function exportHandoffData(db: DatabaseSync, input: HandoffExportInput): PersonalHandoff {
   validateInput(input); assertHandoffSchema(db)
-  const data = allData(db)
+  const data = allData(db),schemaVersion=installedVersion(db),inventory=manifestTables(schemaVersion)
   scopeData(data, input.sourceUserId, input.sourceDeviceId, input.goalIds); assertBusinessDrained(data)
   // These are index handles, not user memories. A new cloud backend must not address the Mac's records.
   for (const row of data.memory_detail) row.backend_ids = '[]'
   for (const row of data.memory_attempt) if (row.backend_ids !== null) row.backend_ids = '[]'
   for (const table of HANDOFF_TABLES) if (table !== 'source_state_read') sorted(data[table])
   const syncHighWaterMark = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='sync_outbox'").get()?.seq ?? 0)
-  const manifest: HandoffManifest = { format: HANDOFF_FORMAT, ...input, goalIds: [...input.goalIds].sort(), schemaVersion: ALONG_SCHEMA_VERSION,
-    snapshotSHA256: handoffSHA256(data), syncPrefixSHA256: handoffSHA256(syncPrefix(data.sync_outbox)), syncHighWaterMark,
+  const exported=Object.fromEntries(inventory.map(table=>[table,data[table]])) as HandoffData
+  const manifest: HandoffManifest = { format: HANDOFF_FORMAT, ...input, goalIds: [...input.goalIds].sort(), schemaVersion,
+    snapshotSHA256: handoffSHA256(exported), syncPrefixSHA256: handoffSHA256(syncPrefix(data.sync_outbox)), syncHighWaterMark,
     sourceHolds: sourceHolds(data),
-    tables: HANDOFF_TABLES.map(name => ({ name, rowCount: data[name].length, sha256: handoffSHA256(data[name]) })) }
-  return { manifest, data }
+    tables: inventory.map(name => ({ name, rowCount: data[name].length, sha256: handoffSHA256(data[name]) })) }
+  return { manifest, data:exported }
 }
 
 /** Validates a data-only package against an independently generated current schema before running any INSERT. */
@@ -350,10 +357,12 @@ export function validatePersonalHandoff(value: unknown): PersonalHandoff {
 /** Caller AlongStore owns the savepoint; no INSERT OR REPLACE and no side-effect replay. */
 export function assertHandoffImportable(db: DatabaseSync, value: unknown): PersonalHandoff {
   const packet = validatePersonalHandoff(value); assertHandoffSchema(db)
-  for (const table of HANDOFF_TABLES) {
+  const version=installedVersion(db)
+  if(packet.manifest.schemaVersion>version)return fail('handoff_unsupported_schema')
+  for (const table of manifestTables(version)) {
     const existing = rows(db, table)
     if (table === 'meta') {
-      if (!same(existing, [{ key: 'schema_version', value: String(ALONG_SCHEMA_VERSION) }])) return fail('handoff_destination_not_empty')
+      if (!same(existing, [{ key: 'schema_version', value: String(version) }])) return fail('handoff_destination_not_empty')
     } else if (existing.length) return fail('handoff_destination_not_empty')
   }
   return packet
@@ -362,9 +371,10 @@ export function importHandoffData(db: DatabaseSync, value: unknown): HandoffMani
   const packet = assertHandoffImportable(db, value)
   // Deferral handles forward references in the fixed schema. The transaction owner checks all FKs before release.
   db.exec('PRAGMA defer_foreign_keys=ON')
+  const version=installedVersion(db),inventory=manifestTables(version)
   const imported={...currentTables(packet.data),
-    meta:packet.data.meta.map(row=>row.key==='schema_version'?{...row,value:String(ALONG_SCHEMA_VERSION)}:row)}
-  for (const table of HANDOFF_TABLES) {
+    meta:packet.data.meta.map(row=>row.key==='schema_version'?{...row,value:String(version)}:row)}
+  for (const table of inventory) {
     const names = columns(db, table).map(column => column.name)
     const statement = db.prepare(`INSERT INTO ${quote(table)} (${names.map(quote).join(',')}) VALUES (${names.map(() => '?').join(',')})`)
     for (const row of imported[table]) {
@@ -376,7 +386,7 @@ export function importHandoffData(db: DatabaseSync, value: unknown): HandoffMani
   const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name='sync_outbox'").get()
   if (sequence) db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='sync_outbox'").run(packet.manifest.syncHighWaterMark)
   else db.prepare('INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)').run('sync_outbox', packet.manifest.syncHighWaterMark)
-  for (const table of HANDOFF_TABLES) if (!same(rows(db, table), imported[table])) return fail('handoff_readback_mismatch')
+  for (const table of inventory) if (!same(rows(db, table), imported[table])) return fail('handoff_readback_mismatch')
   writeDBCheckpoint(db, { version: 1, phase: 'target_staged', manifest: packet.manifest })
   return packet.manifest
 }

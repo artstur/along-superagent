@@ -319,8 +319,12 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
   const health = scope.triggerEventId === undefined ? undefined : store.health.get(scope.triggerEventId)
   if (health && (health.userId !== scope.userId || health.goalId !== scope.allowedGoalId
     || health.inputVersion !== store.inputVersion(health.goalId))) return refuse('conflicted', 'conflicted_input')
+  if(health?.memoryReview){
+    const refusal=store.memoryReviews.refusal(input,scope)
+    if(refusal)return refuse('invalid',refusal)
+  }
   if (health && (health.result || !health.readSnapshot)) return refuse('invalid', 'health_evaluation_unavailable')
-  if(health&&!health.due&&!health.repair&&!health.sourceReview&&health.readSnapshot) {
+  if(health&&!health.due&&!health.repair&&!health.sourceReview&&!health.memoryReview&&health.readSnapshot) {
     const state=store.health.state(health.goalId),latest=store.latestHealthSummaries(scope.userId)
     const watched=state?.inputVersion===health.inputVersion?state.types:healthFactTypes
     if(healthSnapshotSuperseded(latest,health.readSnapshot,watched,health.snapshot)||health.dailyReview&&(
@@ -540,7 +544,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         }
       }
     }
-    if (!plan && scope.requireReminderPlan && (!trigger||trigger.kind==='time') && (op.op === 'task.create' || reopening || changesTiming || userMessage && fields.content !== undefined))
+    if (!plan && !health?.memoryReview && scope.requireReminderPlan && (!trigger||trigger.kind==='time') && (op.op === 'task.create' || reopening || changesTiming || userMessage && fields.content !== undefined))
       return refuse('invalid','reminder_plan_required')
     if (plan === 'keep') {
       const mandate = existing && store.health.daily(existing.id)
@@ -713,6 +717,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
         !/误|点错|弄错|撤销|撤回|恢复|undo|mistake|accident/i.test(correction.evidence)) return refuse('invalid','suggestion_requires_current_chat')
     if (!store.suggestions.correct(store,scope.userId,goalId,correction.suggestion_id,correction.suggestion_version,
         correction.original_event_id,message.eventId,new Date().toISOString())) return refuse('conflicted','suggestion_changed')
+    store.memoryReviews.sourceChanged(scope.userId,correction.original_event_id)
   }
 
   // ---- atomic auto-commit (§2.3.2): changeset row → ops → version advancement → sync records → result ----
@@ -824,7 +829,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
           eventId: message.eventId, zone: message.timezone!, wallTime: task.scheduledAt })
         else if (op.fields.scheduled_at) {
           const previous = store.health.daily(task.id)
-          if (previous) store.health.setDaily(task.id,{...previous,eventId:previous.evidence,wallTime:task.scheduledAt})
+          if (previous && !health?.memoryReview) store.health.setDaily(task.id,{...previous,eventId:previous.evidence,wallTime:task.scheduledAt})
         }
         if (!plan && !userMessage && op.fields.scheduled_at !== undefined && prior.reminderPlan?.state==='scheduled') {
           if (task.scheduledAt) store.health.savePlan(task.id,{...prior.reminderPlan,source:'agent',explanation:input.reason.slice(0,240)})
@@ -847,7 +852,7 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       const task=store.assertTaskOwner(scope.userId,op.task_id)
       const item=store.occurrences.byId(scope.userId,task.id,op.occurrence_id)!
       if (op.action==='skip') store.occurrences.settle(item,'ignored',message!.eventId)
-      else store.occurrences.undo(item,op.original_event_id!)
+      else {store.occurrences.undo(item,op.original_event_id!);store.memoryReviews.sourceChanged(scope.userId,op.original_event_id!)}
       const recurring=recurringOccurrence(item)
       const revision=recurring?task.currentRevision:store.appendTaskRevision({userId:scope.userId,taskId:task.id,
         status:'open',basisChangeset:changesetId,originEventId,completedFeedbackEventId:null})

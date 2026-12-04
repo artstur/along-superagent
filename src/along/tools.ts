@@ -166,7 +166,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     const original=bound.triggerEventId?store.getMessage(bound.userId,`msg:${bound.userId}:${bound.triggerEventId}`)?.text:undefined
     return {userId:bound.userId,goalId:bound.allowedGoalId,ticketId,...(bound.triggerEventId?{budgetEventId:bound.triggerEventId}:{}),...(hikingIntent(content??'')||hikingIntent(original??'')?{requiredKind:'hiking' as const}:{})}
   }
-  const automatic=host.healthFollowup?.forTicket(ticketId)?host.healthFollowup.tools(ticketId):[]
+  const automatic=host.healthFollowup?.forTicket(ticketId)?host.healthFollowup.tools(ticketId,host.memory):[]
   const dueWork=host.healthFollowup?.forTicket(ticketId)?.due
   const execution=dueWork&&store.triggers.get(scope().userId,dueWork.taskId)?.definition
   const privateHistory=execution?.conditions?.some(c=>(c.kind==='source_ready'||c.kind==='source_updated')&&c.capability==='trading_history')
@@ -289,7 +289,8 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const {memory_evidence,...input}=args
         const evidence=memory_evidence && verifyMemory(bound,memory_evidence)
         if (needsMemoryRefresh(bound) || (memory_evidence && !evidence)) return {status:'invalid',reason:'memory_evidence_unavailable'}
-        return store.coordination.suggest(bound.userId,bound.allowedGoalId,input,evidence)
+        const review=host.healthFollowup?.forTicket(ticketId)
+        return store.coordination.suggest(bound.userId,bound.allowedGoalId,input,evidence,review?.memoryReview?review.eventId:undefined)
       })}),
     ...automatic,
     ...(host.memory && !automatic.length ? [alongTool({
@@ -547,6 +548,22 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     const {task_id,base_revision,goal_revision,input_version,idempotency_key,reason,memory_evidence}=args
     const op='fields' in args?{op:'task.update',task_id,base_revision,fields:args.fields}:{op:'task.cancel',task_id,base_revision}
     return commit.execute(commit.schema.parse({idempotency_key,base_revision:goal_revision,input_version,reason,memory_evidence,ops:[op]}),signal)
+  }
+  const review=host.healthFollowup?.forTicket(ticketId)
+  if(review?.memoryReview){
+    const update=alongTool({name:'along_task_update',description:'Move only this pending task to its authorized future instant. Copy the task_id and evidence_id from along_memory_review_context. For a specified clock, copy its local date and exact time in its timezone. The Host preserves trigger, reminder plan and recurrence. Provide task_id, scheduled_at, memory_evidence and reason.',
+      schema:z.object({task_id:ALONG_ID_SCHEMA,scheduled_at:z.iso.datetime({offset:true}),memory_evidence:z.array(z.string().regex(/^me_[a-f0-9]{40}$/)).min(1).max(8),reason:ALONG_REASON_SCHEMA}).strict(),
+      execute:async(args,signal)=>{
+        const current=scope(),goalId=current.allowedGoalId,task=store.getTask(current.userId,args.task_id)
+        if(!goalId||!task||task.goalId!==goalId)return {status:'invalid',reason:'outside_memory_review'}
+        const ref=review.memoryReview!.tasks.find(ref=>ref.id===task.id)
+        if(!ref)return {status:'invalid',reason:'outside_memory_review'}
+        const key='memory_clock_'+createHash('sha256').update(JSON.stringify([review.eventId,task.id,args.scheduled_at])).digest('hex')
+        return mutate({task_id:task.id,base_revision:ref.revision,goal_revision:store.getGoal(current.userId,goalId)!.currentRevision,
+          input_version:review.inputVersion,idempotency_key:key,reason:args.reason,memory_evidence:args.memory_evidence,
+          fields:{scheduled_at:args.scheduled_at,...(store.triggers.get(current.userId,task.id)?{trigger:'keep' as const}:{})}},signal)
+      }})
+    return [...tools.filter(tool=>tool.name!=='along_changes_commit'),update]
   }
   return [...tools,
     alongTool({name:'along_task_update',description:'Update ONE existing task by its stable task_id. Prefer this for a single-task change. All versions are TOP-LEVEL JSON integers: base_revision is this task revision; goal_revision is the goal current_revision; input_version is the goal input_version. fields uses the existing task.update contract; omitted fields stay unchanged. Timing changes preserve trigger:"keep" or supply the authorized typed trigger and validated plan/cadence. The Host uses the ordinary ChangeSet writer and scope guards. Read back the same task after applied; never create a replacement after a rejection. Multi-task atomic changes and new tasks still use along_changes_commit.',

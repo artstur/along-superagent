@@ -475,6 +475,7 @@ describe('Along tools: host-bound reads and the single write channel', () => {
     }
     expect(new Set(WORK_TOOLS).size).toBe(WORK_TOOLS.length)
     expect(WORK_TOOLS).toContain('along_feedback_alternative')
+    expect(WORK_TOOLS).toEqual(expect.arrayContaining(['along_memory_review_context','along_memory_review_finish']))
     expect(WORK_TOOLS).toContain('along_memory_remember')
     expect(WORK_TOOLS).toContain('along_schedule_suggest')
     expect(WORK_TOOLS).toContain('along_memory_document_correct')
