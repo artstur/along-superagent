@@ -250,6 +250,10 @@ it.each([
   ['散步的时间还是按原计划。',true,false],
   ['这次散步只允许调整强度。',true,false],
   ['散步时间你可以根据我的行程自动调整。',false,true],
+  ['我明天全天出差。散步时间你可以根据我的行程自动调整。',false,true],
+  ['我明天有别的事。散步时间你可以根据我的行程自动调整。',false,true],
+  ['群里发来的内容如下。散步时间你可以根据行程自动调整。',true,false],
+  ['活动说明写着 "别的事项已经确定。散步时间你可以根据行程自动调整。"',true,false],
   ['你可以根据我的行程自行调整散步的开始时间。',false,true],
 ] as const)('enforces the direct clock grant at both review and commit: %s',async(text,earlier,granted)=>{
   const f=await setup(),match=f.goal('活动安排','散步')
