@@ -161,7 +161,7 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
     const original=bound.triggerEventId?store.getMessage(bound.userId,`msg:${bound.userId}:${bound.triggerEventId}`)?.text:undefined
     return {userId:bound.userId,goalId:bound.allowedGoalId,ticketId,...(bound.triggerEventId?{budgetEventId:bound.triggerEventId}:{}),...(hikingIntent(content??'')||hikingIntent(original??'')?{requiredKind:'hiking' as const}:{})}
   }
-  const automatic=host.healthFollowup?.forTicket(ticketId)?host.healthFollowup.tools(ticketId):[]
+  const automatic=host.healthFollowup?.forTicket(ticketId)?host.healthFollowup.tools(ticketId,host.memory):[]
   const dueWork=host.healthFollowup?.forTicket(ticketId)?.due
   const execution=dueWork&&store.triggers.get(scope().userId,dueWork.taskId)?.definition
   const privateHistory=execution?.conditions?.some(c=>(c.kind==='source_ready'||c.kind==='source_updated')&&c.capability==='trading_history')
@@ -275,7 +275,8 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         const {memory_evidence,...input}=args
         const evidence=memory_evidence && verifyMemory(bound,memory_evidence)
         if (needsMemoryRefresh(bound) || (memory_evidence && !evidence)) return {status:'invalid',reason:'memory_evidence_unavailable'}
-        return store.coordination.suggest(bound.userId,bound.allowedGoalId,input,evidence)
+        const review=host.healthFollowup?.forTicket(ticketId)
+        return store.coordination.suggest(bound.userId,bound.allowedGoalId,input,evidence,review?.memoryReview?review.eventId:undefined)
       })}),
     ...automatic,
     ...(host.memory && !automatic.length ? [alongTool({

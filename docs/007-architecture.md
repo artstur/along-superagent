@@ -2,6 +2,10 @@
 
 This is the developer guide to the implementation. It maps the concepts in [001 Domain model](001-domain.md) through [006 Deployment](006-deployment.md) to classes, interfaces and files. Start with the runtime and Engine, then use the module and test tables as a code index.
 
+## Along memory-driven plan review
+
+A governed statement revision and its wake token commit together in `along.sqlite`. The existing follow-up pump groups tokens by account, active goal and affected open task. A temporary exception keeps its expiry instant in the same outbox. Runtime restarts reuse an existing dispatch and Worker. The review records reference identifiers, current evidence state and task revisions. The Worker can keep a plan quietly, adjust a previously delegated clock, or publish one choice for a pending activity. The ChangeSet and suggestion paths recheck the actual current evidence and scope. See [memory review](../src/along/memory/plan-review.ts) and the [registered Worker regression](../tests/along-memory-plan-review.spec.ts).
+
 ## Core classes and glue
 
 Core classes own domain concepts and external boundaries behind small interfaces. Glue translates tool arguments, HTTP requests, Source payloads and DeepSeek Harness events into calls to those classes, then turns results into cards, views and messages.
@@ -412,6 +416,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
 | `src/along/memory/document.ts` | Account memory document, verified prose and correction state |
 | `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
+| `src/along/memory/plan-review.ts` | Durable revisions, expiry wakeups, current task scopes and minimum reschedule authorization |
 | `src/along/memory/recall.ts` | Relevant scoped SQLite statement and observation retrieval |
 | `src/along/memory/interactive-recall.ts` | Bounded wait and single in-flight semantic lookup for interactive memory searches |
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
@@ -558,6 +563,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-inbox.spec.ts` | Along phase-A contract and integration verification: inbox |
 | `tests/along-phaseA-verify.spec.ts` | Along phase-A contract and integration verification: phaseA-verify |
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
+| `tests/along-memory-plan-review.spec.ts` | Registered Worker admission, constrained changes, silent keep, supersession and restart |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
 | `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
 | `tests/along-memory-coordination-live.spec.ts` | Opt-in model replay of useful or silent schedule coordination using real registered tools |

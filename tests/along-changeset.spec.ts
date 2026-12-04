@@ -473,7 +473,7 @@ describe('Along tools: host-bound reads and the single write channel', () => {
     for (const name of ['along_goal_read', 'along_conversation_read', 'along_task_list', 'along_health_read', 'along_changes_commit']) {
       expect(WORK_TOOLS).toContain(name)
     }
-    expect(WORK_TOOLS).toHaveLength(50)
+    expect(WORK_TOOLS).toHaveLength(52)
     expect(WORK_TOOLS).toContain('along_memory_remember')
     expect(WORK_TOOLS).toContain('along_schedule_suggest')
     expect(WORK_TOOLS).toContain('along_memory_document_correct')

@@ -6,6 +6,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { ALONG_DDL, ALONG_OLDEST_SCHEMA, ALONG_SCHEMA_VERSION } from './schema.ts'
 import { RESEARCH_DDL } from './research-store.ts'
+import {PLAN_REVIEW_DDL,seedPlanExpiry} from './memory/plan-review.ts'
 import { MEMORY_DDL, MEMORY_DOCUMENT_DDL, MEMORY_TICKET_READ_DDL } from './memory/schema.ts'
 import { HEALTH_DDL, TASK_SCHEDULE_DDL, TASK_TRIGGER_REVIEW_DDL } from './health-schema.ts'
 import { MAINTENANCE_DDL } from './maintenance-schema.ts'
@@ -42,6 +43,7 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
+  28: db => {db.exec(PLAN_REVIEW_DDL);seedPlanExpiry(db)},
   27: db => db.exec(MEMORY_TICKET_READ_DDL),
   26: db => db.exec(MEMORY_DOCUMENT_DDL),
   25: db => db.exec(OKX_MEMORY_DDL),

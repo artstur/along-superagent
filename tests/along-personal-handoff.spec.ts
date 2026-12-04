@@ -138,8 +138,8 @@ describe('personal schema-27 data continuity', () => {
       expect(()=>source.exportPersonalHandoff(INPUT)).toThrow('handoff_business_not_drained')
       source.memory.releaseTicket('pending_read')
       const packet = source.exportPersonalHandoff(INPUT)
-      expect(packet.manifest.tables).toHaveLength(64)
-      expect(packet.manifest.tables.every(table => table.name==='memory_ticket_read' ? table.rowCount===0 : table.rowCount>0)).toBe(true)
+      expect(packet.manifest.tables).toHaveLength(66)
+      expect(packet.manifest.tables.every(table => ['memory_ticket_read','memory_goal_review','memory_plan_signal'].includes(table.name) ? table.rowCount===0 : table.rowCount>0)).toBe(true)
       expect(packet.manifest.syncHighWaterMark).toBe(99)
       expect(JSON.stringify(packet)).not.toContain('mac_index_id')
       expect(target.importPersonalHandoff(packet)).toEqual(packet.manifest)
@@ -275,6 +275,8 @@ describe('personal schema-27 data continuity', () => {
     source.linkMessageToGoals(message.id, [GOAL], 'direct')
     source.memory.save(USER, { quote: message.text, topic: '训练偏好', category: 'preference', assertion: 'explicit',
       goalId: GOAL, sourceMessageIds: [message.id], replaces: [], conflictsWith: [], backendIds: ['mac_index'] }, message.seq, ['mac_index'], 'active')
+    expect(()=>source.exportPersonalHandoff(INPUT)).toThrow('handoff_business_not_drained')
+    source.atomic(()=>source.memoryReviews.prepare(new Date().toISOString()))
     target.importPersonalHandoff(source.exportPersonalHandoff(INPUT))
     const backend = { search: vi.fn(async () => []), extract: vi.fn(async () => ({ candidates: [], backendIds: [] })), clearUser: vi.fn(async () => {}), close: vi.fn(async () => {}) }
     const service = new MemoryService(target, backend)
@@ -321,11 +323,12 @@ describe('personal schema-27 data continuity', () => {
     } finally { source.close(); target.close() }
   })
 
-  it.each([18,19,20,21,22,23,24,25,26])('imports schema %i and verifies its original receipt digest',version=>{
+  it.each([18,19,20,21,22,23,24,25,26,27])('imports schema %i and verifies its original receipt digest',version=>{
     const source=fixture(),target=new AlongStore(join(dir,'v19','along.sqlite'))
     try {
       const packet=source.exportPersonalHandoff(INPUT)
-      const excluded = ['memory_ticket_read']
+      const excluded = ['memory_plan_signal','memory_goal_review']
+      if(version<27)excluded.push('memory_ticket_read')
       if (version < 26) excluded.push('memory_backfill','memory_document')
       if (version < 25) excluded.push('okx_memory_window')
       if (version < 24) excluded.push('task_health_day')
@@ -355,7 +358,7 @@ describe('personal schema-27 data continuity', () => {
       expect(header.activationPermitSHA256).toBe(sha(PERMIT))
       expect(header.hostCompanionSHA256).toBe(INPUT.hostCompanionSHA256)
       expect(header.schemaVersion).toBe(18)
-      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['memory_ticket_read','memory_backfill','memory_document','okx_memory_window','task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
+      expect(header.tables.map(table => table.name)).toEqual(HANDOFF_TABLES.filter(table => !['memory_goal_review','memory_plan_signal','memory_ticket_read','memory_backfill','memory_document','okx_memory_window','task_health_day','task_sleep_night','goal_progress','task_step_day','task_suggestion','task_route_mandate','goal_event_link','task_decision_context','task_weekly_arrangement','task_occurrence'].includes(table)))
       const held = JSON.parse(readFileSync(new URL('./fixtures/personal-handoff-history-receipt.json', import.meta.url), 'utf8')) as {
         manifest: PersonalHandoff['manifest']; targetReceipt: ReturnType<typeof expectedHandoffTarget> }
       expect(Object.keys(held.manifest).sort()).toEqual(Object.keys(header).sort())
