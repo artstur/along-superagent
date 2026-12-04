@@ -198,7 +198,8 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         if(!context)throw new Error('no task execution is bound to this planning work; persist triggers, read them back, reply and report ready so the Host can dispatch the occurrence separately')
         const detail=store.goalDetail(context.task.userId,context.task.goalId)
         const memoryScope={userId:context.task.userId,goalId:context.task.goalId,ticketId}
-        const memory=host.memory?.context(memoryScope,[],{query:[context.task.content,detail.revision?.title].join(' '),taskId:context.task.id,hints})
+        const memory=host.memory?.context(memoryScope,[],{query:[context.task.content,detail.revision?.title].join(' '),
+          taskId:context.task.id,scheduledAt:context.task.scheduledAt??undefined,hints})
         return {task:taskView(context.task),trigger:context.definition?.definition,
           occurrence_id:context.occurrence?.id,execution_key:context.occurrence?.id??context.dispatch.eventId,
           goal:{current_revision:detail.goal.currentRevision,input_version:store.inputVersion(detail.goal.id),title:detail.revision?.title,context:detail.revision?.context},

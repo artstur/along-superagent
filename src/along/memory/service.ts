@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import type { AlongStore, MessageRow } from '../store.ts'
 import { MemoryBackendError, MemoryCandidateSchema, type GovernedMemory, type MemoryBackend, type MemoryCandidate, type MemorySource, type UsedMemoryEvidence } from './model.ts'
 import { derivedMemories, feedbackMemoryId, tradingMemory, tradingMemoryId, type DerivedMemory } from './observations.ts'
-import { decisionWindow, isLimit, memoryTerms, relevantObservations, relevantStatements } from './recall.ts'
+import { currentAvailability, decisionWindow, isLimit, memoryTerms, relevantObservations, relevantStatements } from './recall.ts'
 import { InteractiveRecall } from './interactive-recall.ts'
 import { civilDayBounds, civilMinutesAfter } from '../task-schedule.ts'
 import type { SourceReadScope } from '../source-state.ts'
@@ -467,7 +467,7 @@ export class MemoryService {
     return { withdrawnIds: this.store.memory.forget(scope.userId, memoryId) }
   }
   /** Host context builder: current facts and labelled history stay distinct; unrelated old conversation remains readable. */
-  context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope:Scope,messages:T[],focus?:{query:string;taskId?:string;hints?:DecisionHints}): {
+  context<T extends Pick<MessageRow, 'id' | 'userId' | 'text'>>(scope:Scope,messages:T[],focus?:{query:string;taskId?:string;scheduledAt?:string;hints?:DecisionHints}): {
     messages:T[]; memories:Presented<GovernedMemory>[]; history:HistoricalMemory[]; derived:DerivedMemory[]
     recall?:{remaining:number;remaining_constraints:number;next_topics?:string[];degraded:boolean}
   } {
@@ -478,7 +478,8 @@ export class MemoryService {
     const usable=hint && hint.userId===scope.userId && hint.goalId===scope.goalId && hint.query===focus.query
       && hint.workspace===this.store.workspace(scope.userId).version && !this.store.memory.projectionPending(scope.userId)
     const historical=this.store.memory.history(scope.userId,scope.goalId,Date.now())
-    const ranked=terms ? this.current(view,[...this.semantic(view,terms,usable?hint.ids:[]),...relevantStatements(view.eligible,terms)]) : undefined
+    const ranked=focus && terms ? this.current(view,[...this.semantic(view,terms,usable?hint.ids:[]),...relevantStatements(view.eligible,terms),
+      ...currentAvailability(view.active,focus.query,focus.scheduledAt)]) : undefined
     const unindexed=!scope.historyRequest && !!terms?.length && ranked?.length===0 && view.eligible.length>0 && !view.eligible.some(row=>row.backendIds.length)
     const degraded=!!hint && (!usable || hint.degraded) || unindexed
     if (degraded && ranked?.length===0 && scope.goalId) ranked.push(...view.active.filter(row=>row.goalId===scope.goalId)

@@ -35,6 +35,21 @@ const limitsChoice = /不要|不能|不得|不可以|不可|拒绝|不再|绝不
 const family=(record:GovernedMemory)=>JSON.stringify([record.goalId,record.topic])
 export const isLimit=(row:GovernedMemory)=>row.category==='temporary' || limitsChoice.test(row.content)
 
+// A civil availability window can apply to a time choice even when the title of the activity is entirely different.
+// Restrict this SQLite fallback to personal availability. A time mentioned in a domain-specific rule is insufficient.
+const daypart=String.raw`(?:凌晨|清早|清晨|早晨|早间|早上|上午|午间|午休|中午|下午|傍晚|晚上|晚间|夜间|白天|\d{1,2}(?::\d{2}|点|时))`
+const englishTime=String.raw`(?:mornings?|noon|lunchtimes?|afternoons?|evenings?|nights?|\d{1,2}(?::\d{2})?\s*[ap]m)`
+const personalWindow=new RegExp([
+  String.raw`(?:^|[。，,；;])\s*(?:(?:今天|今[早晚]|这周|本周|这几天)?我?|我(?:今天|这周|本周))\s*(?:只(?:能|有|在)|仅(?:能|在)|不能)\s*在?${daypart}(?:前|后|才)?(?:活动|安排(?:事情|活动)?|有空|有时间|方便)(?=$|[。，,；;！!？?])`,
+  String.raw`\bI(?:'m| am)? (?:only )?(?:available|free|unavailable) (?:only )?(?:(?:in|at|after|before) )?(?:the )?${englishTime}(?=$|[.,;!?])`,
+].join('|'),'iu')
+const timeChoice=new RegExp(String.raw`什么时候|何时|(?:哪|什么).{0,3}(?:时间|时段)|日程|排期|(?:选|安排|合适|适合|改到|改成|挪到).{0,100}${daypart}|${daypart}.{0,60}(?:选|安排|合适|适合)|\b(?:when|schedule|reschedule)\b`,'iu')
+export function currentAvailability(rows:GovernedMemory[],query:string,scheduledAt?:string) {
+  if (!scheduledAt && !timeChoice.test(query)) return []
+  return rows.filter(row=>row.category==='temporary' && row.goalId===undefined && personalWindow.test(row.content)
+    && (!scheduledAt || !row.expiresAt || Date.parse(scheduledAt)<Date.parse(row.expiresAt)))
+}
+
 /** Keep the bounded decision window from filling with newer ordinary preferences about the same activity. */
 export function decisionWindow(ranked:GovernedMemory[], active:GovernedMemory[], history:GovernedMemory[], goalId:string|undefined, limit:number) {
   const corrected=new Set(history.filter(row=>row.status==='superseded').map(family))
