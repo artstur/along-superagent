@@ -382,6 +382,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/task-suggestion.ts` | Version verified options and commit a scoped user decision with its occurrence effect. |
 | `src/along/task-issue.ts` | Keep dispatch failure receipts and project them onto the bound decision. |
 | `src/along/goal-event-link.ts` | Reconcile source facts against the receiving goal’s explicitly authorized dependency. |
+| `src/along/schedule-coordination.ts` | Privacy-scoped busy windows and revalidated occurrence rescheduling suggestions |
 | `src/along/goal-progress.ts` | Validate short milestone evidence and derive verified health target crossings for the goal card. |
 | `src/along/task-occurrence.ts` | One-off and untimed weekly activity windows, civil-time slot generation, rescheduling and per-occurrence outcomes |
 | `src/along/task-trigger.ts` | Registered task trigger definitions, generations and durable execution/completion occurrences |
@@ -411,6 +412,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/memory/store.ts` | AlongStore-owned memory persistence on the same SQLite handle and transactions; evidence, revisions, withdrawal and recovery |
 | `src/along/memory/document.ts` | Account memory document, verified prose and correction state |
 | `src/along/memory/service.ts` | Batched extraction governance, scoped list and recall, withdrawal and current-ticket evidence validation |
+| `src/along/memory/recall.ts` | Relevant scoped SQLite statement and observation retrieval |
+| `src/along/memory/interactive-recall.ts` | Bounded wait and single in-flight semantic lookup for interactive memory searches |
 | `src/along/memory/observations.ts` | Bounded task feedback and authorized device observations derived from existing persisted sources |
 | `src/along/memory/repair.ts` | Read-only preparation and transactional revalidation of a selected legacy memory repair plan |
 | `src/along/memory/hy-client.ts` | Private persistent Python JSONL owner with explicit environment allow-list, timeout termination and restart |
@@ -556,9 +559,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-phaseA-verify.spec.ts` | Along phase-A contract and integration verification: phaseA-verify |
 | `tests/along-phaseA.spec.ts` | Along phase-A contract and integration verification: phaseA |
 | `tests/along-memory-runtime.spec.ts` | Runtime-owned memory, scoped tools, current/historical context, fallback, restart and shutdown acceptance |
+| `tests/along-memory-latency.spec.ts` | Interactive recall deadline, fallback, source revocation and concurrent-user isolation |
+| `tests/along-memory-coordination-live.spec.ts` | Opt-in model replay of useful or silent schedule coordination using real registered tools |
 | `tests/along-cross-task-feedback.spec.ts` | Feedback aggregation, source validation, withdrawal and actual Worker change evidence across comparable task IDs |
 | `tests/along-reminder-planning.spec.ts` | Worker reminder planning, sync snapshots, withdrawal and local weekly/daily renewal |
 | `tests/along-task-schedule.spec.ts` | Calendar gaps, overlaps, catch-up and one-off intent |
+| `tests/along-schedule-coordination.spec.ts` | Occupied windows, scoped suggestions, decisions, withdrawal and silent negative cases |
 | `tests/along-health-context.spec.ts` | Strict aggregate context, scalar compatibility, observation semantics and schema15 preservation |
 | `tests/along-device-memory.spec.ts` | Health reading deduplication, comparable authorized trading windows, grant isolation and schema25 memory |
 | `tests/along-health-daily.spec.ts` | Civil-time/DST review scheduling, persisted next-day identity and restart deduplication |
