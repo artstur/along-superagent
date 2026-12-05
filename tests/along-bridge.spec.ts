@@ -281,7 +281,7 @@ describe('reads, sync pull and ack', () => {
   it('serves the status probe, paged reads and goal detail', async () => {
     const { host } = seededHost()
     expect(await asA(host, 'GET', 'goals/along-status-probe')).toEqual({ status: 200,
-      body: { service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, chatImages: 1, workspaceVersion: 0 } })
+      body: { service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, continuity: 1, chatImages: 1, workspaceVersion: 0 } })
     const goals = await asA(host, 'GET', 'goals', { query: { user_id: USER_A } })
     expect(goals.status).toBe(200)
     expect(goals.body).toMatchObject({ items: [{ id: GOAL_A, userId: USER_A, domain: 'health' }] })

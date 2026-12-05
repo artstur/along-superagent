@@ -138,7 +138,7 @@ describe('Along stage A: the assembled runtime carries an event end to end and s
       expect(triggerIds.map(id => h.runtime.store.triggers.get(id))).toEqual([undefined, undefined])
 
       const unregister = h.runtime.sources.register(alongKind)
-      expect(await probe()).toEqual({ status: 200, body: { service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, chatImages: 1, workspaceVersion: 0 } })
+      expect(await probe()).toEqual({ status: 200, body: { service: 'along-source', ready: true, workspaceReset: 1, goalDelete: 1, continuity: 1, chatImages: 1, workspaceVersion: 0 } })
       await vi.waitFor(() => {
         expect(triggerIds.map(id => along.service.alongStore.getDelivery(id)?.status)).toEqual(['delivered', 'delivered'])
         for (const id of triggerIds) expect(h.runtime.store.triggers.get(id)?.id).toBe(id)
