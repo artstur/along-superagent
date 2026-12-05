@@ -34,7 +34,7 @@ const stableId = (user: string, goal: string, task: string, key: string) =>
   'exec_' + createHash('sha256').update(JSON.stringify([user, goal, task, key])).digest('hex').slice(0, 40)
 
 /** Caller owns the AlongStore transaction and has checked task ownership. No write or migration occurs. */
-export function taskExecution(db: DatabaseSync, sources:SourceStateStore, userId: string, task: { id: string; goalId: string; content: string }): TaskExecutionSummary {
+export function taskExecution(db: DatabaseSync, sources:SourceStateStore, userId: string, task: { id: string; goalId: string; content: string }, options:{latestResults?:boolean}={}): TaskExecutionSummary {
   const one = (sql: string, ...values: SQLInputValue[]) => db.prepare(sql).get(...values)
   const all = (sql: string, ...values: SQLInputValue[]) => db.prepare(sql).all(...values)
   const development = (eventId: string, messageId?: string): boolean => !!one(`SELECT 1 FROM message_audience_audit
@@ -44,7 +44,8 @@ export function taskExecution(db: DatabaseSync, sources:SourceStateStore, userId
   const add = (key: string, record: Omit<TaskExecutionRecord, 'id'>, dispatchId?:string) => {
     if (!time(record.executedAt)) return
     if (dispatchId) completedDispatches.add(dispatchId)
-    if (records.has(key)) return
+    const previous=records.get(key)
+    if (previous&&(!options.latestResults||record.kind==='completed'||Date.parse(previous.executedAt)>Date.parse(record.executedAt))) return
     records.set(key, { id: stableId(userId, task.goalId, task.id, key), ...record })
   }
 
