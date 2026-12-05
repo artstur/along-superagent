@@ -211,6 +211,19 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
             feedbackTask.trigger?.actor==='user' && feedbackTask.trigger.conditions.length &&
             !activation.manualActionReady(feedbackTask)) return reject('occurrence_action_closed',envelope.event_id)
 
+        // ATS-216 — the image reference must resolve to this account's own staged upload for this very event and
+        // workspace, still inside its window. Checked after dedup, so a replayed envelope answers `duplicate`
+        // first and only a first association needs the staged row. Bytes never travel in the envelope.
+        const attachmentId = envelope.payload.event_type === 'along.user_message' ? envelope.payload.attachment_id : undefined
+        if (attachmentId !== undefined) {
+          const staged = store.findStagedChatImage(identity.userId, envelope.event_id)
+          if (!staged || staged.attachmentId !== attachmentId || staged.status === 'failed' ||
+              staged.workspaceVersion !== (envelope.workspace_version ?? 0) ||
+              (staged.status === 'staged' && Date.parse(staged.expiresAt) <= Date.parse(receivedAt))) {
+            return reject('attachment_unavailable', envelope.event_id)
+          }
+        }
+
         // e — business writes for the accepted branch; the user row is asserted first (pairing usually created
         // it; direct calls must not strand rows without their owner).
         store.assertUser(identity.userId, identity.deviceId)
@@ -244,7 +257,10 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
             store.raiseInputVersion(identity.userId, goalId, envelope.event_id)
           }
           store.appendSync({ userId: identity.userId, kind: 'message', goalId, messageId: message.id,
-            payload: { message_id: message.id, event_id: envelope.event_id, role: 'user', text: message.text } })
+            payload: { message_id: message.id, event_id: envelope.event_id, role: 'user', text: message.text,
+              // Business sync carries the marker only: history shows that the message had an image, never its bytes.
+              ...(attachmentId !== undefined ? { has_image: true } : {}) } })
+          if (attachmentId !== undefined) store.bindChatImage(identity.userId, envelope.event_id, receivedAt)
         } else if (envelope.payload.event_type === 'along.health_summary_updated') {
           saveHealthSummaries(store, identity.userId, envelope)
         } else if (feedback !== undefined && feedbackTask !== undefined && !redundantAction) {
