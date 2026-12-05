@@ -26,6 +26,9 @@ export interface RequestState {
 export interface ResultState {
   result_id:string;result_revision:string;goal_id:string;task_id:string;occurrence_id?:string
   event_id?:string;calculation_receipt_id?:string;created_at:string;seen:boolean
+  /** The `sync_outbox.seq` of the publication this revision was read from — the same cursor the phone
+   *  receives as `item.seq`. Clients bind an on-screen body to a revision only when these agree. */
+  publication_seq:number
 }
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const missing=():never=>{throw new ContinuityError(404,'not_found')}
@@ -141,10 +144,10 @@ export class AlongContinuity {
       if(task.status==='cancelled'||this.store.isGoalDeleted(task.goalId)||this.store.getGoal(userId,task.goalId)?.status!=='active')continue
       for(const record of taskExecution(this.db,this.store.sources,userId,task,{latestResults:true}).records.slice(0,20)) {
         if(record.kind==='completed')continue
-        const row=record.recommendationEventId?this.db.prepare(`SELECT m.event_id,m.text,o.payload FROM sync_outbox o JOIN message m ON m.id=o.message_id
+        const row=record.recommendationEventId?this.db.prepare(`SELECT m.event_id,m.text,o.payload,o.seq AS publication_seq FROM sync_outbox o JOIN message m ON m.id=o.message_id
           WHERE o.user_id=? AND o.goal_id=? AND o.task_id=? AND o.kind='message' AND m.user_id=o.user_id AND m.event_id=?
           ORDER BY o.seq DESC LIMIT 1`).get(userId,task.goalId,taskId,record.recommendationEventId):
-          this.db.prepare(`SELECT m.event_id,m.text,o.payload FROM sync_outbox o JOIN message m ON m.id=o.message_id
+          this.db.prepare(`SELECT m.event_id,m.text,o.payload,o.seq AS publication_seq FROM sync_outbox o JOIN message m ON m.id=o.message_id
           WHERE o.user_id=? AND o.goal_id=? AND o.task_id=? AND o.kind='message' AND m.user_id=o.user_id
           AND json_extract(o.payload,'$.calculation_receipt_id')=? ORDER BY o.seq DESC LIMIT 1`).get(userId,task.goalId,taskId,record.calculationReceiptId??'')
         if(!row)continue
@@ -172,7 +175,8 @@ export class AlongContinuity {
         const key=`seen:${userId}:${version}:${record.id}:${revision}`
         result.push({result_id:record.id,result_revision:revision,goal_id:task.goalId,task_id:taskId,
           ...(occurrence?{occurrence_id:String(occurrence.id)}:{}),event_id:event,
-          ...(record.calculationReceiptId?{calculation_receipt_id:record.calculationReceiptId}:{}),created_at:record.executedAt,seen:!!this.get(key)})
+          ...(record.calculationReceiptId?{calculation_receipt_id:record.calculationReceiptId}:{}),created_at:record.executedAt,seen:!!this.get(key),
+          publication_seq:Number(row.publication_seq)})
       }
     }
     return result
