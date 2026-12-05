@@ -402,6 +402,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/along/calculation-evidence.ts` | Exact private-quantity bindings to fresh scoped source reads, rechecked before calculation publication |
 | `src/along/okx-history.ts` | Strict bounded private OKX history report schema and Host-rendered exact observation facts |
 | `src/along/okx-memory.ts` | Durable aggregate windows for comparable authorized OKX reads, without transaction samples |
+| `src/along/chat-image.ts` | Bounded admission of one uploaded chat image: canonical base64, decoded size, declared-versus-actual format and intrinsic dimensions |
+| `src/along/chat-image-schema.ts` | DDL of the chat image staging table, anchored on the candidate event id with an expiry and a per-account cap |
+| `src/along/chat-image-delivery.ts` | Server-side resolution of an accepted chat message's staged image for the Worker that owns its ticket, with terminal refusal codes |
 | `src/along/location.ts` | Validates paired iPhone location observations, accepts stable events into the inbox, and returns bounded location reads for Along work |
 | `src/along/source-state.ts` | Monotonic Host-attested source metadata and private task-scoped cache reads with authorization, freshness and replay boundaries |
 | `src/along/task-health-day.ts` | Persist daily step and nightly sleep targets, the matching health evidence, and per-window results. |
@@ -505,6 +508,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/along-chat-image.spec.ts` | Chat image staging admission, same-id replay, receive binding, expiry, reset invalidation and marker-only sync projection |
+| `tests/along-chat-image-delivery.spec.ts` | The chat image gate reads the selection the step infers with: role model without a request header, pending choice over a stale header, and terminal `delivery_failed` on a text-only route |
 | `tests/along-conversation-boundary.spec.ts` | Host-owned conversation audience, exact evidence-backed historical isolation, migration and capability-safe sync replay |
 | `tests/along-data-sources.spec.ts` | Per-goal source recommendations, host-bound writes, migration, persistence, replay and semantic health relevance |
 | `tests/along-weekly-completion.spec.ts` | Registered ready refusal before a real weekly update, update/recommendation ordering and original task/time preservation |
@@ -525,6 +530,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/along-task-trigger-runtime.spec.ts` | Actual Runtime/Engine/tool chain from new goal to immediate calculation, persisted result and idempotent publication |
 | `tests/along-gap-contract.spec.ts` | Future research publishes only after its persisted clock across restart; user-input waits survive restart and resume the original task once |
 | `tests/along-task-occurrence.spec.ts` | Activity preparation, weekly rollover, skips, historical completion, DST, rescheduling, replay and migration |
+| `tests/along-task-issue-recovery.spec.ts` | Failure-receipt recovery scope: the same dispatch retrying into a result clears it, a final failure stays, and an older dispatch finishing late never clears a newer failure |
+| `tests/along-task-issue-recovery-runtime.spec.ts` | Real Runtime/Engine/tools: a due dispatch that fails once and then retries into a durable result sends the page a clearing update |
 | `tests/along-task-trigger-review.spec.ts` | Private bridge maintenance admission, same-goal evidence, immutable task fields, durable postconditions, schema-12 migration and stale scope refusal |
 | `tests/along-task-trigger-review-runtime.spec.ts` | Real Runtime registered review Worker, exact tool boundary, same-Ticket retry and restart recovery without chat, notifications or execution counts |
 | `tests/along-task-trigger-cadence.spec.ts` | Continuing goal cadence, prior-evidence repair, two-week occurrence completion and non-recurring counterexamples |

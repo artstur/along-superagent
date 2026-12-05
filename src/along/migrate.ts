@@ -24,6 +24,7 @@ import { OCCURRENCE_DDL, WEEKLY_DDL } from './task-occurrence.ts'
 import { HEALTH_DAILY_DDL } from './health-daily.ts'
 import { GOAL_PROGRESS_DDL } from './goal-progress.ts'
 import { OKX_MEMORY_DDL } from './okx-memory.ts'
+import { CHAT_IMAGE_DDL } from './chat-image-schema.ts'
 
 /** Raised when `along.sqlite` cannot be opened or migrated; the caller must abort startup. */
 export class AlongSchemaError extends Error {}
@@ -55,6 +56,7 @@ export function alongSchemaVersion(db: DatabaseSync): number | undefined {
  * Phase A starts at version 1 with no steps; future versions add one entry each.
  */
 const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
+  29: db => db.exec(CHAT_IMAGE_DDL),
   28: db => {db.exec(PLAN_REVIEW_DDL);seedPlanExpiry(db)},
   27: db => {db.exec(MEMORY_TICKET_READ_DDL);fenceLegacyMemoryReads(db)},
   26: db => db.exec(MEMORY_DOCUMENT_DDL),
@@ -119,7 +121,7 @@ const MIGRATIONS: Record<number, (db: DatabaseSync) => void> = {
  * @throws `AlongSchemaError` when the version is unsupported, or when a migration fails (the transaction is
  * rolled back, so the database file is unchanged); the caller closes the handle.
  */
-export function migrateAlongSchema(db: DatabaseSync, requested:26|27|28=ALONG_SCHEMA_VERSION): void {
+export function migrateAlongSchema(db: DatabaseSync, requested:26|27|28|29=ALONG_SCHEMA_VERSION): void {
   const version = alongSchemaVersion(db)
   if (version !== undefined && version > ALONG_SCHEMA_VERSION) {
     throw new AlongSchemaError(`Unsupported along.sqlite schema version ${version}: this build supports up to ${ALONG_SCHEMA_VERSION}`)

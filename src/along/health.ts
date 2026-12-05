@@ -801,7 +801,7 @@ export class HealthFollowup {
             if (d.due && args.outcome!=='ask') {
               const at=new Date().toISOString()
               if (researched) store.issues.researchResult(store,d.userId,d.goalId,d.due.taskId,d.eventId,researched,at)
-              else if (historyReport||calculation) store.issues.recovered(store,d.userId,d.goalId,d.due.taskId,at)
+              else store.issues.settled(store,d.userId,d.goalId,d.due.taskId,d.eventId,at)
             }
             store.health.finish(d, args)
             this.activation.settle(d,args.outcome==='ask'?'waiting':calculation?'calculated':historyReport?'agent_researched':structured?(definition?.actor==='agent'&&definition.capability==='research'?'agent_researched':'researched'):'notification_queued')
