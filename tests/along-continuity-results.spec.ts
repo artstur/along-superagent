@@ -94,7 +94,11 @@ it('keeps different scheduled periods independent, and ignores a notification-on
   const [first]=await f.results();expect(first).toBeDefined();await f.seen(first!)
   const publication=store.syncPage(userId,0,200).items.find(r=>r.messageId===firstMessage.id)!
   store.appendSync({userId,goalId:f.goal.id,taskId:f.task.id,kind:'message',messageId:firstMessage.id,payload:{...publication.payload as object,classification_only:true}})
-  expect(await f.results()).toEqual([{...first,seen:true}])
+  // A classification-only republication is not a new result version: the revision and the read state stay put,
+  // while publication_seq follows the newest outbox row the revision was read from.
+  const [reclassified]=await f.results()
+  expect(reclassified).toEqual({...first,seen:true,publication_seq:publication.seq+1})
+  expect(reclassified!.result_revision).toBe(first!.result_revision)
   vi.setSystemTime('2026-12-05T02:00:00Z');f.dueResult('2026-12-05T02:00:00Z',2)
   const results=await f.results();expect(results).toHaveLength(2)
   const next=results.find(r=>r.result_id!==first!.result_id)!;expect(next.seen).toBe(false)
@@ -110,4 +114,28 @@ it('makes a verified replacement within the same period unread without changing 
   expect(replacement!.result_revision).not.toBe(first!.result_revision)
   expect((await f.seen(first!)).status).toBe(409)
   expect(store.taskExecution(userId,f.task.id).count).toBe(1)
+})
+
+it('reports the publication each revision was read from, so a stale body cannot bind a newer revision',async()=>{
+  const f=setup();vi.useFakeTimers();vi.setSystemTime('2026-12-04T02:00:00Z')
+  const message=f.dueResult('2026-12-04T02:00:00Z',1)
+  const [first]=await f.results()
+  const firstSeq=store.syncPage(userId,0,200).items.find(r=>r.messageId===message.id)!.seq
+  // The phone's on-screen body carries the publication it was pulled with.
+  expect(first).toMatchObject({publication_seq:firstSeq,seen:false})
+  expect(Number.isSafeInteger(first!.publication_seq)&&first!.publication_seq>0).toBe(true)
+  expect((await f.seen(first!)).body).toEqual({version:1,status:'seen'})
+
+  // Republish the same message with a changed body: same result, new revision, new publication.
+  const publication=store.syncPage(userId,0,200).items.find(r=>r.messageId===message.id)!
+  store.appendSync({userId,goalId:f.goal.id,taskId:f.task.id,kind:'message',messageId:message.id,
+    payload:{...publication.payload as object,result_text:'修订后的正文'}})
+  const [second]=await f.results()
+  expect(second!.result_id).toBe(first!.result_id)
+  expect(second!.result_revision).not.toBe(first!.result_revision)
+  expect(second!.publication_seq).toBe(firstSeq+1)
+  expect(second!.seen).toBe(false)
+  // The revision a stale body is holding no longer exists; only the fresh publication can confirm it.
+  expect((await f.call('results/seen',{task_id:f.task.id,result_id:second!.result_id,result_revision:first!.result_revision,workspace_version:0})).status).toBe(409)
+  expect((await f.seen(second!)).body).toEqual({version:1,status:'seen'})
 })
