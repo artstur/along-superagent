@@ -139,13 +139,15 @@ export class ScheduleCoordination {
     if (!fact||denied.test(fact)) return
     if (/今天|今日|today/i.test(fact)) {
       if (!message.timezone) return
-      const localDay=new Intl.DateTimeFormat('sv-SE',{timeZone:String(message.timezone)})
+      let localDay:Intl.DateTimeFormat
+      try { localDay=new Intl.DateTimeFormat('sv-SE',{timeZone:String(message.timezone)}) } catch { return }
       if (localDay.format(Date.parse(message.receivedAt))!==localDay.format(Date.parse(input.scheduled_at))) return
     }
     const first=/(?:最早|earliest(?: at)?)\s*(\d{1,2}):([0-5]\d)/i.exec(fact)
     if (first) {
       if (!message.timezone) return
-      const clock=new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:String(message.timezone)})
+      let clock:Intl.DateTimeFormat
+      try { clock=new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:String(message.timezone)}) } catch { return }
       if (clock.format(Date.parse(input.scheduled_at))<first[1]!.padStart(2,'0')+':'+first[2]) return
     }
     const duration=durations(fact)

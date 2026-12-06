@@ -70,9 +70,12 @@ export function verifiedHealthProgress(metric: unknown, title: string, current: 
       !(previous.value < threshold.target && current.value >= threshold.target)) return undefined
 
   const chinese = /\p{Script=Han}/u.test(title)
-  const date = new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en', {
-    timeZone: current.timezone, month: 'short', day: 'numeric',
-  }).format(new Date(measuredAt))
+  let date:string
+  try {
+    date = new Intl.DateTimeFormat(chinese ? 'zh-CN' : 'en', {
+      timeZone: current.timezone, month: 'short', day: 'numeric',
+    }).format(new Date(measuredAt))
+  } catch { return undefined }
   const text = chinese ? `截至${date}，已达到${threshold.zhPeriod}${threshold.target}${threshold.zhUnit}目标。`
     : `By ${date}, you reached your ${threshold.en} goal of ${threshold.target} ${threshold.unit}.`
   return { text, sourceKind: 'health', sourceId: current.id, occurredAt: new Date(measuredAt).toISOString(),
