@@ -60,7 +60,9 @@ export function hasDailyMandate(text: string): boolean {
     if (!verb || !daily.test(clause)) return false
     // A constraint after the requested action ("不要太晚") qualifies an affirmative mandate.
     // A daily habit in a different clause supplies no cadence for a one-off reminder.
-    return !declined.test(clause.slice(0, verb.index))
+    // 「别忘了/不要忘了/don't forget」否定的是「忘记」而不是提醒动作，先去掉这几种惯用语再判否定。
+    const before = clause.slice(0, verb.index).replace(/(?:别|不要|勿|不)?忘了|\b(?:don't|do not|never)\s+forget(?:ting)?\b/gi, '')
+    return !declined.test(before)
       && !/仅一次|只提醒一次|一次性|只[要在限]?[今这]天|one.off|just once|only once/i.test(clause)
   })
 }
