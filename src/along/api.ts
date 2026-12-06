@@ -135,7 +135,8 @@ function seqCursor(query: URLSearchParams, cap = MAX_MESSAGE_LIMIT): { beforeSeq
   const raw = query.get('before_seq')
   const beforeSeq = raw === null || raw === '' ? undefined : intParam(query, 'before_seq', 0)
   if (beforeSeq !== undefined && beforeSeq < 0) throw new AlongApiError(400, 'invalid_param')
-  return { beforeSeq, cursor: query.get('cursor') ?? undefined, limit: pageLimit(query, cap) }
+  const cursor = query.get('cursor')
+  return { beforeSeq, cursor: cursor === null || cursor === '' ? undefined : cursor, limit: pageLimit(query, cap) }
 }
 /** Query identity must equal the bound identity — a caller cannot read another user's slice (BC-07-05). */
 function requireQueryUser(query: URLSearchParams, identity: AlongIdentity): void {
