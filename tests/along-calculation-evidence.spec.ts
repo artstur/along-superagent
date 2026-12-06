@@ -170,3 +170,13 @@ it('refuses cross-task and cross-user receipts/read scope, and serializes the ac
  expect(()=>f.store.calculationEvidence.assertCurrent({...f.scope,taskId:'foreign'},receipt.id,input.quantities)).toThrow()
  for(const schema of [QUANTITY_PARAMETERS,QUANTITY_SOURCES])expect(JSON.parse(JSON.stringify(z.toJSONSchema(schema)))).toHaveProperty('type','array')
 })
+
+// combinedUnit 自己会生成 `1/<分母>` 形式的单位（分子无量纲），这类用户参数必须能核实。
+it('verifies a user parameter whose unit has a dimensionless numerator',()=>{
+ const f=fixture('我每月 3 次，请按这个频率安排。')
+ const quantities:CalculationInput['quantities']=[f.equity,{name:'rate',value:'3',unit:'1/month'}]
+ const rate=[{quantity:'rate',kind:'user',event_id:'current_parameters',quote:'每月 3 次'}]
+ expect(f.verify(quantities,rate)).toMatchObject({parameters:[{quantity:'rate',value:'3',unit:'1/month'}]})
+ // 分母词不符仍然拒绝：引文说「每月」，单位写 1/day。
+ expect(()=>f.verify([f.equity,{name:'rate',value:'3',unit:'1/day'}],rate)).toThrow('user parameter literal and unit are not present in its quoted evidence')
+})

@@ -6,6 +6,7 @@ import {afterEach,expect,it,vi} from 'vitest'
 import {startRuntime,type Host} from './fixtures/host.ts'
 import {triggerForDelivery} from '../src/along/delivery.ts'
 import {Store} from '../src/app/store.ts'
+import {AlongStore} from '../src/along/store.ts'
 import type {RequestState} from '../src/along/continuity.ts'
 
 const userId='u_1234abcd',deviceId='d_1234abcd'
@@ -154,3 +155,18 @@ it('supersedes an unanswered original input instead of restarting it after a new
   expect((await f.call('requests/resume',{event_id:'request',workspace_version:0,revision:old.revision})).status).toBe(409)
   expect(f.h.runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(1)
 },30_000)
+
+// message.seq 按用户分配（message_user_seq），全局 ORDER BY seq 会让一个用户的历史把其他用户饿死。
+it('scans every user for automatic continuation even when one user has more than 100 messages',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'along-continuity-scan-'));dirs.push(dir)
+  const store=new AlongStore(join(dir,'along.sqlite'))
+  try {
+    for(const user of ['u_busy','u_quiet']) {
+      store.assertUser(user,'d_'+user)
+      for(let i=0;i<(user==='u_busy'?120:1);i++) store.appendMessage({userId:user,eventId:`e_${i}`,role:'user',direction:'inbound',text:`消息 ${i}`})
+    }
+    const scanned=new Set<string>()
+    store.continuity.tick({tickets:user=>{scanned.add(user);return []},permitted:()=>true,retry:()=>{},continue:()=>false,resume:()=>{}})
+    expect([...scanned].sort()).toEqual(['u_busy','u_quiet'])
+  } finally { store.close() }
+})

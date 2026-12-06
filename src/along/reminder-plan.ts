@@ -221,7 +221,9 @@ export function declinesReminder(text:string,content:string):boolean {
     if (!notify) return false
     const before = clause.slice(0,notify.index)
     const after = clause.slice(notify.index+notify[0].length)
-    const negative = /不要|不用|不必|禁止|勿|别|无需|取消|停止|关闭|撤销|不想|不再|不需要|do not|don't|stop|disable|never|no /i
+    // Word boundaries on the English alternatives: a bare `no ` also matches inside "piano " and
+    // "casino ", which would silently refuse a reminder the user asked for.
+    const negative = /不要|不用|不必|禁止|勿|别|无需|取消|停止|关闭|撤销|不想|不再|不需要|\b(?:do not|don't|stop|disable|never|no)\b/i
     const trailing = /(?:的?(?:安排|通知|提醒|闹钟|计划))?(?:已)?(?:取消|停止|关闭|撤销|不需要|不用|不要)了?$/i.exec(after)
     const prefix = negative.exec(before)
     if (!prefix && !trailing) return false

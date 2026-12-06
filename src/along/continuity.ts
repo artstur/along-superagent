@@ -121,8 +121,12 @@ export class AlongContinuity {
   }
   /** One automatic continuation per original request, irrespective of polls, turns or restarts. */
   tick(runtime:ContinuityRuntime):void {
-    const rows=this.db.prepare(`SELECT user_id,event_id FROM message WHERE role='user' AND direction='inbound'
-      AND audience='conversation' ORDER BY seq DESC LIMIT 100`).all()
+    // seq is allocated per user (message_user_seq), so a global ORDER BY seq lets one user's history
+    // starve every other user's automatic continuation. Bound the scan per user, order globally.
+    const rows=this.db.prepare(`SELECT user_id,event_id FROM (
+      SELECT user_id,event_id,rowid AS rid,ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY rowid DESC) AS recent
+      FROM message WHERE role='user' AND direction='inbound' AND audience='conversation'
+    ) WHERE recent<=100 ORDER BY rid DESC`).all()
     for(const row of rows) {
       const user=String(row.user_id),event=String(row.event_id),version=this.store.workspace(user).version
       const key=`automatic:${user}:${version}:${event}`
