@@ -31,10 +31,16 @@ export function isResearchTaskContent(content:string):boolean {
  return /研究|查询|查天气|比较|(?:安排|规划|决定|挑选|选择|推荐).*(?:徒步|目的地|路线|去哪里)|\bresearch\b|\brecommend\b|\bcheck (?:the )?weather\b|\bplan\b.{0,40}\b(?:route|hike|weekend)\b/i.test(content)
 }
 const normalized=(text:string)=>text.normalize('NFKC').replace(/\s+/g,' ').trim()
-const weatherClauses=(quote:string)=>normalized(quote).split(/[，,。；;!?！？]/).filter(clause=>
- !noActiveAlert(clause)&&!/(?:没有|暂无|未见|未出现|未发布|未生效|不再|解除|取消|终止|失效)|无(?:明显|任何|持续)?(?:暴雨|雷暴|台风|雷电|大风|强风)|如果|假如|如遇|若遇|若有|若出现|若发布|一旦|倘若|当.{0,25}(?:预警|警报|暴雨|雷暴).{0,10}时|\b(?:no|not|without|if|would|cancelled|canceled|lifted|expired)\b/i.test(clause))
+// 灾种清单必须覆盖全部生效预警类别：只列暴雨/雷暴/台风/雷电/大风/强风/高温时，
+// 「当前暂无预警；市气象台发布大雾黄色预警」这类 quote 会被判成「当前无生效警报」，
+// 天气 check 保持 ok，选项可被推荐。
+const HAZARDS='暴雨|雷暴|台风|雷电|大风|强风|极端高温|高温|大雾|暴雪|寒潮|道路结冰|冰冻|沙尘暴|沙尘|霾|霜冻|冰雹|强降水|短时强降水|强降温|山洪|泥石流|滑坡|森林火险|heavy rain|thunderstorm|typhoon|strong wind|fog|heavy snow|blizzard|cold wave|freezing rain|ice|dust|sandstorm|haze|frost|hail|landslide|flash flood|wildfire'
+// 英文句号也要切句：否则 "no active warnings. Fog advisory in effect" 整段被 noActiveAlert 滤掉。
+const NEGATED_OR_HYPOTHETICAL=new RegExp(`(?:没有|暂无|未见|未出现|未发布|未生效|不再|解除|取消|终止|失效)|无(?:明显|任何|持续)?(?:${HAZARDS})|如果|假如|如遇|若遇|若有|若出现|若发布|一旦|倘若|当.{0,25}(?:预警|警报|暴雨|雷暴).{0,10}时|\\b(?:no|not|without|if|would|cancelled|canceled|lifted|expired)\\b`,'i')
+const weatherClauses=(quote:string)=>normalized(quote).split(/[，,。；;!?！？.]/).filter(clause=>
+ !noActiveAlert(clause)&&!NEGATED_OR_HYPOTHETICAL.test(clause))
 const activeAlert=(quote:string)=>weatherClauses(quote).some(clause=>/(?:当前|正在|现正).{0,35}(?:预警|警报)|(?:预警|警报).{0,25}(?:生效中|正在生效|已生效)|(?:已|正在)发布.{0,25}(?:预警|警报)|(?:current|active).{0,25}(?:warning|alert)/i.test(clause))
-const severeWeather=(quote:string)=>weatherClauses(quote).some(clause=>/暴雨|雷暴|台风|雷电|大风|强风|极端高温|heavy rain|thunderstorm|typhoon|strong wind/i.test(clause))
+const severeWeather=(quote:string)=>weatherClauses(quote).some(clause=>new RegExp(HAZARDS,'i').test(clause))
 const routeMeasure=(fact:{label:string;value:string},origins:ResearchEvidence[])=>/\d/.test(fact.value)&&origins.every(source=>source.purpose==='route')
  &&/距离|长度|里程|爬升|海拔|用时|耗时|distance|length|ascent|elevation|duration/i.test(fact.label)
  &&fact.value.replace(/全程|大约|约|总长|累计|往返|单程|上升|下降|爬升|海拔|高度|公里|千米|分钟|小时|米|hours?|minutes?|km|min|m|h|[0-9\s.,+~～–—/:;，。、()（）-]/gi,'')===''
@@ -108,7 +114,7 @@ export function recommendation(store:ResearchStore,scope:ResearchScope,input:Rec
     const alertClear=check.alertStatus==='clear'&&alertSources.length>0&&alertSources.every((source,index)=>validAlert(source)
       &&(!source.publishedAt||recentPublication(source,now))&&noActiveAlert(normalized(check.alertEvidence![index]!.quote))
       &&!activeAlert(check.alertEvidence![index]!.quote)&&!severeWeather(check.alertEvidence![index]!.quote)
-      &&!/(?:雷暴|暴雨|台风|雷电|大风|强风|高温|thunderstorm|typhoon|heavy rain|strong wind)/i.test(check.alertEvidence![index]!.quote))
+      &&!new RegExp(`(?:${HAZARDS})`,'i').test(check.alertEvidence![index]!.quote))
     const alertRisk=check.alertStatus==='risk'&&alertSources.length>0&&alertSources.every((source,index)=>validAlert(source)&&recentPublication(source,now)&&activeAlert(check.alertEvidence![index]!.quote))
     const forecastRisk=check.alertStatus!=='risk'&&check.status==='risk'&&primaryCurrent&&sources.every(source=>recentPublication(source,now))&&check.evidence.some(item=>severeWeather(item.quote))
     if(alertRisk||forecastRisk){status='risk';summary='已核实的气象警报或恶劣天气影响尚未排除，暂不安排该路线。'}
