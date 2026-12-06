@@ -32,7 +32,9 @@ export class TaskIssueStore {
     const checks=result.options.flatMap(o=>o.checks.filter(c=>c.kind==='weather'))
     if (context?.subject==='weather' && (!checks.length || checks.some(check=>check.status==='unknown'))) {
       const written=this.db.prepare('UPDATE task_decision_context SET dispatch_id=?,reason=?,observed_at=? WHERE task_id=? AND (observed_at IS NULL OR observed_at<=?)').run(dispatch,'未取得完整有效的天气依据',at,task,at)
-      if(written.changes) store.appendSync({userId:user,goalId:goal,taskId:task,kind:'task_updated',payload:{task_id:task,execution_failure:{reason:'未取得完整有效的天气依据',at}}})
+      // 与 observe() 同样带上 dispatch_id：task-execution.ts 按 dispatch_id 归属回执，
+      // 缺了它这条失败回执既清不掉，也可能被错认到窗口内另一个 dispatch 上。
+      if(written.changes) store.appendSync({userId:user,goalId:goal,taskId:task,kind:'task_updated',payload:{task_id:task,execution_failure:{reason:'未取得完整有效的天气依据',at,dispatch_id:dispatch}}})
     } else if (result.status==='ready' || checks.length && checks.every(c=>c.status!=='unknown') && context?.subject==='weather') {
       this.settled(store,user,goal,task,dispatch,at)
     }
