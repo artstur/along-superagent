@@ -67,7 +67,14 @@ export async function resolveChatImage(store: AlongStore, agent: Agent, trigger:
   if (!selection) return fail('model_route_unresolved')
   signal.throwIfAborted()
   let info
-  try { info = await llm.resolveModelInfo(selection.provider, selection.model, signal) } catch { return fail('model_image_unsupported') }
+  try { info = await llm.resolveModelInfo(selection.provider, selection.model, signal) }
+  catch (error) {
+    // 中止不是「模型不支持图片」：写成终态会让这条消息永久停在 delivery_failed，
+    // 而重试仍会把同一张图再投一次，用户同时看到失败与带图回复。上面两处 throwIfAborted
+    // 说明这条路径本来就会中止。
+    if (signal.aborted) throw error
+    return fail('model_image_unsupported')
+  }
   if (!info.inputModalities?.includes('image')) return fail('model_image_unsupported')
   signal.throwIfAborted()
   try {

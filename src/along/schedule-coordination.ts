@@ -32,10 +32,15 @@ function quotedSentence(text:string,quote:string) {
 }
 const equivalence=/计入|计作|算作|算入|算进|也算|抵作|替代|代替|合并|共用|顺便|顺手|一并|一起完成|两件事|一举两得|counts? (?:as|towards?)|doubles? as|in place of|instead of|at the same time|combine/i
 const denied=/不(?:要|再|能|可|算|计|应)|别把|取消|不想|假设|例如|举例|what if|for example|cannot|can.t|do not|don.t|does not|doesn.t/i
-function durations(text:string) {
-  return [...text.matchAll(/([\d零一二两三四五六七八九十]+|半)\s*(分钟|小时|minutes?\b|hours?\b)/giu)].map(match=>({
-    minutes:(match[1]==='半'?0.5:scheduleNumber(match[1]!))*(/小时|hour/i.test(match[2]!)?60:1),
-    before:text.slice(0,match.index),after:text.slice(match.index+match[0].length)}))
+// 「一个半小时 / 1个半小时」是 1.5 小时：原正则只在「一」后找单位，匹配失败后回退到
+// 「半」+「小时」，把 90 分钟读成 30 分钟，合并建议的活动窗口随之被缩短。
+export function durations(text:string) {
+  return [...text.matchAll(/([\d零一二两三四五六七八九十]+)\s*个\s*半\s*(小时|分钟|minutes?\b|hours?\b)|([\d零一二两三四五六七八九十]+|半)\s*(分钟|小时|minutes?\b|hours?\b)/giu)].map(match=>{
+    const withHalf=match[1]!==undefined
+    const amount=withHalf?scheduleNumber(match[1]!)+0.5:(match[3]==='半'?0.5:scheduleNumber(match[3]!))
+    return {minutes:amount*(/小时|hour/i.test(withHalf?match[2]!:match[4]!)?60:1),
+      before:text.slice(0,match.index),after:text.slice(match.index+match[0].length)};
+  })
 }
 function compatibleDuration(rule:string,minutes:number|undefined) {
   const required=durations(rule)
