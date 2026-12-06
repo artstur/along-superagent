@@ -9,13 +9,21 @@ import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
 import { alongTools } from '../src/along/tools.ts'
 import { alongSourceRequest, type AlongApiHost } from '../src/along/api.ts'
-import { localWeekday, supportsRecurrence } from '../src/along/reminder-plan.ts'
+import { declinesReminder, localWeekday, supportsRecurrence } from '../src/along/reminder-plan.ts'
 import { nextDailyTime } from '../src/along/task-schedule.ts'
 import { startRuntime } from './fixtures/host.ts'
 import { alongKind } from '../src/sources/along.ts'
 
 const user='u_abc12345',device='d_abc12345', timezone='Asia/Shanghai'
 const first='2027-01-04T02:00:00.000Z' // Monday 10:00 in Shanghai
+
+// An English word ending in "no " ("piano ", "casino ") is not a refusal of reminders.
+it('declines a reminder only on a real negation, not on a word that merely ends in no',()=>{
+  for(const text of ['I have a piano lesson and remind me at 7pm','my casino night starts soon so notify me at 8pm','book the room and remind me at 7pm'])
+    expect(declinesReminder(text,'散步'),text).toBe(false)
+  for(const text of ['no reminders please','do not remind me','never notify me','stop reminding me','别提醒我','不要提醒我'])
+    expect(declinesReminder(text,'散步'),text).toBe(true)
+})
 const explanation='提前准备，保留确认时间。'
 const agent={state:'scheduled',source:'agent',explanation}
 const once=(content:string,at:string)=>({op:'task.create',trigger:{kind:'time',actor:'user',capability:'reminder'},content,scheduled_at:at,reminder_plan:agent})

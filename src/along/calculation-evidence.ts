@@ -71,6 +71,12 @@ function userLiteral(quote: string, value: string, unit: string): boolean {
       if (/^\s*(?:倍|无量纲|dimensionless)(?![A-Za-z])/i.test(after) || /(?:无量纲|dimensionless)\s*[:：]?\s*$/i.test(before)) return true
       continue
     }
+    if (!numerator) {
+      // 分子无量纲（1/<分母>，combinedUnit 自己就会生成这种文本）：只核实分母词。
+      if (new RegExp('^\\s*(?:/|每)\\s*' + denominator + '(?![A-Za-z])', 'i').test(after) ||
+        new RegExp('(?:每|' + escape('per') + '\\s+)' + denominator + '\\s*(?:的)?\\s*$', 'i').test(before)) return true
+      continue
+    }
     const suffix = numerator && new RegExp('^\\s*' + numerator + '(?![A-Za-z])', 'i').exec(after)
     const prefix = numerator && new RegExp(numerator + '\\s*$', 'i').test(before)
     if (!suffix && !prefix) continue
