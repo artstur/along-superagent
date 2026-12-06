@@ -1,4 +1,6 @@
 import { rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+const require = createRequire(import.meta.url)
 import { expect, it, vi } from 'vitest'
 import { alongKind } from '../src/sources/along.ts'
 import { startRuntime } from './fixtures/host.ts'
@@ -114,3 +116,15 @@ it('retires only the confirmed goal and retries its ticket cleanup after restart
     rmSync(host.directory, { recursive: true, force: true })
   }
 }, 20_000)
+
+// 否定/假设守卫必须允许时间词前缀：与 goal-progress.ts 里 comparableText 的口径一致。
+it('does not record a negated statement that starts with a time word as progress', () => {
+  const { containsReportedProgress } = require('../src/along/goal-progress.ts') as typeof import('../src/along/goal-progress.ts')
+  const negated: [string, string][] = [['今天没完成跑步。', '今天没完成跑步'], ['我今天还没做拉伸。', '我今天还没做拉伸'],
+    ['昨天没有跑步。', '昨天没有跑步'], ['今天没跑完，但还是走了3公里', '今天没跑完，但还是走了3公里'],
+    ["today I didn't run.", "today I didn't run"], ['我没完成跑步。', '我没完成跑步'], ["I didn't run today.", "I didn't run today"]]
+  for (const [message, text] of negated) expect(containsReportedProgress(message, text), text).toBe(false)
+  const reported: [string, string][] = [['今天跑了3公里。', '今天跑了3公里'], ['今天完成了跑步。', '今天完成了跑步'],
+    ['本周已经运动 120 分钟。', '本周已经运动 120 分钟'], ['I ran 5 km today.', 'I ran 5 km today']]
+  for (const [message, text] of reported) expect(containsReportedProgress(message, text), text).toBe(true)
+})
