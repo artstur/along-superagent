@@ -1280,13 +1280,16 @@ export class AlongStore {
   conversationContextPage(userId:string,goalId:string,beforeSeq?:number,limit=20):Page<MessageRow> {
     this.assertGoalOwner(userId,goalId)
     const size=pageLimit(limit)
-    const rows=this.all(`SELECT m.* FROM message m WHERE m.user_id=? AND (? IS NULL OR m.seq<?) AND (
+    // 重置截止与 inbox / memory / isCurrentChatInput 同口径：resetWorkspace 只归档目标、不删
+    // message_goal_link，不加这个下界，重置前的全部对话与任务事实仍会进入 Worker 上下文。
+    const cutoff=this.workspace(userId).messageSeq
+    const rows=this.all(`SELECT m.* FROM message m WHERE m.user_id=? AND m.seq>? AND (? IS NULL OR m.seq<?) AND (
       (m.audience='conversation' AND EXISTS (SELECT 1 FROM message_goal_link l WHERE l.message_id=m.id AND l.goal_id=?))
       OR EXISTS (SELECT 1 FROM event_inbox e JOIN user_task t ON t.id=COALESCE(e.task_id,json_extract(e.payload,'$.task_id'))
         AND t.user_id=e.user_id WHERE e.user_id=m.user_id AND e.event_id=m.event_id AND t.goal_id=?
         AND e.status='accepted' AND e.event_type='along.message'
         AND COALESCE(e.kind,json_extract(e.payload,'$.kind')) IN ('task.feedback','task.completed','task.ignored','suggestion.accepted','suggestion.ignored'))
-      ) ORDER BY m.seq DESC LIMIT ?`,userId,beforeSeq,beforeSeq,goalId,goalId,size+1)
+      ) ORDER BY m.seq DESC LIMIT ?`,userId,cutoff,beforeSeq,beforeSeq,goalId,goalId,size+1)
     const items=rows.slice(0,size).map(row=>this.messageRow(row)).reverse()
     return {items,...(rows.length>size?{nextCursor:String(items[0]!.seq)}:{})}
   }
