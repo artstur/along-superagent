@@ -9,6 +9,7 @@
  */
 import { healthInterpretation } from './health-context.ts'
 import { weeklyCompletionNotice } from './completion.ts'
+import { productTextPrefix } from './product-text.ts'
 import type { ManualOccurrence } from './task-occurrence.ts'
 import { FEEDBACK_ALTERNATIVE } from './feedback-alternative.ts'
 import { SCHEDULE_ADVICE } from './schedule-coordination.ts'
@@ -490,12 +491,13 @@ export function alongTools(host: AlongToolsHost, ticketId: string): Tool[] {
         if (taskId && ((!args.notify&&!args.recommendation) || !task || task.goalId !== goalId)) throw new Error('notification task outside this goal')
         let structured = args.recommendation ? recommendation(store.research,researchScope(),args.recommendation) : undefined
         const completionNotice=structured?weeklyCompletionNotice(host,ticketId):undefined
-        if(structured&&completionNotice)structured={...structured,summary:(completionNotice+' '+structured.summary).slice(0,1200),nextStep:(completionNotice+' '+structured.nextStep).slice(0,600)}
+        // 截断必须落在 Unicode 标量边界：slice 会在代理对中间切开，孤立代理被持久化并同步给客户端。
+        if(structured&&completionNotice)structured={...structured,summary:productTextPrefix(completionNotice+' '+structured.summary,1200),nextStep:productTextPrefix(completionNotice+' '+structured.nextStep,600)}
         const notify = structured ? recommendationNotice(structured,task||undefined) : args.notify
         const notification = notify && goal ? { event_id: eventId, kind: notify,
           revision: task ? task.currentRevision : goal.currentRevision } : undefined
         const message = store.appendMessage({ userId: bound.userId, eventId, role: 'assistant', direction: 'outbound',
-          text: structured&&completionNotice?[structured.summary,structured.nextStep].join('\n').slice(0,1200):recommendationText(structured,args.text), causationId: root, replyToMessageId: source.id })
+          text: structured&&completionNotice?productTextPrefix([structured.summary,structured.nextStep].join('\n'),1200):recommendationText(structured,args.text), causationId: root, replyToMessageId: source.id })
         if (goalId !== undefined) store.linkMessageToGoals(message.id, [goalId], 'derived')
         store.research.saveReply(message.id,args,structured,notification)
         store.appendSync({ userId: bound.userId, kind: 'message', goalId, taskId, messageId: message.id,
