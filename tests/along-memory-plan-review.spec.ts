@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {startRuntime, type Host} from './fixtures/host.ts'
 import {DatabaseSync} from 'node:sqlite'
 import {migrateAlongSchema} from '../src/along/migrate.ts'
+import {healthLocalDate} from '../src/along/health-daily.ts'
 import {executorTools,type ExecutorToolsHost} from '../src/app/tools/executor.ts'
 import {settingsPolicy} from '../src/policy.ts'
 import {AlongStore} from '../src/along/store.ts'
@@ -257,7 +258,8 @@ it.each([
   ['你可以根据我的行程自行调整散步的开始时间。',false,true],
 ] as const)('enforces the direct clock grant at both review and commit: %s',async(text,earlier,granted)=>{
   const f=await setup(),match=f.goal('活动安排','散步')
-  const day=new Date(Date.now()+86400000).toISOString().slice(0,10),original=day+'T04:00:00.000Z',later=day+'T11:00:00.000Z'
+  // 「明天」按消息时区解析，与实现共用 healthLocalDate；用 UTC 日期推算会在上海 00:00–08:00 落到前一天。
+  const day=new Date(Date.parse(healthLocalDate(Date.now(),'Asia/Shanghai')+'T00:00:00Z')+86400000).toISOString().slice(0,10),original=day+'T04:00:00.000Z',later=day+'T11:00:00.000Z'
   f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:original})
   f.store.health.savePlan(match.taskId,{state:'scheduled',source:'agent',repeat:'once',explanation:'已有安排',timezone:'Asia/Shanghai'})
   for(const [i,command] of (earlier?['散步时间你可以根据我的行程自动调整。',text]:[text]).entries()){
@@ -306,4 +308,25 @@ it.each(['temporary','preference'] as const)('reviews the next eight eligible cl
   expect(f.store.getTask(userId,first.taskId)!.scheduledAt).toBe(initialClock)
   expect(f.store.messagesByGoal(userId,first.goalId).items).toEqual([])
   expect(f.tickets()).toHaveLength(1)
+})
+
+// The envelope accepts any 1–64 character timezone, so a stored message can carry one Intl rejects.
+// Reading a grant from it must fail closed instead of throwing out of a tool call or a refusal.
+it('refuses a clock grant from an unusable stored message timezone instead of throwing',async()=>{
+  const f=await setup(),match=f.goal('日常活动','午间运动散步')
+  f.store.appendTaskRevision({userId,taskId:match.taskId,scheduledAt:'2026-12-04T04:00:00.000Z'})
+  f.store.health.savePlan(match.taskId,{state:'scheduled',source:'agent',repeat:'once',explanation:'原先午休时段',timezone:'Asia/Shanghai'})
+  const text='今天安排一次散步。我通常午休运动，若时间不合适，你可以直接调整本次散步到今天19点，其他事项保持原安排。'
+  f.h.runtime.along!.service.acceptEvent({event_id:'unusable_zone',schema_version:'1',event_type:'along.user_message',goal_id:match.goalId,
+    occurred_at:new Date().toISOString(),timezone:'Invalid/Zone',payload:{event_type:'along.user_message',text}},{userId,deviceId})
+  f.store.markDelivered('along:'+userId+':unusable_zone',new Date().toISOString())
+  f.remember('trip','本周出差只能晚上运动',new Date(Date.now()+5*86400000).toISOString())
+  await vi.waitFor(async()=>{await f.pump();expect(f.tickets()).toHaveLength(1)})
+  const id='worker-'+f.tickets()[0]!.id
+  await vi.waitFor(()=>expect(f.h.tools.has(id)).toBe(true))
+  const ctx=await f.h.runTool(id,'along_memory_review_context',{}) as {tasks:{clock_change_authorized:boolean}[];current_statements:{evidence_id:string}[]}
+  expect(ctx.tasks[0]!.clock_change_authorized).toBe(false)
+  await expect(f.h.runTool(id,'along_task_update',{task_id:match.taskId,scheduled_at:'2026-12-08T11:00:00Z',reason:'采用之前指定的晚间散步时间',
+    memory_evidence:[ctx.current_statements[0]!.evidence_id]})).resolves.toMatchObject({status:'invalid'})
+  expect(f.store.getTask(userId,match.taskId)?.scheduledAt).toBe('2026-12-04T04:00:00.000Z')
 })
