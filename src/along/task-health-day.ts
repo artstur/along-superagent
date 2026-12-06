@@ -128,7 +128,9 @@ export class HealthDayStore {
         if (start>now) break
         start=end
       }
-      archived.push(...this.db.prepare(`SELECT task_id,id FROM ${this.table} WHERE task_id=? AND end_at>=? AND end_at<=?`).all(String(row.task_id),String(row.start_at),now))
+      // 只收本轮新造出来、且已经结束的天：end_at 必须严格晚于 row 自己的 end_at，
+      // 否则 row 自己也会被选中，与 rows 重复，导致同一 occurrence_id 写两条 task_updated。
+      archived.push(...this.db.prepare(`SELECT task_id,id FROM ${this.table} WHERE task_id=? AND end_at>? AND end_at<=?`).all(String(row.task_id),String(row.end_at),now))
     }
     return [...rows,...archived]
   }
