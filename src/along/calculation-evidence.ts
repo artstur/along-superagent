@@ -54,10 +54,10 @@ const UNIT_WORDS: Readonly<Record<string, string>> = {
   USD: '(?:USD|美元|美金)', CNY: '(?:CNY|人民币|元)', 元: '(?:CNY|人民币|元)', 人民币: '(?:CNY|人民币|元)',
   month: '(?:months?|个月|月)', 月: '(?:months?|个月|月)', year: '(?:years?|年)', 年: '(?:years?|年)',
   day: '(?:days?|天|日)', 天: '(?:days?|天|日)', week: '(?:weeks?|周|星期)', 周: '(?:weeks?|周|星期)',
-  h: '(?:hours?|小时)', hour: '(?:hours?|小时)', 小时: '(?:hours?|小时)', min: '(?:minutes?|分钟)', minute: '(?:minutes?|分钟)', 分钟: '(?:minutes?|分钟)',
-  s: '(?:seconds?|秒)', second: '(?:seconds?|秒)', 秒: '(?:seconds?|秒)', count: '(?:count|个(?!月|小时)|笔|项|次)', '%': '(?:%|％)',
-  m: '(?:m|米)', 米: '(?:m|米)', km: '(?:km|公里|千米)', 公里: '(?:km|公里|千米)',
-  g: '(?:g|克)', 克: '(?:g|克)', kg: '(?:kg|千克|公斤)', 千克: '(?:kg|千克|公斤)',
+  h: '(?:hours?|h|小时)', hour: '(?:hours?|小时)', 小时: '(?:hours?|小时)', min: '(?:minutes?|min|分钟)', minute: '(?:minutes?|分钟)', 分钟: '(?:minutes?|分钟)',
+  s: '(?:seconds?|s|秒)', second: '(?:seconds?|秒)', 秒: '(?:seconds?|秒)', count: '(?:count|个(?!月|小时)|笔|项|次)', '%': '(?:%|％)',
+  m: '(?:m|米)', 米: '(?:m|(?<![千厘分])米)', km: '(?:km|公里|千米)', 公里: '(?:km|公里|千米)',
+  g: '(?:g|克)', 克: '(?:g|(?<![千公])克)', kg: '(?:kg|千克|公斤)', 千克: '(?:kg|千克|公斤)',
 }
 /** Literal/unit evidence is deliberately bounded; it does not infer a goal target or prove the user's statement true. */
 function userLiteral(quote: string, value: string, unit: string): boolean {
@@ -78,7 +78,8 @@ function userLiteral(quote: string, value: string, unit: string): boolean {
       continue
     }
     const suffix = numerator && new RegExp('^\\s*' + numerator + '(?![A-Za-z])', 'i').exec(after)
-    const prefix = numerator && new RegExp(numerator + '\\s*$', 'i').test(before)
+    // prefix 与 suffix 对称地要左边界：否则「5km 10」里的 m 会从 km 蹭到，unit='m' 被判成有据可查。
+    const prefix = numerator && new RegExp('(?<![A-Za-z])' + numerator + '\\s*$', 'i').test(before)
     if (!suffix && !prefix) continue
     if (!denominator) return true
     if (suffix && new RegExp('^\\s*(?:/|每)\\s*' + denominator + '(?![A-Za-z])', 'i').test(after.slice(suffix[0].length)) ||
