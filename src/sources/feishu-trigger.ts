@@ -42,8 +42,6 @@ export function feishuTrigger(input: unknown, botId: string, botAppId: string): 
     meta: { chatId: event.chat_id, messageId: event.message_id, direct, mentioned, ...(event.root_id ? { rootId: event.root_id } : {}),
       ...(event.parent_id ? { parentId: event.parent_id } : {}), ...(event.thread_id ? { threadId: event.thread_id } : {}) } }
 }
-export const feishuParent = (trigger: Trigger): string | undefined =>
-  trigger.source === SOURCE && typeof trigger.meta.parentId === 'string' ? feishuTriggerId(trigger.meta.parentId) : undefined
 export function feishuRef(trigger: Trigger): FeishuRef | undefined {
   const meta = trigger.meta as { chatId?: string; messageId?: string }
   if (trigger.source !== SOURCE || !meta.chatId || !meta.messageId) return undefined

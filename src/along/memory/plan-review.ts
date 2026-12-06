@@ -186,7 +186,11 @@ export class MemoryPlanReviews {
             const action=(fixed[1]??fixed[2])!.trim()
             if(action.length<2||!task.content.includes(action))continue
             if(!row.timezone||!this.identifiesTask(task,action)||!directClockInstruction(text,clause.trim(),task.content))return
-            const timezone=String(row.timezone),relative=fixed[3]!,base=healthLocalDate(String(row.at),timezone)
+            const timezone=String(row.timezone),relative=fixed[3]!
+            // The envelope accepts any 1–64 character timezone; an unusable one must not grant a clock
+            // and must not throw out of a tool call or a ChangeSet refusal.
+            let base:string
+            try { base=healthLocalDate(String(row.at),timezone) } catch { return }
             const localDate=relative.includes('-')?relative:new Date(Date.parse(base+'T00:00:00Z')+(/后天/.test(relative)?2:/明/.test(relative)?1:0)*86400000).toISOString().slice(0,10)
             let hour=scheduleNumber(fixed[5]!)
             if(/中午|下午|晚上/.test(fixed[4]??'')&&hour<12)hour+=12
@@ -361,7 +365,8 @@ export class MemoryPlanReviews {
         WHERE r.task_id=? AND r.scheduled_at IS NOT NULL AND m.timezone IS NOT NULL ORDER BY r.revision DESC LIMIT 1`).get(task.id)
       const zone=this.store.health.daily(task.id)?.zone??prior.timezone??(grant.kind==='specified'?grant.timezone:undefined)??(sourceClock?String(sourceClock.timezone):undefined)
       if(!zone)return 'memory_review_local_date_unknown'
-      const day=new Intl.DateTimeFormat('en-CA',{timeZone:zone,dateStyle:'short'})
+      let day:Intl.DateTimeFormat
+      try { day=new Intl.DateTimeFormat('en-CA',{timeZone:zone,dateStyle:'short'}) } catch { return 'memory_review_local_date_unknown' }
       if(day.format(new Date(at))!==day.format(new Date(task.scheduledAt)))return 'memory_review_preserve_occurrence_date'
       if(this.store.coordination.clockOccupied(scope.userId,d.goalId,at))return 'memory_review_time_occupied'
       if(facts.some(m=>m.expiresAt&&Date.parse(m.expiresAt)<=Date.parse(at)))return 'memory_review_exception_ends_before_task'
