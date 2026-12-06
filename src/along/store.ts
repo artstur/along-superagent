@@ -1556,7 +1556,9 @@ export class AlongStore {
 
   /** The staged bytes of one `(user, event)` for Worker delivery; the row's bytes are verified against its digest. */
   chatImageBytes(userId: string, eventId: string): { attachmentId: string; mediaType: ChatImageMediaType; data: Uint8Array } | undefined {
-    const row = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', userId, eventId)
+    // failed 是终态：failChatImage 的契约写明「the row stops being retried」，不排除它，
+    // 重试会把同一张已判终态失败的图再投一次。
+    const row = this.one("SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ? AND status <> 'failed'", userId, eventId)
     if (row === undefined) return undefined
     const data = new Uint8Array(row.data as Uint8Array)
     if (chatImageDigest(data) !== this.text(row.digest)) return undefined
