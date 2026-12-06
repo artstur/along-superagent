@@ -59,12 +59,14 @@ export const LOCATION_READ_INPUT = z.strictObject({
 }).refine(args => args.kind === 'visits' || (!args.from && !args.to))
 
 export function readLocation(store: AlongStore, userId: string, args: z.infer<typeof LOCATION_READ_INPUT>, now = Date.now()) {
-  const upper = new Date(now).toISOString()
   if (args.kind === 'current') {
-    const location = store.latestLocation(userId, upper)
+    // 接受侧允许客户端时钟快 5 分钟（acceptLocation）；读侧必须用同一个上界，
+    // 否则刚被接受的未来时间戳会被 occurred_at<=now 排除，答成 not_synced。
+    const location = store.latestLocation(userId, new Date(now + 5 * 60_000).toISOString())
     if (!location) return { availability: 'not_synced' }
     return { availability: (now - Date.parse(location.observation.observed_at) <= 15 * 60_000 ? 'current' : 'stale'), ...location }
   }
+  const upper = new Date(now).toISOString()
   const to = args.to ? utc(args.to) : upper
   const from = args.from ? utc(args.from) : new Date(Date.parse(to) - 7 * 86_400_000).toISOString()
   if (from >= to || Date.parse(to) - Date.parse(from) > 31 * 86_400_000) throw new Error('Choose a positive visit window of up to 31 days.')
