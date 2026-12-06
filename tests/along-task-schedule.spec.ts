@@ -14,3 +14,11 @@ it('renews at the delegated civil time across DST gaps and folds, leap day, and 
   expect(hasDailyMandate('每天晚上十点提醒我睡觉，不要太晚。')).toBe(true)
   for(const text of ['只在今天提醒我','我每天走路','不用每天提醒','禁止每天提醒我。','我每天上班，明天提醒我取快递。','如果每天提醒我会怎么样','每天跑步。仅今天提醒我。']) expect(hasDailyMandate(text)).toBe(false)
 })
+
+// 「别忘了/不要忘了/don't forget」否定的是「忘记」，不是提醒动作：这是明确的每日提醒请求。
+it('reads a forget-idiom as an affirmative daily mandate and still refuses real negations', () => {
+  for (const text of ['每天别忘了提醒我喝水', '每天不要忘了提醒我吃药', '别忘了每天提醒我喝水', "Don't forget to remind me daily"])
+    expect(hasDailyMandate(text), text).toBe(true)
+  for (const text of ['不要每天提醒我', '每天不用提醒我', '别提醒我', '禁止每天提醒我'])
+    expect(hasDailyMandate(text), text).toBe(false)
+})
