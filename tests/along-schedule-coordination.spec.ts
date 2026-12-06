@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach,beforeEach,expect,it,vi } from 'vitest'
 import { AlongStore } from '../src/along/store.ts'
+import { durations } from '../src/along/schedule-coordination.ts'
 import { createInbox } from '../src/along/inbox.ts'
 import { createChangeSetModule } from '../src/along/changeset.ts'
 import { MemoryService } from '../src/along/memory/service.ts'
@@ -231,4 +232,11 @@ it('does not turn an explicit lack of separate time into a standalone schedule s
   expect(store.coordination.suggest(user,goal,proposal(target)).status).toBe('quiet')
   expect(store.goalDetail(user,goal).suggestions).toEqual([])
   expect(count()).toBe(prior)
+})
+
+// 「一个半小时」是 1.5 小时：原来的正则只在「一」后找单位，匹配失败后回退到「半」+「小时」，
+// 把 90 分钟读成 30 分钟，合并建议的活动窗口随之被缩短。
+it('reads N-and-a-half durations as N plus one half, not as half an hour', () => {
+  for (const [text, minutes] of [['一个半小时', 90], ['1个半小时', 90], ['两个半小时', 150], ['半小时', 30], ['三十分钟', 30], ['十分钟', 10], ['2小时', 120]] as const)
+    expect(durations(text)[0]?.minutes, text).toBe(minutes)
 })
