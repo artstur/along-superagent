@@ -45,6 +45,18 @@
 - [跨会话记忆、目标协同与验收 Prompt](along/027-memory-coordination.md)
 - [定时记忆维护](along/008-scheduled-maintenance.md)
 - [代码质量与文档整理记录](along/010-code-quality.md)
+- [联网研究与推荐](along/010-live-research.md)
+- [Agent 编排任务时安排提醒](along/011-reminder-planning.md)
+- [Worker schema 恢复](along/011-worker-schema-recovery.md)
+- [显式每周任务完成](along/012-weekly-completion.md)
+- [目标编排与执行契约](along/014-orchestration-foundation.md)
+- [新目标编排验收矩阵](along/014b-orchestration-evaluation.md)
+- [确定性计算能力](along/015-calculation.md)
+- [Along prompt 与能力索引](along/017-prompts-and-skills.md)
+- [私有任务触发修复评审](along/017-task-trigger-review.md)
+- [窄口径存量任务改写](along/018-single-task-mutations.md)
+- [存量目标首次就绪续跑](along/019-source-ready-bootstrap.md)
+- [私有读取等待与刷新凭证恢复](along/020-private-read-wait.md)
 
 ## 保留的 GitHub / 飞书编程 Agent 指南
 
