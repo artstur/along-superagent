@@ -34,9 +34,11 @@ export function sameProgressText(a: string, b: string): boolean {
 export function containsReportedProgress(message: string, text: string): boolean {
   const claim=text.replace(/[.!。！]+$/u, '')
   if (/^(?:我)?(?:已经|已|刚刚)?(?:完成了?|做完了?|打卡了?|搞定了?)$|^(?:done|finished|completed|checked in)$/iu.test(claim)) return false
+  // 否定/假设守卫必须允许时间词前缀，与上面 comparableText 的口径一致：
+  // 「今天没完成跑步」「昨天没有跑步」「today I didn't run」都是否定陈述，不能记成进展。
   return (message.match(/[^。！？!?；;\r\n]+[。！？!?；;]?/gu) ?? [])
     .some(part => !/[?？]$/u.test(part) && part.trim().replace(/[.!。！;；]+$/u, '') === claim) &&
-    !/^(?:我)?(?:还没|仍未|没有|没|尚未|计划|准备|想|如果|假设|希望|打算|预计)|^(?:if\b|i (?:want|plan|hope|will|haven't|didn't)\b)/iu.test(claim)
+    !/^(?:我)?(?:今天|今日|昨天|昨日|前天|刚才|刚刚)?(?:还没|仍未|没有|没|尚未|计划|准备|想|如果|假设|希望|打算|预计)|^(?:if\b|(?:(?:today|yesterday|just now)\s+)?i (?:want|plan|hope|will|haven't|didn't)\b)/iu.test(claim)
 }
 
 const accumulation = {
