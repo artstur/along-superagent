@@ -72,11 +72,11 @@
 
 `POST /along-source/api/requests/status` 接收 `{event_ids, workspace_version}`，按原事件返回排队、真实执行、等待、必要输入、可恢复、答复、取代或停止状态。状态来自绑定账号的消息、Ticket、Assignment、Router Decision 与 delivery，不按经过几分钟推断失败。只有 conversation assistant 实际 reply_to 原话才算已答复；运行日志和开发记录不能替代。
 
-`POST requests/resume` 接收 `{event_id, workspace_version, revision}`；revision 是服务器状态指纹。原工单失败可 retry，真实回合结束无答复可一次同请求 continuation，Router unavailable 可重新评估原事件。所有操作保留原事件、目标、Mandate，重复恢复幂等，旧状态409。新输入、目标修订/删除、用户停止、撤权禁止复活。Executor 只在观察到真实 quiet idle 时写内部 `report.origin=executor_idle`；未知等待、progress、必要用户输入及持久来源等待不触发自动续接。自动尝试每原请求最多一次，状态轮询不调用模型。
+`POST requests/resume` 接收 `{event_id, workspace_version, revision}`，`revision` 是服务器状态指纹。原工单失败可 retry，真实回合结束无答复可一次同请求 continuation，Router unavailable 可重新评估原事件。所有操作保留原事件、目标、Mandate，重复恢复幂等，旧状态返回 409。新输入、目标修订或删除、用户停止、撤权会阻止旧请求复活。Executor 观察到真实 quiet idle 才写内部 `report.origin=executor_idle`。未知等待、进度、必要用户输入和持久来源等待继续等待对应条件。后台自动续接按账号检查最近 100 条可信直接聊天输入，每个原请求最多自动尝试一次。状态轮询只读。
 
-`POST results/status` 接收 `{task_ids, workspace_version}`，只返回已有执行证据和真实持久发布的研究或计算结果。每条含 `result_id/result_revision/goal_id/task_id/occurrence_id?/event_id/created_at/seen`，计算另含 receipt。稳定结果ID绑定实际期次；同一期的已验证新发布更新revision，不增加历史执行次数。推荐以自己的validUntil、实际任务修订、期次和来源版本核对有效性；取消、撤回、明确过期不作为新结果。旧push十分钟过滤继续使用，离线后的发现不靠补发历史横幅。
+`POST results/status` 接收 `{task_ids, workspace_version}`，只返回有执行证据且已持久发布的研究或计算结果。每条含 `result_id`、`result_revision`、`publication_seq`、`goal_id`、`task_id`、可选的 `occurrence_id`、`event_id`、`created_at` 和 `seen`，计算结果另含 `calculation_receipt_id`。`publication_seq` 取本次读取的 `sync_outbox.seq`，对应客户端在同步中收到的 `item.seq`。同一期发布新正文时沿用结果 ID 并更新修订。仅重分类通知时，发布序号可以前进，结果修订与已读状态沿用原值。推荐按有效期、实际任务修订、期次和来源版本核对，取消、撤回或明确过期的记录退出发现范围。通知维持十分钟有效期，离线后的结果从持久发布记录发现。
 
-`POST results/seen` 接收 `{task_id,result_id,result_revision,workspace_version}`。客户端只有成功展示该具体结果且页面可见时确认，缓存、后台加载和通知送达都不算看过。服务端 meta 持久记录 seen；离线确认按原身份排队，重连幂等补传，错误资源404、旧修订409。配对身份来自Host绑定header；body不能声明用户。旧服务404时沿用旧页面，不编造执行状态或已看事实。
+`POST results/seen` 接收 `{task_id,result_id,result_revision,workspace_version}`。页面可见且实际展示了与发布序号匹配的正文后，客户端才确认该修订。服务端按绑定账号、工作区版本、结果 ID 和修订持久记录已读。离线确认按原身份排队，重连幂等补传。资源不可用返回 404，旧修订返回 409。配对身份由 Host 的绑定请求头提供。旧服务缺少路由时，Host 区分未识别的 404 与实现该接口的服务所返回的版本化 404，以保留待补传的离线确认。[客户端接入契约](https://github.com/artstur/along/blob/main/docs/goal-agent-flow.md#原请求恢复与结果已读)
 
 实现见 `src/along/continuity.ts`；真实注册Runtime/API、源工具发布、跨期/修订、离线30分钟、重启和隔离边界由 `tests/along-continuity-{runtime,results}.spec.ts` 回归。该代码与合成验证不代表已部署或系统通知实机送达。
 

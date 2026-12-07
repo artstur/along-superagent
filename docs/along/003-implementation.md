@@ -1,6 +1,6 @@
 # Along 实施与验收
 
-> 2026-11-30 核对第 1 节实现索引（代码基线 `4702238`）。后续章节保留各阶段的设计和验收条件，实际证据见对应实施记录。
+> 第 1 节是实现索引。后续章节保留各阶段的设计和验收条件，实际证据见对应实施记录。
 
 ## 1. 现有能力与扩展位置
 
@@ -19,9 +19,11 @@
 | 健康 7 类摘要 | 阶段 C 已接通新协议、前后台可靠队列、逐目标自动派工与跟进；真机后台机会待验收 | [HealthKitReader](https://github.com/artstur/Along/blob/main/ios/AlongHealth/Sources/HealthKitReader.swift) |
 | 主动健康复查与任务结果 | 已支持按目标本地日期持久去重的复查；执行结果作为任务证据交付，不混入直接聊天 | [主动健康编排与任务结果](024-proactive-health-and-results.md)、[执行结果投影](../../src/along/task-execution.ts) |
 | 任务完成与历史分页 | 已实现：完成反馈经 `task.completed` 事件入 Inbox 并落为任务的完成事实（重复事件只产生一次效果）；目标、任务与消息按 keyset 分页读，历史任务可按 `goal_id` 翻页，任务行附带只读执行摘要 | [Inbox](../../src/along/inbox.ts)、[业务存储](../../src/along/store.ts)、[执行记录投影](013-task-execution-history.md) |
+| 原请求恢复与任务结果已读 | 按原事件查询或恢复请求，已读确认绑定结果发布与修订 | [任务生命周期契约](026-task-lifecycle.md#原请求连续执行与结果发现2026-12-04) |
+| 聊天图片 | 每条消息可暂存一张图片，已接收的事件绑定附件，由目标聊天 Worker 按实际推理模型能力取图 | [上传与投递](#聊天图片的暂存与投递) |
 | 私有数据读取与等待 | 已实现：来源事实与私有读取按用户／目标／任务范围授权，数据未就绪时持久等待并可凭新的可信证明恢复，不靠反复调模型 | [来源状态](../../src/along/source-state.ts)、[私有读取等待](020-private-read-wait.md) |
 | 地理位置 | iPhone 定位和到访按账号持久入库，相关工单按需读取 | [位置接口](016-source-state.md#paired-iphone-location) |
-| 业务库 schema | `ALONG_SCHEMA_VERSION = 26`，包含 `memory_document` 和 `memory_backfill` | [业务库 schema](../../src/along/schema.ts)、[记忆文档与补录](006-memory-implementation.md#我的记忆文档) |
+| 业务库 schema | schema 26 加入记忆文档与补录，27–28 加入工单记忆读取及目标复评，29 加入聊天图片暂存。当前版本取 `ALONG_SCHEMA_VERSION` | [业务库 schema](../../src/along/schema.ts)、[迁移](../../src/along/migrate.ts) |
 | 自动生效 | 当前页面同步并展示已校验变更，用户可通过聊天纠正，或确认删除当前目标 | [Along 目标与聊天](https://github.com/artstur/along/blob/main/docs/goal-agent-flow.md)、[阶段 B 测试](../../tests/along-phaseB.spec.ts) |
 | 个人工作区冷交接 | 保留 Agent 侧归档工具和数据契约。日常连接使用普通云端配对，App 和 Host 已停用冷交接入口 | [冷交接归档](019-personal-cloud-handoff.md) |
 
@@ -38,6 +40,12 @@ Along Host 与 Along Agent 的新协议已有合成数据验证；真机配对�
 | Agent 已经处理，手机还没看到结果 | [工单关联](../../src/along/worklink.ts) 可从 Trigger 找到 Ticket 和 Assignment，再核对 [ChangeSet](../../src/along/changeset.ts)、[执行记录](../../src/along/runrecord.ts) 及 [workspaceSync](../../src/along/store.ts)。 | 手机拉取 `/sync`，持久保存当前页后确认游标。直接回复回到原会话，后台执行结果归原任务。对话与后台消息的归属见[聊天边界](011-conversation-boundary.md)。 |
 
 运行 `pnpm exec vitest run tests/along-phaseA.spec.ts tests/along-phaseA-verify.spec.ts` 可检查正常建任务、重复提交、投递重启及离线重连。投递恢复的验收同时覆盖两个结果：最初受理的请求不产生第二份工作，最初拒绝的请求重启后仍同步一次失败。
+
+### 聊天图片的暂存与投递
+
+`POST /along-source/api/chat/images/stage` 从 Host 的可信绑定取得身份，按账号、设备、事件和工作区版本暂存图片。就绪探针返回 `chatImages: 1`。Inbox 受理 `along.user_message` 时在同一事务绑定 `attachment_id`。暂存表 `chat_image_stage` 属于 schema 29，冷交接包排除该表。[Agent API](../../src/along/api.ts) · [暂存表](../../src/along/chat-image-schema.ts)
+
+投递时以 `agent.model.current()` 读取下一次推理实际使用的模型，再核对图像输入能力。Worker 从已受理的事件取图并保存为 DSH 附件，Router 和业务同步只见 `has_image`。模型解析期间收到中止信号时，沿用执行层的中止处理，可重试。取图、模型能力或附件保存发生终态失败时，原消息收到 `delivery_failed`，该暂存行退出投递。[图片投递](../../src/along/chat-image-delivery.ts) · [双端验收契约](https://github.com/artstur/along/blob/main/docs/stage-b-tech-design.md#2026-12-05-对话支持上传图片ats-216)
 
 ## 2. 阶段
 
