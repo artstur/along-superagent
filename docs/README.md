@@ -8,6 +8,8 @@
 | --- | --- |
 | 启动独立的本地开发环境 | [本地运行](../README.md#本地运行) |
 | 排查聊天待同步、投递重启或结果未出现 | [从聊天消息追到投递结果](along/003-implementation.md#从聊天消息追到投递结果) |
+| 核对图片暂存和 Worker 图像能力 | [聊天图片的暂存与投递](along/003-implementation.md#聊天图片的暂存与投递) |
+| 核对原请求恢复和结果已读 | [原请求连续执行与结果发现](along/026-task-lifecycle.md#原请求连续执行与结果发现2026-12-04) |
 | 核对目标聊天与后台编排的可见性边界 | [聊天边界、兼容迁移与验收](along/011-conversation-boundary.md) |
 | 理解长期记忆、个人文档和历史补录 | [长期记忆接线](along/006-memory-implementation.md)、[我的记忆](along/006-memory-implementation.md#我的记忆文档)、[维护调度](along/008-scheduled-maintenance.md) |
 | 修复存量的错误记忆 | [存量记忆修复](along/governed-memory-repair.md) |
