@@ -12,7 +12,7 @@
 
 验收：直接对话保留；后台文字不进入 chat；结果、推荐、任务与提醒保留；旧缓存重放可收敛；分页 seq 不变；历史维护失败原子回滚且不跨用户；模型不能伪造消息 audience。手机本轮断开，签名包准备后待原机覆盖更新、前台验证。
 
-Worker 的 along_conversation_read 在数据库 LIMIT 前筛选可信对话与真实任务事件，messages 仅返回 conversation。task.feedback / completed 保留在单独标注 source=task_event 的 task_feedback 中，不被误写为本人聊天；内部执行和隔离开发消息既不进入 messages，也不占用分页名额。底层审计读取仍保留全部记录。
+Worker 的 `along_conversation_read` 在数据库分页前应用账号的工作区重置截止，再筛选可信对话与已受理的任务事件。重置前的对话与任务反馈只留在底层审计记录。聊天进入 `messages`，任务反馈单独进入标注 `source=task_event` 的 `task_feedback`。后台执行和隔离开发消息不占用分页名额。
 
 历史隔离的同步更正携带 classification_only=true，保留推荐和原通知定位身份，但不构成新的通知意图。客户端和Host需明确跳过该类同步的通知下发，不能只靠设备历史去重。
 
