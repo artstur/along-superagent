@@ -65,15 +65,7 @@ const localDeployment = (settings: Settings): boolean =>
 
 这是 **Settings 存储层**的记录，不是插件层的 disabled 开关。首次启动时 sqlite 里没有 `sources` 记录，于是 setup 走 GitHub 分支并报 `repositoryUnset`（`/orchestrator/api/state` 可见），Runtime 停在 `paused / setupPending`。
 
-沿的 Mac 启动器已在 `along/tools/activate.mjs:260-265` 处理了这一点：**仅当业务库不存在时**（首次建库），用一段 node 脚本写入同一份 seed：
-
-```js
-store.saveSettings({ ...s,
-  sources: { ...s.sources, along: {enabled:true,config:{}}, github: {enabled:false,config:{}}, feishu:{enabled:false,config:{}} },
-  eval: { ...s.eval, mode: 'auto' } })
-```
-
-云端部署必须复刻这一步。注意 `node:sqlite` 读 TypeScript 源码需要 `--experimental-transform-types`（Node 24 对 `enum` 等语法仍报错）。
+Mac [启动器](https://github.com/artstur/along/blob/main/tools/activate.mjs)在 `orchestrator.sqlite` 文件不存在时通过 Store 初始化来源开关与 `eval.mode=auto`。云端[初始化脚本](https://github.com/artstur/along/blob/main/deploy/superagent-seed.mjs)检查编排库内的 `settings-revision`，已有设置时跳过播种。`along.sqlite` 单独保存目标、任务等业务数据。
 
 ### 3.1 两种写库路径
 
@@ -196,9 +188,9 @@ pip 官方源 `files.pythonhosted.org` 实测只有 **27 kB/s**，`hy-memory` �
 - **不装编译工具链**（无 C 扩展需要编译）；
 - 基础镜像在**本机构建并保留**，避免在服务器上重复拉取。
 
-### 5.2 扩容建议（本次拍板：就用这台，Host 暂不接）
+### 5.2 V-1 单服务探针的容量估算
 
-部署形态 = **只跑 superagent 一个长驻服务**（Along Host 暂不接入），因此容量需求明显低于沿仓库原设计（host 容器 512m + agent 容器 2g 的两段式不再需要）。
+V-1 只运行一个常驻 Along Agent。下列测量和估算均未计入 Host。
 
 按组件拆：
 
@@ -288,7 +280,7 @@ MiniMax 自己的 `embo-01` 是自家形状（请求体要 `texts`、响应是 `
 少了 `reasoning_effort=low` 之后，SDK 内部提取与治理分类都按满额思考跑，11-28 03:00 的维护批次因此连续
 514 次失败（详见[定时维护](008-scheduled-maintenance.md#云端事故记录2026-11-28)）。
 
-云端 env 现在固定携带：
+2026-11-28 修复后记录的云端配置如下。
 
 ```
 MEMORY_LLM_API_KEY=…            MEMORY_LLM_BASE_URL=https://api.minimaxi.com/v1
@@ -310,32 +302,6 @@ MEMORY_EMBEDDING_DIMS=1024       MEMORY_EMBEDDER_BATCH_SIZE=20
 3. **基础镜像在本机构建并保留**：DSH 发行物 + bundle 构建产物合计 2.63 GB，在服务器上重复构建既慢又占磁盘。
 
 
-
-部署形态 = **只跑 superagent 一个长驻服务**（Along Host 暂不接入），因此容量需求明显低于沿仓库原设计（host 容器 512m + agent 容器 2g 的两段式不再需要）。
-
-按组件拆：
-
-| 组件 | 内存 | 依据 |
-| --- | --- | --- |
-| superagent 空载 | **实测 95 MiB RSS**（容器 45 MiB） | 本次实测 |
-| superagent + N 路并发 worker | 每路 ~150–250 MiB | 沿仓库口径「4 并发 ≈ 数百 MB～1GB」 |
-| Hy-Memory Python 进程 | ~230 MiB 峰值 | 沿仓库 Mac 实测（`006-memory-implementation.md`） |
-| Docker daemon + 系统 + multica | ~1.1 GB（已实测占 565 MiB + 系统） | 本次实测 |
-| 磁盘 | 镜像 2.6 GB（DSH）+ ~2 GB（Hy-Memory）+ 构建缓存 2.7 GB + 数据卷 | 本次实测 |
-
-**推荐配置：4 核 8 GB**（当前 2 核 3.5 GB 需扩容）。
-
-- 内存 8 GB：system+multica ~1.1 GB + superagent 并发 ~1 GB + Hy-Memory ~0.3 GB + 余量，宽松。
-- 若只保持 superagent 空载 + 单 worker + Hy-Memory，4 GB 也够，但并发一上来就会触发 OOM。
-- CPU 4 核：`executor.maxWorkers` 可保持默认 3（沿的默认 `maxWorkers: 3`），DSH worker 是子进程，2 核下并发会互相拖慢。
-- **磁盘至少 60 GB**：当前 40 GB 已用 18 GB，加上 Hy-Memory 镜像与构建缓存会逼近上限；沿的 `along.sqlite` 与 Hy-Memory 的 Chroma/Kuzu 数据目录都会持续增长。
-
-**在这台机（3.5 GB）上的临时降级方案**，若不扩容也能先跑起来：
-- `executor.maxWorkers` 从 3 降到 1；
-- `mem_limit` 给 superagent 容器 1.5g，不设 Hy-Memory（走 SQLite 降级）；
-- 先清构建缓存（`docker builder prune`）腾出 2.7 GB；
-- 不用 Hy-Memory 时沿的 SQLite 降级语义明确（文档：「Omit `alongMemory` to retain local governance and explicit SQLite fallback; this does not silently disable conversations」）。
-
 ## 6. 验证范围
 
 独立 V-1 探针与后续云端联调不是同一次验证；下表分开记录，不推定其他部署环境的状态。
@@ -351,7 +317,7 @@ MEMORY_EMBEDDING_DIMS=1024       MEMORY_EMBEDDER_BATCH_SIZE=20
 
 ## 7. 结论与影响
 
-V-1 推翻的是「Linux 只能用一次性 headless 进程」，不是 Tier 1 本身。Tier 1 仍可用 headless runner；Tier 2 可用长驻 Along Agent 承载事件工作区。Tier 2 首次建库需要写入 settings seed（§3），不能只改插件开关。
+V-1 验证了常驻 Along Agent 可以在 Linux 承载事件工作区。首次启动的设置条件见 §3，现行编排见 [Along 部署手册](https://github.com/artstur/along/blob/main/deploy/README.md)。
 
 公网 TLS / CA 与回退、长时稳定性、断电恢复，以及超出 §5.3.1 样例的记忆质量，都不能从 V-1 或后续 Host 联调推定。各拓扑的验证要求以 Along 部署手册为准。
 
