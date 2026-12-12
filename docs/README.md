@@ -19,7 +19,7 @@
 | 核对已实现范围和待验项 | [实施与验收](along/003-implementation.md) 第 1 节 |
 | 核对配对账号的昵称与工作区重置 | [Along 设置与账号规则](https://github.com/artstur/Along/blob/main/docs/user-settings.md)，桥接路由见 [Along API](../src/along/api.ts) |
 | 核对任务完成、历史分页与私有数据等待 | [实施与验收](along/003-implementation.md) 第 1 节、[执行记录投影](along/013-task-execution-history.md) |
-| 设计任务触发、待办展示、证据完成和过期 | [用户场景、产品技术方案与可复用 prompt](along/026-task-lifecycle.md) |
+| 核对待办窗口、步行证据与达标通知 | [任务生命周期](along/026-task-lifecycle.md)、[定时步行和完成通知](along/026-task-lifecycle.md#定时步行和完成通知) |
 | 核对跨任务反馈与偏好证据 | [同目标跨任务反馈](along/025-cross-task-feedback.md) |
 | 核对 OKX 成交账单报告与策略复盘边界 | [私有历史报告](along/021-okx-history.md) |
 | 查找 DSH 核心模块与测试 | [代码架构索引](007-architecture.md)；Along 入口为 [`src/along/`](../src/along/) 和 [`src/app/runtime.ts`](../src/app/runtime.ts) |

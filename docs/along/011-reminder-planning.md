@@ -21,7 +21,9 @@
 | needs_time | question 为 2–240 字符 | scheduledAt 缺省，具体问题在本目标对话中出现 |
 | off | reason 为 opt_out 或 untimed | scheduledAt 缺省，已有预约撤回 |
 
-持续委托的 scheduled 计划另有 timezone（用户原始入站事件中的 IANA 时区）和 wallTime（建立或明确调整委托时的 ISO 时间戳）。weekly 另有 weekday，以 ISO 1–7 指定实际提醒日。出差、服务离线或遇到夏令时变化后，后端仍以委托时区和原墙钟续排。春季不存在的钟点顺延，下一次恢复原钟点。服务端和手机以同一 task ID、实际时间和修订识别重复与撤销。每次到期仍用既有 task_updated.payload.notification.kind=reminder_due；previousDailyOccurrence 在日、周自动续排时均仅对对应的新修订有效。
+持续委托的 scheduled 计划另有 timezone（用户原始入站事件中的 IANA 时区）和 wallTime（建立或明确调整委托时的 ISO 时间戳）。weekly 另有 weekday，以 ISO 1–7 指定实际提醒日。出差、服务离线或遇到夏令时变化后，后端仍以委托时区和原墙钟续排。春季不存在的钟点顺延，下一次恢复原钟点。服务端和手机按任务、期次及排程识别重复与撤销。`previousDailyOccurrence` 只对所续排的新修订有效。
+
+[可核实的周期步行](026-task-lifecycle.md#定时步行和完成通知)按安排当天结算，原钟点只用于催办。期次调度只为未完成的安排发出 `reminder_due`。任务到点后续排，不再另派 Worker 追问完成情况。
 
 scheduled 的 agent 来源说明与 needs_time 的问题在同一 changeset 事务中写入普通对话。解释和问题本身不触发额外系统横幅。user 来源必须直接指向本任务的提醒动作及原文钟点；课程、截止时刻和 Agent 挑选的提前量有独立意义。手机只接受服务端投影的两个时区字段，Worker 不能输入这两个值。
 
