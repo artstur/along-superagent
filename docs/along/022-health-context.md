@@ -1,24 +1,21 @@
-# 健康汇总 context 兼容扩展（本轮固定边界）
+# 健康摘要与证据边界
 
-沿 schema_version 1 / summarizer_version along-health-v1 的7种既有 scalar summary新增可选 `context`，标量value/unit/statistic/window保持。它只承载原生已经在contextReview授权下计算的汇总，没有HK样本、样本ID、逐条原始记录。
+`along.health_summary_updated` 沿用 `schema_version: 1`、`summarizer_version: along-health-v1` 和七类标量摘要。iPhone 按用户选择和 `contextReview` 授权附加可选的 `context`。仅睡眠与健身记录支持该字段，旧摘要仍可读取。原始样本、样本 ID、坐标和轨迹不进入事件。[设备采集规则](https://github.com/artstur/along/blob/main/docs/device-data-sources.md#健康事件保留已授权上下文汇总) · [字段与数值校验](../../src/along/health-context.ts)
 
-- type sleep: context允许 `windowDays`(7), `daysWithData`(0..7), `averageThroughAt` ISO时间, `latestWindowOpen`布尔, `averageMinutes`/`latestNightMinutes`/`previousNightMinutes` 非负有限分钟（可省略/空）, `latestSleepStartAt`/`latestWakeAt` ISO时间（可省略/空）。这些来自sleepSummary原字段。窗的结束是统计边界，不是实际醒来；latestNight与previousNight各有标签。旧value回退previousNight的逻辑保留，缺时段就保持未知。
-- type workout: context允许 `windowDays`(28), `weekStartAt` ISO时间, `todayMinutes`/`todayCount`/`yesterdayMinutes` 非负有限汇总, `latestWorkoutAt` ISO时间, `patterns`最多40项，每项仅activity/weekday/hour/count/recentCount/averageMinutes/lastObservedAt。保持原活动类别（包括healthkit_activity_<number>），不发HK样本。原汇总字段保持。
-- 其他type不带context。context类型/字段严格白名单且校验合理window/timestamp/非负数边界。旧事件完全兼容，无context不伪造上下文。
-- Native仅当已获contextReview授权、对应metric已选择，才把对应sleepSummary/workoutSummary白名单字段加入该metric的context。无需新增入口、开关。context参与现有content去重；只是metric_version变化仍不发。
-- Agent在health_summary增加nullable context JSON，schema16兼容迁移；summary读工具暴露同scope的context并解释观测语义。相关context实质变化可进入复评，即使value相同；旧value变化阈值仍可用。宿主验证时间/权限/版本，Agent结合目标决定keep或最小调整。
-- SP明确时长不证明早睡、统计窗未结束不否定已经观测的睡眠时段、聚合不证明人任务完成、未知不判正常。保留实际用户明确约束；来源是Agent推定的准备时刻可在用户授权和新证据内调整，不把已存在时间自动当作用户硬约束。
+| 类型 | 观测范围 | 使用限制 |
+| --- | --- | --- |
+| `sleep` | 7 天参考、最新夜与前一夜时长、实际入睡和醒来边界。有最新夜时长时可含睡眠段数、最长连续时长及分期。 | `latestWindowOpen` 描述最新统计窗。窗口结束时间不能代替醒来时刻，前一夜时长不能证明最新夜按时入睡。 |
+| `workout` | 28 天窗口，最多 40 组 `patterns` 和 7 条可选的 `recentSessions`。每次含活动类型、起止时间、有效分钟和室内外标记，可带距离、能耗、心率及用力程度。 | 按次判定用 `durationMinutes`，暂停时间不能计入。缺失的可选值保持未知。分组统计或整周总量无法证明一次指定活动。 |
 
-PR边界：客户端PR负责Native投递context、Swift真实源码测试及产物/版本；Agent PR负责schema/存储/工具/变化判定/语义SP及回归。Agent先兼容上线，client同步后上机。UI/OKX无改动。
+## 期次判定与目标复评
 
-The bound health read also exposes the same-goal, same-input previous evaluated facts, with evaluation time and per-summary currentness, so a new Worker can compare the changed timing without reconstructing an unbounded chat. No previous judgement is treated as current fact.
+- `health_summary.context` 保存通过校验的汇总。已有任务按自己的窗口和规则核对证据，可直接完成相应期次。[定时步行和完成通知](026-task-lifecycle.md#定时步行和完成通知)
+- [目标复评](024-proactive-health-and-results.md#router-admission-for-health-observations)另行判断是否派工。标量相同但观测时段有实质变化时可触发复评。单独刷新 `metric_version` 不构成新事实。Worker 可比较同目标、同输入版本上次评估的事实、时间和当前有效性。
+- 调整提醒时核对同目标已受理的原话和后续更正。Agent 可在原授权内调整自行选择的准备时间，仍须遵守用户固定时刻、撤销和一次性限制。没有调整依据时保留原计划。
 
-## 正式前台验收发现的授权解释缺口
+## 内部复查
 
-Build71自然前台已把sleep/workout context送达并触发真实复评；Worker不再用总时长证明就寝目标，却把“当前为后台事件”当成重新调整Agent准备时刻必须再次对话的理由。实际提醒source=agent、原计划明确为Agent选择的提前准备时间。修复只补健康提示中的证据引用路径：读取同目标原始已接受安排提醒指令和后续更正，必要时引用其event_id、原文及action；后台事件本身不是新授权，也不是禁止沿用原有授权。保留真正用户固定时刻、撤销、一次性限制及其他任务。不强迫本次或每次健康变化重排，缺数据或无收益可合理keep。
-
-
-Host内部恢复接口requestReassessment只接受已完成的纯健康dispatch、同用户/目标/当前inputVersion，以及有限reviewKey和明确原因。它沿原readSnapshot创建有审计引用的新dispatch，保留旧keep/原健康行；相同key幂等，不允许跨目标、finance、未完成、到期/来源/修复任务或递归复查来源。schema17仅在health_dispatch增加nullable reassessment_of/reassessment_reason。Worker收到的内部事件明示“复查旧事实，不是新观测或用户指令”；既有Runtime序列化、权限、版本、工具与ChangeSet保持。没有新增手机/桥接API或Worker调用入口。验收覆盖真实Runtime复查、重复请求不派第二次、旧keep和所有事实/任务/chat不变，以及16→17所有原字段保全。正式修复以明确请求原因引用17:09原评估，不改旧决定、不改样本、不用无关任务制造触发。
+`requestReassessment` 仅复查已完成的纯健康派工。要求同账号、目标、当前 `inputVersion`、有界的 `reviewKey` 和明确原因。沿原 `readSnapshot` 创建可审计的新派工，`health_dispatch` 用 `reassessment_of` 和 `reassessment_reason` 保留来源与原因。同一键幂等，原决定和观测保持不变。拒绝跨目标、未完成、其他类型或递归复查。手机和 Worker 均无调用入口。
 
 ## 步数、活动能量、体重等观测记忆
 

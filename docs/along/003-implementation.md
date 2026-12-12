@@ -16,9 +16,9 @@
 | 定时调度 | 记忆维护使用持久批次和 DSH 工单，支持按本地时间每日调度或按上海整点检查；完整复盘与 Skill 作业待实现 | [定时维护](008-scheduled-maintenance.md) |
 | 业务存储、完整对话、记忆治理 | 阶段 A 基座、记忆治理、Runtime/Worker 工具与定时记忆维护已实现 | 独立 Along 业务模块与 `along.sqlite`；[记忆实施记录](006-memory-implementation.md) |
 | Hy-Memory | 固定版本安装、Runtime 生命周期装配及中文合成样例验证已实现；全面质量与长期稳定性待验收 | [Python 记忆进程与 Memory Service](006-memory-implementation.md) |
-| 健康 7 类摘要 | 阶段 C 已接通新协议、前后台可靠队列、逐目标自动派工与跟进；真机后台机会待验收 | [HealthKitReader](https://github.com/artstur/Along/blob/main/ios/AlongHealth/Sources/HealthKitReader.swift) |
+| 健康 7 类摘要 | 原生队列补传[授权摘要](022-health-context.md)，Router 逐目标判断是否派工。真机后台机会单独验收 | [HealthKitReader](https://github.com/artstur/Along/blob/main/ios/AlongHealth/Sources/HealthKitReader.swift) |
 | 主动健康复查与任务结果 | 已支持按目标本地日期持久去重的复查；执行结果作为任务证据交付，不混入直接聊天 | [主动健康编排与任务结果](024-proactive-health-and-results.md)、[执行结果投影](../../src/along/task-execution.ts) |
-| 任务完成与历史分页 | 已实现：完成反馈经 `task.completed` 事件入 Inbox 并落为任务的完成事实（重复事件只产生一次效果）；目标、任务与消息按 keyset 分页读，历史任务可按 `goal_id` 翻页，任务行附带只读执行摘要 | [Inbox](../../src/along/inbox.ts)、[业务存储](../../src/along/store.ts)、[执行记录投影](013-task-execution-history.md) |
+| 任务完成与历史分页 | 人工反馈通过 `along.message` 的 `task.completed` 提交。健康达标可直接结算期次并通知。历史按目标翻页，保留期次与执行摘要。 | [Inbox](../../src/along/inbox.ts)、[期次与通知](026-task-lifecycle.md#定时步行和完成通知)、[执行记录投影](013-task-execution-history.md) |
 | 原请求恢复与任务结果已读 | 按原事件查询或恢复请求，已读确认绑定结果发布与修订 | [任务生命周期契约](026-task-lifecycle.md#原请求连续执行与结果发现2026-12-04) |
 | 聊天图片 | 每条消息可暂存一张图片，已接收的事件绑定附件，由目标聊天 Worker 按实际推理模型能力取图 | [上传与投递](#聊天图片的暂存与投递) |
 | 私有数据读取与等待 | 已实现：来源事实与私有读取按用户／目标／任务范围授权，数据未就绪时持久等待并可凭新的可信证明恢复，不靠反复调模型 | [来源状态](../../src/along/source-state.ts)、[私有读取等待](020-private-read-wait.md) |
@@ -67,7 +67,7 @@ Along Host 与 Along Agent 的新协议已有合成数据验证；真机配对�
 | 阶段 | 范围 | 验收场景 |
 | --- | --- | --- |
 | A：骨架与数据契约 | `along.sqlite`、配对、事件 Inbox、对象版本、WorkLink、执行记录登记 | 重启后能查目标、任务和完整对话；重复事件不产生重复工作；每次 Worker 结束都有执行记录且未调用模型 |
-| B：对话到自动维护 | `along.user_message`、目标与任务 Skill、ChangeSet 自动提交、按需通知；Along App 去掉采用按钮、待采用提案和目标编辑与删除入口 | 明确行动意图自动建目标，仅描述现象先回应，缺少意图才询问；聊天纠正生效；「改回去」通过新 ChangeSet 恢复；过时提交不覆盖当前意图；普通变化只展示，需要回答、近期安排有实质变化或执行受阻时才通知；跨目标安排遵守明确优先级和硬约束，其余由 Agent 协调 |
+| B：对话到自动维护 | `along.user_message`、目标与任务 Skill、ChangeSet 自动提交、按需通知；目标与任务经校验自动生效，用户通过聊天纠正，也可在目标对话中确认删除目标 | 明确行动意图自动建目标，仅描述现象先回应，缺少意图才询问；聊天纠正生效；「改回去」通过新 ChangeSet 恢复；过时提交不覆盖当前意图；普通进度只展示，需要回答、近期安排有实质变化或执行受阻时可告知用户；跨目标安排遵守明确优先级和硬约束，其余由 Agent 协调 |
 | C：健康持续跟进 | 7 类摘要接入新协议、按变化语义筛选、合并、主动规则、多目标拆分 | 重复、乱序、跨窗、修订、旧工单和暂停场景去向正确；一条摘要影响两个目标时各自提交，一个冲突不影响另一个 |
 | D：长期记忆 | Hy-Memory 接入、记忆更新与带状态的历史上下文、批量提取、明确忘记、故障降级 | 达到 [记忆与技能 §2.5](002-memory-and-skills.md#25-阶段-d-的质量门槛) 的门槛；Hy-Memory 停掉时仍能用有效记忆规划 |
 | E：批量复盘与 Skill | 定时作业、分组复盘、自动发布、版本固定、自动回退 | 每条执行记录有去向；新版本被下一轮实际使用，在途执行不变；错过周期只补跑一次；问题版本自动回退 |
@@ -78,7 +78,7 @@ Along Host 与 Along Agent 的新协议已有合成数据验证；真机配对�
 
 事件工作区的目标卡片通过 `goal.context` 中最多一个 `{kind:"goal_summary",text:"…"}` 条目读取面向用户的说明。它概括用户授权的核心结果，最多 120 字符、单行，不写数据来源、历史读数或过程记录。Worker 在建立或变更目标时通过现有 ChangeSet 写入或更新，任务变化沿用现有目标版本；普通上下文依旧可以是字符串或有期限的条目。目标历史和同步继续使用原有目标版本。回归验证建立、更新和同步读回，同时验证重复或无效摘要会被拒绝。
 
-每个阶段都能追踪：事件 → 筛选理由 → DSH Decision / Ticket / Assignment → 读取的输入与业务版本 → 生效的 ChangeSet → 同步与后续聊天反馈。日志不记录 Token。
+涉及 Worker 的工作按事件、筛选理由、DSH Decision / Ticket / Assignment、输入与业务版本、ChangeSet 和同步结果追踪。健康摘要可直接结算期次，按[期次证据和通知](026-task-lifecycle.md#定时步行和完成通知)核对，无需等待 Worker。日志不记录 Token。
 
 关键回归：
 
@@ -89,7 +89,7 @@ Along Host 与 Along Agent 的新协议已有合成数据验证；真机配对�
 - 手机重试不重复创建任务；手机离线时变更照常生效，重连可取回。
 - 聊天纠正使旧结果失效。
 - 「我想改善睡眠」自动建目标；「最近睡得不好」先回应，不直接建目标；明确意图后不再要求确认。
-- 普通变化不触发系统通知；需要回答、近期安排有实质变化或执行受阻时才进入通知路径，并遵守通知权限与系统执行机会。
+- 普通进度和 `keep` 保持静默。到时提醒、推荐、任务结果与健康达标按[通知通道](https://github.com/artstur/along/blob/main/docs/agent-architecture.md#任务与通知职责)分别验收，遵守通知权限与系统执行机会。
 - 忘记记忆不删除历史聊天；撤回后在上下文装配、重启、重新提取旧聊天与重处理旧事件后均不复活。
 - 忘记偏好不自动取消目标或重排现有任务，后续规划不再使用该偏好（D16）。
 - 批量作业重跑不重复生成 Skill 版本，失败不影响用户结果。
