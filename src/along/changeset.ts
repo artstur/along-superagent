@@ -905,8 +905,12 @@ function validateAndApply(store: AlongStore, input: ChangeSetInput, scope: Commi
       payload: { goal_id: goalId, goal_revision: goalRevision, status: goalStatus, reason: input.reason } })
   }
   for (const task of touchedTasks) {
+    // Health rules may have matched an existing observation during start().
+    const day=task.revision===1&&store.occurrences.requiresData(task.task_id)
+      ?store.occurrences.projected(task.task_id)[0]:undefined
+    const notice=store.healthCompletionNotice(scope.userId,task.task_id,day)
     store.appendSync({ userId: scope.userId, kind: 'task_updated', goalId, taskId: task.task_id, changesetId,
-      payload: { task_id: task.task_id, goal_id: goalId, status: task.status, revision: task.revision, ...(task.occurrence_id?{occurrence_id:task.occurrence_id}:{}) } })
+      payload: { task_id: task.task_id, goal_id: goalId, status: task.status, revision: task.revision, ...(notice.notification?{...notice,occurrence_id:day!.id}:{}), ...(task.occurrence_id?{occurrence_id:task.occurrence_id}:{}) } })
   }
   // A valid observation may predate the model's commit. Recheck only newly configured
   // walking tasks after all operations have landed, including cancellations and reschedules.

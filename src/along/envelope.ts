@@ -193,7 +193,8 @@ export interface BoundIdentity { userId: string; deviceId: string }
 
 /** Persistent receive receipt (§2.2/§4.2): 200 accepted/duplicate, 409 conflict, 400 rejected. `received_seq`
  * rides along when the event produced a conversation row. */
-export type EventReceipt = { status: 'accepted' | 'duplicate' | 'conflict' | 'rejected'; event_id: string; received_seq?: number; reason?: string }
+export type EventReceipt = { status: 'accepted' | 'duplicate' | 'conflict' | 'rejected'; event_id: string; received_seq?: number; reason?: string
+  completed_reminders?: {goalId:string;taskId:string;occurrenceId:string}[] }
 
 // ---- payloadHash (§2.2.8) -----------------------------------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import { walkingCard } from './walking-evidence.ts'
+import { scheduledWalk, walkingCard } from './walking-evidence.ts'
 import { HealthDayStore } from './task-health-day.ts'
 import { civilDayBounds, civilMinutesAfter, nextDailyTime, shiftCivilWeeks } from './task-schedule.ts'
 import { z } from 'zod'
@@ -61,6 +61,7 @@ export interface ManualOccurrence {
   health?: {endAt:string;observation?:string}
   actionEventId?:string
   completionSource?:'health'
+  walking?:{target:number;outdoor:boolean;minutes?:number}
   weekly?: true
   reminderRepeat?: 'daily'|'weekly'
   result: 'pending'|'completed'|'ignored'|'skipped'|'unconfirmed'|'missed'
@@ -97,10 +98,13 @@ const occurrenceDeadline = `COALESCE(${explicitDeadline},CASE WHEN o.slot!='once
 function read(row: Record<string,SQLOutputValue>): ManualOccurrence {
   const slot=String(row.slot)
   const reminderRepeat=slot.startsWith('reminder:daily:')?'daily':slot.startsWith('reminder:weekly:')?'weekly':undefined
-  const arrangement=JSON.parse(String(row.arrangement)) as Arrangement
+  const arrangement=JSON.parse(String(row.arrangement)) as Arrangement & {walking_evidence?:{outdoor?:boolean;minutes?:number}}
+  const rule=reminderRepeat && arrangement.walking_evidence
   // Older clients use weekly as their recurring lifecycle marker for multi-occurrence cards.
   const rolloverAt=reminderRepeat?arrangement.confirm_until:row.rollover_at
   return {id:String(row.id),taskId:String(row.task_id),revision:Number(row.revision),timezone:String(row.timezone),
+    ...(rule&&rule.minimum_minutes?{walking:{target:rule.minimum_minutes,outdoor:rule.outdoor===true,
+      ...(row.health_completed&&rule.minutes!==undefined?{minutes:rule.minutes}:{})}}:{}),
     arrangement,...(row.health_completed ? {completionSource:'health' as const} : {}),...(row.evidence_event_id?{actionEventId:String(row.evidence_event_id)}:{}),
     ...(slot==='once'?{}:{weekly:true as const}),...(reminderRepeat?{reminderRepeat}:{}),
     ...(rolloverAt?{rolloverAt:String(rolloverAt)}:{}),
@@ -113,11 +117,17 @@ const healthCompletion = `o.result='completed' AND json_type(o.arrangement,'$.wa
   AND EXISTS (SELECT 1 FROM health_summary h JOIN user_task owner ON owner.id=o.task_id
     WHERE h.user_id=owner.user_id AND h.type='workout' AND h.event_id=o.evidence_event_id)`
 
-const reminderPlans = `SELECT t.id AS task_id,t.user_id,t.content,d.timezone,d.wall_time,d.weekday
+const reminderPlans = `SELECT t.id AS task_id,t.user_id,t.content,d.timezone,d.wall_time,d.weekday,d.task_action,
+    json_extract(r.definition,'$.actor') AS actor, d.evidence_quote, json_array_length(r.definition,'$.conditions') AS prerequisites,
+    (SELECT m.text FROM event_inbox e JOIN message m ON m.user_id=e.user_id AND m.event_id=e.event_id
+      JOIN message_goal_link l ON l.message_id=m.id AND l.goal_id=t.goal_id AND l.user_id=t.user_id
+      WHERE e.event_id=d.evidence_event_id AND e.user_id=t.user_id AND e.status='accepted' AND e.event_type='along.user_message'
+      AND m.role='user' AND m.direction='inbound' AND m.audience='conversation' AND length(trim(d.evidence_quote))>0 AND instr(m.text,d.evidence_quote)>0 LIMIT 1) AS mandate
   FROM user_task t JOIN goal g ON g.id=t.goal_id JOIN task_daily d ON d.task_id=t.id
   JOIN task_reminder_plan p ON p.task_id=t.id JOIN task_trigger r ON r.task_id=t.id
   WHERE t.status='open' AND g.status='active' AND julianday(t.scheduled_at) IS NOT NULL AND julianday(d.wall_time) IS NOT NULL
-    AND r.state<>'cancelled' AND json_extract(r.definition,'$.actor')='user' AND json_extract(r.definition,'$.kind')='time'
+    AND r.state<>'cancelled' AND json_extract(r.definition,'$.kind')='time'
+    AND json_extract(r.definition,'$.capability')='reminder'
     AND json_extract(p.plan,'$.state')='scheduled'
     AND (d.weekday IS NULL AND json_extract(p.plan,'$.repeat')='daily'
       OR d.weekday=json_extract(p.plan,'$.weekday') AND json_extract(p.plan,'$.repeat')='weekly')
@@ -126,11 +136,12 @@ const reminderPlans = `SELECT t.id AS task_id,t.user_id,t.content,d.timezone,d.w
     AND NOT EXISTS (SELECT 1 FROM task_sleep_night x WHERE x.task_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM task_health_day x WHERE x.task_id=t.id)`
 
-function reminderWindow(row:Record<string,SQLOutputValue>,due:string):Arrangement {
+function reminderWindow(row:Record<string,SQLOutputValue>,due:string,walk?:ReturnType<typeof scheduledWalk>):Arrangement {
   const detail=String(row.content).trim()
   const [start,end]=civilDayBounds(due,String(row.timezone))
   return {title:Array.from(detail.split('\n')[0]!).slice(0,60).join('').trim(),detail,
-    scheduled_at:due,prepare_at:start,action_at:start,confirm_until:end,remind_at:due}
+    scheduled_at:due,prepare_at:start,action_at:start,confirm_until:end,remind_at:due,
+    ...(walk?{action_until:end,walking_evidence:walk}:{})}
 }
 
 /** Persists each manual activity slot on the AlongStore transaction connection. */
@@ -165,15 +176,20 @@ export class TaskOccurrenceStore {
           AND slot=(SELECT MAX(h.slot) FROM task_occurrence h WHERE h.task_id=o.task_id AND h.slot NOT LIKE 'retired:%')))
       ORDER BY (slot LIKE 'reminder:%' AND result<>'pending'),json_extract(arrangement,'$.prepare_at'),slot`).all(taskId).map(read)
   }
-  private advanceReminders(userId:string,now:string) {
-    const plans=this.db.prepare(`SELECT * FROM (${reminderPlans}) WHERE user_id=?`).all(userId)
+  private advanceReminders(userId:string,now:string,convert:(id:string)=>void) {
+    const plans=this.db.prepare(`SELECT * FROM (${reminderPlans}) WHERE user_id=?`).all(userId).flatMap(row=>{
+      const walk=row.mandate&&!row.prerequisites&&/散步|步行|快走/u.test(String(row.evidence_quote)) ? scheduledWalk(String(row.content),String(row.task_action??''),String(row.mandate)) : undefined
+      if(row.actor!=='user'&&!walk)return []
+      if(row.actor==='agent') convert(String(row.task_id))
+      return [{row,walk}]
+    })
     const changed=new Map<string,{task_id:string;id?:string;legacy_event_id?:string}>()
     // Retain the row and invalidate its old revision when a plan is stopped or moved.
     const retire=this.db.prepare(`UPDATE task_occurrence SET slot='retired:'||slot,revision=revision+1
       WHERE task_id=? AND slot LIKE 'reminder:%' AND result='pending'
       AND (? OR json_extract(arrangement,'$.confirm_until')>? AND id NOT IN (SELECT value FROM json_each(?)))
       RETURNING task_id`)
-    const eligible=new Set(plans.map(row=>String(row.task_id)))
+    const eligible=new Set(plans.map(({row})=>String(row.task_id)))
     const previous=this.db.prepare(`SELECT DISTINCT t.id FROM user_task t JOIN task_occurrence o ON o.task_id=t.id
       WHERE t.user_id=? AND o.slot LIKE 'reminder:%' AND o.result='pending'`).all(userId)
     for (const {id} of previous) {
@@ -200,7 +216,7 @@ export class TaskOccurrenceStore {
         AND NOT EXISTS (SELECT 1 FROM sync_outbox s WHERE s.user_id=x.user_id AND s.task_id=x.task_id AND s.kind='task_updated'
           AND json_extract(s.payload,'$.legacy_completion_event_id')=x.completion_event_id)
       ORDER BY x.completed_at`)
-    for (const row of plans) {
+    for (const {row,walk} of plans) {
       const taskId=String(row.task_id),zone=String(row.timezone),wall=String(row.wall_time)
       const weekday=row.weekday==null?undefined:Number(row.weekday)
       // The due Worker advances scheduled_at even before the person checks off this occurrence.
@@ -212,7 +228,7 @@ export class TaskOccurrenceStore {
         const slot=`reminder:${weekday===undefined?'daily':'weekly'}:${date}`
         const id='occ_'+createHash('sha256').update(JSON.stringify([taskId,slot])).digest('hex').slice(0,40)
         const write=evidence?importCompletion:save
-        const result=write.run(id,taskId,slot,zone,JSON.stringify(reminderWindow(row,due)),evidence?'completed':'pending',evidence??null)
+        const result=write.run(id,taskId,slot,zone,JSON.stringify(reminderWindow(row,due,!evidence&&due>=today?walk:undefined)),evidence?'completed':'pending',evidence??null)
         if (evidence) changed.set(evidence,{task_id:taskId,id,legacy_event_id:evidence})
         else if (result.changes) changed.set(id,{task_id:taskId,id})
         return id
@@ -243,7 +259,7 @@ export class TaskOccurrenceStore {
       SELECT o.id,json_extract(o.arrangement,'$.scheduled_at') FROM task_occurrence o
         JOIN event_inbox e ON e.user_id=:user AND e.event_id=o.evidence_event_id AND e.status='accepted'
         WHERE o.task_id=:task AND o.result='completed' AND o.slot NOT LIKE 'retired:%'
-          AND o.slot NOT LIKE 'reminder:%' AND (o.slot='once' OR
+          AND (o.slot NOT LIKE 'reminder:%' OR (${healthCompletion})) AND (o.slot='once' OR
             ${occurrenceDeadline}>:created)
       UNION ALL SELECT id,start_at FROM task_step_day WHERE task_id=:task AND result='completed'
         AND (cadence='once' OR end_at>:created)
@@ -274,6 +290,14 @@ export class TaskOccurrenceStore {
     } while (boundary<=now || last===0)
     this.db.prepare('UPDATE task_weekly_arrangement SET last_week=?,next_boundary=? WHERE task_id=?').run(last,boundary,taskId)
   }
+  completedReminders(userId:string,eventId:string) {
+    const rows=this.db.prepare(`SELECT t.goal_id,t.id AS task_id,o.id FROM task_occurrence o
+      JOIN user_task t ON t.id=o.task_id JOIN goal g ON g.id=t.goal_id
+      WHERE t.user_id=? AND g.status='active' AND t.status IN ('open','done') AND o.evidence_event_id=?
+      AND (o.slot='once' OR o.slot LIKE 'reminder:%') AND (${healthCompletion})
+      ORDER BY o.id LIMIT 64`).all(userId,eventId)
+    return rows.map(row=>({goalId:String(row.goal_id),taskId:String(row.task_id),occurrenceId:String(row.id)}))
+  }
   dueReminders(now:string) {
     return this.db.prepare(`SELECT t.user_id,t.goal_id,t.id AS task_id,o.id,o.revision,json_extract(o.arrangement,'$.remind_at') AS due_at
       FROM task_occurrence o JOIN user_task t ON t.id=o.task_id JOIN goal g ON g.id=t.goal_id
@@ -301,11 +325,11 @@ export class TaskOccurrenceStore {
       UNION SELECT t.user_id FROM task_health_day h JOIN user_task t ON t.id=h.task_id JOIN goal g ON g.id=t.goal_id
       WHERE t.status='open' AND g.status='active' AND h.cadence='daily' GROUP BY t.user_id,t.id HAVING MAX(h.start_at)<=?`).all(now,now,now,now,now).map(row=>String(row.user_id))
   }
-  advance(userId:string,now:string) {
+  advance(userId:string,now:string,convert:(id:string)=>void) {
     const due=this.db.prepare(`SELECT w.* FROM task_weekly_arrangement w JOIN user_task t ON t.id=w.task_id
       JOIN goal g ON g.id=t.goal_id WHERE t.user_id=? AND t.status='open' AND g.status='active' AND w.next_boundary<=?`).all(userId,now)
     for (const row of due) this.extendWeekly(String(row.task_id),String(row.timezone),JSON.parse(String(row.template)),Number(row.last_week),now)
-    return [...due,...this.advanceReminders(userId,now),...this.steps.advance(userId,now),...this.sleep.advance(userId,now),...this.health.advance(userId,now)]
+    return [...due,...this.advanceReminders(userId,now,convert),...this.steps.advance(userId,now),...this.sleep.advance(userId,now),...this.health.advance(userId,now)]
   }
   reschedule(item:ManualOccurrence,arrangement:Arrangement,zone:string) {
     const normalized=shiftedWindow(arrangement,zone,0)
@@ -339,10 +363,12 @@ export class TaskOccurrenceStore {
       WHERE id=? AND revision=? AND evidence_event_id=? AND result IN ('ignored','completed')`).run(item.id,item.revision,original)
     if (!applied.changes) throw Error('occurrence_changed')
   }
-  settle(item:ManualOccurrence,result:'completed'|'ignored',eventId:string) {
+  settle(item:ManualOccurrence,result:'completed'|'ignored',eventId:string,minutes?:number) {
     const applied=this.db.prepare(`UPDATE task_occurrence SET result=?,evidence_event_id=?,revision=revision+1
       WHERE id=? AND task_id=? AND revision=? AND result IN ('pending','unconfirmed')`)
       .run(result,eventId,item.id,item.taskId,item.revision)
     if (!applied.changes) throw Error('occurrence_changed')
+    if (item.walking && minutes!==undefined) this.db.prepare(`UPDATE task_occurrence SET
+      arrangement=json_set(arrangement,'$.walking_evidence.minutes',?) WHERE id=?`).run(minutes,item.id)
   }
 }

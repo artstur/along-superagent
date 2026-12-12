@@ -21,9 +21,7 @@ export interface AlongEventEnvelope {
   message_id?: string; causation_id?: string; base_revision?: number; workspace_version?: number; payload: Record<string, unknown>
 }
 /** Persistent receive receipt (design §2.2); `received_seq` is the message seq when the event carried one. */
-export interface AlongEventReceipt {
-  status: 'accepted' | 'duplicate' | 'conflict' | 'rejected'; event_id: string; received_seq?: number; reason?: string
-}
+export type AlongEventReceipt = import('./envelope.ts').EventReceipt
 /** The inbox module's receive state machine, injected by the Runtime. */
 export interface AlongInboxModule { acceptEvent(envelope: AlongEventEnvelope, identity: AlongIdentity): AlongEventReceipt }
 

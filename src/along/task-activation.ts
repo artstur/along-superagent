@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type { AlongStore, TaskRow, HealthSummaryRow } from './store.ts'
 import type { HealthDispatch } from './health-store.ts'
 import type { TaskCapability, TaskCondition, TriggerOccurrence, TriggerRow } from './task-trigger.ts'
+import { nextDailyTime } from './task-schedule.ts'
 import { healthSummaryIsCurrent } from './health-facts.ts'
 
 export interface SourceConditionFact {
@@ -95,6 +96,19 @@ export class TaskActivation {
       if(d.kind==='time') {
         if(!task.scheduledAt) {store.triggers.setState(row,'waiting','等待安排执行时间');continue}
         if(Date.parse(task.scheduledAt)>Date.parse(now)) {store.triggers.setState(row,'scheduled');continue}
+        // The occurrence scheduler already sends reminders for pending walks.
+        // No second reminder Worker may ask for confirmation or re-open today.
+        if(task.occurrence?.walking && task.occurrence.reminderRepeat) {
+          const plan=store.health.daily(task.id)
+          if(plan) {
+            const scheduledAt=nextDailyTime(task.scheduledAt,plan.zone,Date.parse(now),plan.wallTime,plan.weekday)
+            const revision=store.appendTaskRevision({userId:row.userId,taskId:task.id,scheduledAt})
+            store.triggers.setState(row,'scheduled')
+            store.appendSync({userId:row.userId,goalId:row.goalId,taskId:task.id,kind:'task_updated',
+              payload:{task_id:task.id,goal_id:row.goalId,revision,status:'open'}})
+            continue
+          }
+        }
         const prior=store.triggers.forTime(row.userId,row.taskId,task.scheduledAt)
         if(prior&&prior.state!=='settled'&&(prior.conditionsToken!==condition.token||prior.inputVersion!==store.inputVersion(row.goalId))) {
           store.triggers.invalidate(prior)
