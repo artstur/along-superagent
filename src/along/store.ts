@@ -9,7 +9,7 @@
  * 0600, version check plus single-transaction migration); the directory lock is held by the Runtime, not here.
  */
 import { DatabaseSync, type SQLInputValue, type StatementResultingChanges } from 'node:sqlite'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { AlongContinuity } from './continuity.ts'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
@@ -850,7 +850,18 @@ export class AlongStore {
 
   refreshOccurrenceDeadlines(userId:string,now:string) {
     this.atomic(()=>{
-      const advanced=this.occurrences.advance(userId,now)
+      const advanced=this.occurrences.advance(userId,now,taskId=>{
+        // A reminder cannot perform the exercise. Reuse the existing user
+        // schedule and invalidate any still-running legacy reminder dispatch.
+        const task=this.assertTaskOwner(userId,taskId)
+        this.triggers.put(task,{kind:'time',actor:'user',capability:'reminder'},this.inputVersion(task.goalId))
+      })
+      const walks=new Set<string>()
+      for(const row of advanced) {
+        if(row.id && this.occurrences.byId(userId,String(row.task_id),String(row.id))?.walking)
+          walks.add(String(row.task_id))
+      }
+      for(const taskId of walks)this.reconcileWalking(userId,{taskId})
       const expired=this.occurrences.expire(userId,now)
       for (const row of [...advanced,...expired]) {
         const task=this.assertTaskOwner(userId,String(row.task_id))
@@ -1371,6 +1382,19 @@ export class AlongStore {
     }
   }
 
+  /** A notification is an edge, not a projection of every progress update.
+   * The outbox survives retries, restarts and corrected measurements. */
+  healthCompletionNotice(userId:string,taskId:string,item:ManualOccurrence|undefined) {
+    if(!item || item.result!=='completed'||!item.actionEventId||
+       !(item.steps||item.sleep||item.health||item.completionSource==='health'))return {}
+    const end=item.steps?.endAt??item.sleep?.endAt??item.health?.endAt??item.arrangement.action_until
+    if(!end||Date.parse(end)<=Date.now()||Date.parse(item.arrangement.prepare_at)>Date.now())return {}
+    const id='completed_'+createHash('sha256').update(JSON.stringify([userId,taskId,item.id])).digest('hex').slice(0,40)
+    if(this.one(`SELECT 1 FROM sync_outbox WHERE user_id=? AND task_id=? AND kind='task_updated'
+      AND json_extract(payload,'$.notification.event_id')=? LIMIT 1`,userId,taskId,id))return {}
+    return {notification:{kind:'task_completed',event_id:id,revision:item.revision,occurrence_id:item.id}}
+  }
+
   /** A verified in-window walk settles the ordinary manual occurrence, in the same transaction as its receipt. */
   reconcileWalking(userId:string,scope:{eventId:string}|{taskId:string}) {
     return this.atomic(()=>{
@@ -1378,11 +1402,15 @@ export class AlongStore {
       for (const row of matchingWalks(this.db,userId,scope)) {
         const taskId=String(row.task_id),goalId=String(row.goal_id),evidence=String(row.event_id)
         const item=this.occurrences.byId(userId,taskId,String(row.occurrence_id))!
-        this.occurrences.settle(item,'completed',evidence)
-        const revision=this.appendTaskRevision({userId,taskId,status:'done',originEventId:evidence})
+        this.occurrences.settle(item,'completed',evidence,Number(row.minutes))
+        const revision=item.reminderRepeat?this.currentRevision('task',taskId):
+          this.appendTaskRevision({userId,taskId,status:'done',originEventId:evidence})
+        const settled=this.occurrences.byId(userId,taskId,item.id)
         this.appendSync({userId,goalId,taskId,kind:'task_updated',payload:{
-          task_id:taskId,goal_id:goalId,status:'done',revision,occurrence_id:item.id,walking_completion_at:isoTime(String(row.end_at)),walking_completion_event_id:evidence}})
-        completed.push({taskId,revision})
+          task_id:taskId,goal_id:goalId,status:item.reminderRepeat?'open':'done',revision,occurrence_id:item.id,
+          walking_completion_at:isoTime(String(row.end_at)),walking_completion_event_id:evidence,
+          ...this.healthCompletionNotice(userId,taskId,settled)}})
+        if(!item.reminderRepeat)completed.push({taskId,revision})
       }
       return completed
     })
@@ -1411,14 +1439,18 @@ export class AlongStore {
             [windowStart,windowEnd,summary.metricVersion].every(at=>Number.isFinite(Date.parse(at)))) {
           const start=new Date(windowStart).toISOString(),end=new Date(windowEnd).toISOString()
           const observedAt=new Date(summary.metricVersion).toISOString()
-          if (summary.type==='workout') this.reconcileWalking(userId,{eventId:envelope.eventId})
+          if (summary.type==='workout') {
+            this.refreshOccurrenceDeadlines(userId,receivedAt)
+            this.reconcileWalking(userId,{eventId:envelope.eventId})
+          }
           const changes=this.occurrences.health.reconcileHealth(userId,summary.type,observedAt,start,end,zone)
           if (summary.type==='steps'||summary.type==='sleep')
             changes.push(...this.occurrences[summary.type].reconcile(userId,start,end,zone))
           for (const row of changes) {
             const task=this.assertTaskOwner(userId,String(row.task_id))
             this.appendSync({userId,goalId:task.goalId,taskId:task.id,kind:'task_updated',payload:{
-              task_id:task.id,goal_id:task.goalId,status:task.status,revision:task.currentRevision,occurrence_id:row.id}})
+              task_id:task.id,goal_id:task.goalId,status:task.status,revision:task.currentRevision,occurrence_id:row.id,
+              ...(row.result!=='completed'?this.healthCompletionNotice(userId,task.id,this.occurrences.byId(userId,task.id,String(row.id))):{})}})
           }
         }
         if (summary.summarizerVersion === 'along-health-v1') {
