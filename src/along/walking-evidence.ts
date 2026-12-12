@@ -44,15 +44,44 @@ export function walkingCard(arrangement:Arrangement):Arrangement {
   return {...arrangement,title:`散步${duration}`,detail}
 }
 
+// The approved action identifies the activity. The current plan (not an
+// older reminder quote) supplies the dose. Do not discard extra requirements.
+export function scheduledWalk(content:string,action:string,quote:string) {
+  const compact=(s:string)=>s.replace(/\s+/gu,'')
+  const [title,...notes]=compact(content.replace(/\n/g,'；')).split(/[；;，,。、]/u).filter(Boolean)
+  const walk=/^(?:每天|每日|每晚|每周[一二三四五六日])?(?:\d{1,2}:\d{2})?(?:提醒我)?(户外)?(散步|步行|快走)(?:至少)?(\d{1,4})分钟$/u
+  const plan=walk.exec(title??'')
+  if(!plan||!action||!quote)return
+  const activity=plan[2]!,minutes=Number(plan[3]),outdoor=Boolean(plan[1])
+  const mandate=compact(action)
+  if(minutes<1||minutes>1440||!mandate.includes(activity)||
+    !/^(?:户外)?(?:散步|步行|快走)(?:(?:至少)?\d{1,4}分钟)?$/u.test(mandate)||
+    (!outdoor&&/户外/u.test(mandate+quote)))return
+  // Only consume a reminder clock when it qualifies the reminder itself.
+  // Match the whole inbound request, including any text outside the cited span.
+  const request=compact(quote).replace(/[，,。！!]/gu,'')
+    .replace(/^(?:请)?(?:帮我)?(?:每天|每日|每周[一二三四五六日天])?(?:(?:早上|晚上|下午|上午|中午)?(?:\d{1,2}:\d{2}|[零一二三四五六七八九十两\d]{1,3}点半?)?(?:提醒|通知)我)?(?:去)?/u,'')
+  const confirmation=/^(户外)?(散步|步行|快走)(?:(?:至少)?\d{1,4}分钟)?(?:可以(?:的)?|没问题|就行)?$/u
+  const approved=confirmation.exec(outdoor?request.replace(/(?:我(?:是)?说)?(?:在)?(?:健身房|室内)(?:那种|的)?(?:不行|不算)$/u,''):request)
+  if(!approved||approved[2]!==activity)return
+  // Optional coaching in existing plans must not add another action, place or time constraint.
+  for(const note of notes) {
+    if (/^(?:不需(?:预约|门票)|配速以能正常说话为准|穿运动鞋|可自由选择时间|以能正常说话为准)$/u.test(note)) continue
+    const duration=/^(?:在)?(?:住处附近或小区内外)?(?:走|快走|步行|散步)(\d{1,4})分钟$/u.exec(note)
+    if(!duration||Number(duration[1])!==minutes)return
+  }
+  return {evidence:action,minimum_minutes:minutes,...(outdoor?{outdoor:true}:{})}
+}
+
 export function matchingWalks(db:DatabaseSync,userId:string,scope:{eventId:string}|{taskId:string}) {
   return db.prepare(`WITH matches AS (
     SELECT t.id AS task_id,t.goal_id,o.id AS occurrence_id,o.revision,h.event_id,
-      json_extract(session.value,'$.endAt') AS end_at,
+      json_extract(session.value,'$.endAt') AS end_at,json_extract(session.value,'$.durationMinutes') AS minutes,
       ROW_NUMBER() OVER (PARTITION BY o.id ORDER BY julianday(json_extract(session.value,'$.endAt')),
         julianday(h.metric_version),h.rowid,session.key) AS rank
     FROM user_task t JOIN goal g ON g.id=t.goal_id JOIN task_occurrence o ON o.task_id=t.id
     JOIN health_summary h ON h.user_id=t.user_id, json_each(h.context,'$.recentSessions') session
-    WHERE t.user_id=? AND t.status='open' AND g.status='active' AND o.slot='once'
+    WHERE t.user_id=? AND t.status='open' AND g.status='active' AND (o.slot='once' OR o.slot LIKE 'reminder:%')
       AND o.result IN ('pending','unconfirmed') AND json_type(o.arrangement,'$.walking_evidence')='object'
       AND json_type(o.arrangement,'$.route') IS NULL
       AND h.type='workout' AND h.adapter='known' AND h.summarizer_version='along-health-v1'
@@ -63,6 +92,7 @@ export function matchingWalks(db:DatabaseSync,userId:string,scope:{eventId:strin
         AND denied.adapter='known' AND denied.summarizer_version='along-health-v1' AND denied.availability='no_permission'
         AND julianday(denied.metric_version)>=julianday(h.metric_version))
       AND session.type='object' AND json_extract(session.value,'$.activity')='walking'
+      AND (COALESCE(json_extract(o.arrangement,'$.walking_evidence.outdoor'),0)=0 OR json_extract(session.value,'$.location')='outdoor')
       AND json_type(session.value,'$.durationMinutes') IN ('real','integer')
       AND json_extract(session.value,'$.durationMinutes')>0
       AND json_extract(session.value,'$.durationMinutes')>=COALESCE(json_extract(o.arrangement,'$.walking_evidence.minimum_minutes'),0)

@@ -154,11 +154,17 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
 
         // d — dedup against **accepted** rows only (§2.2.1d): same hash → duplicate (BC-08-03), different hash →
         // conflict (001 §4.3). A rejected row is re-refused with its original reason — never masked as received.
+        // Re-read on an exact retry. A correction or cancellation can invalidate a prior completion.
+        const completedReminders=()=>{
+          if(envelope.event_type!=='along.health_summary_updated')return {}
+          const rows=store.occurrences.completedReminders(identity.userId,envelope.event_id)
+          return rows.length?{completed_reminders:rows}:{}
+        }
         const existing = store.findInboxEvent(identity.userId, envelope.event_id)
         if (existing !== undefined) {
           if (existing.status === 'accepted') {
             return existing.payloadHash === payloadHash(envelope)
-              ? { status: 'duplicate', event_id: envelope.event_id }
+              ? { status: 'duplicate', event_id: envelope.event_id, ...completedReminders() }
               : { status: 'conflict', event_id: envelope.event_id }
           }
           return { status: 'rejected', event_id: envelope.event_id, reason: externalReason(existing.rejectReason ?? 'invalid_envelope') }
@@ -190,6 +196,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
             return reject('occurrence_scope_changed',envelope.event_id)
           occurrence=store.occurrences.byId(identity.userId,feedbackTask.id,feedback.occurrence_id)
           if (!occurrence) return reject('occurrence_scope_changed',envelope.event_id)
+          if (occurrence.walking) return reject('task_completion_requires_data',envelope.event_id)
           redundantAction=occurrence.revision===feedback.expected_revision!+1 && (
             feedback.kind==='task.completed' && occurrence.result==='completed' && (recurringOccurrence(occurrence)?feedbackTask.status==='open':feedbackTask.status==='done') ||
             feedback.kind==='task.ignored' && (recurringOccurrence(occurrence)?occurrence.result==='skipped'&&feedbackTask.status==='open':occurrence.result==='ignored'&&feedbackTask.status==='cancelled'))
@@ -340,7 +347,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
           taskId: envelope.task_id ?? (feedback?.kind==='task.feedback' ? feedbackTask?.id : undefined), occurredAt: envelope.occurred_at, receivedAt, timezone: envelope.timezone,
           messageId: envelope.message_id, causationId: envelope.causation_id, baseRevision: envelope.base_revision,
           payload: envelope.payload, payloadHash: payloadHash(envelope), status: 'accepted', triggerId })
-        return { status: redundantAction?'duplicate':'accepted', event_id: envelope.event_id, ...(receivedSeq !== undefined ? { received_seq: receivedSeq } : {}) }
+        return { status: redundantAction?'duplicate':'accepted', event_id: envelope.event_id, ...completedReminders(), ...(receivedSeq !== undefined ? { received_seq: receivedSeq } : {}) }
       })
     },
   }
