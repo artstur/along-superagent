@@ -12,7 +12,9 @@ export function liveProvider(envPath:string|undefined) {
   if (base.protocol!=='https:' || base.search || base.username || base.password || !key || !model) throw new Error('Invalid test model configuration')
   const endpoint=base.href.replace(/\/$/,'')+'/chat/completions'
   return {model,apiHost:base.hostname,async infer(messages:unknown[],tools:unknown[]) {
-    const payload:Record<string,unknown>={model,messages,tools,tool_choice:'auto',stream:false,[env.MEMORY_LLM_OUTPUT_TOKEN_PARAMETER??'max_tokens']:3000}
+    const payload:Record<string,unknown>={model,messages,stream:false,[env.MEMORY_LLM_OUTPUT_TOKEN_PARAMETER??'max_tokens']:3000}
+    // 无工具的探测（图片出站）不带 tools：部分端点拒绝空数组加 tool_choice。
+    if(tools.length){payload.tools=tools;payload.tool_choice='auto'}
     if (env.MEMORY_LLM_OMIT_TEMPERATURE!=='true') payload.temperature=0.2
     if (env.MEMORY_LLM_EXTRA_BODY) Object.assign(payload,JSON.parse(env.MEMORY_LLM_EXTRA_BODY))
     const response=await fetch(endpoint,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(60000)})

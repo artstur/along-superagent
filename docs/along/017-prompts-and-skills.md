@@ -28,6 +28,8 @@ Parts are registered in `builtInParts()` in [prompts.ts](../../src/app/prompts.t
 
 The Along Worker uses Simplified Chinese for direct chat replies and clarification questions, including the first reply with no goal or conversation history. The instruction belongs in `along/worker` and applies to `along_chat_reply`. Verify that the actual Worker system section contains the rule and use a fresh, isolated conversation to check model output.
 
+A chat message may carry one image (ATS-216 delivery; see [chat image delivery](../../src/along/chat-image-delivery.ts)). `along/worker` requires a direct answer from the picture: a meal gets one meal analysis with ranges and an image-estimate caveat, no follow-up question and no goal/task/reminder change; a non-food picture is answered as an ordinary image question; an unreadable or misidentified picture is stated plainly. `dsh-superagent-along-health` adds goal-fit guidance only under a `domain='health'` goal, with common reference ranges labelled as not a personal prescription. Image estimates never enter memory, goal metrics, tasks or notifications, and the reply stays within the `along_chat_reply` text limit. The gate that decides whether the effective route accepts an image at all is [chat-image-delivery](../../src/along/chat-image-delivery.ts); an opt-in real-model check is `tests/along-chat-image-live.spec.ts`.
+
 ## On-demand capabilities
 
 | DSH skill | When loaded / actual tools | Output and postcondition |

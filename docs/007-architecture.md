@@ -510,6 +510,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/along-chat-image.spec.ts` | Chat image staging admission, same-id replay, receive binding, expiry, reset invalidation and marker-only sync projection |
 | `tests/along-chat-image-delivery.spec.ts` | The chat image gate reads the selection the step infers with: role model without a request header, pending choice over a stale header, and terminal `delivery_failed` on a text-only route |
+| `tests/along-live-provider.spec.ts` | The opt-in provider fixture's payload shape: a tool-free probe omits `tools`/`tool_choice`, a caller with tools keeps them |
+| `tests/along-chat-image-live.spec.ts` | Explicit opt-in real-model check that one user message carries the accepted event's text and its staged image bytes, the reply names the food within the reply limit, and sync plus the private report stay byte-free; no default network calls |
 | `tests/along-conversation-boundary.spec.ts` | Host-owned conversation audience, exact evidence-backed historical isolation, migration and capability-safe sync replay |
 | `tests/along-data-sources.spec.ts` | Per-goal source recommendations, host-bound writes, migration, persistence, replay and semantic health relevance |
 | `tests/along-weekly-completion.spec.ts` | Registered ready refusal before a real weekly update, update/recommendation ordering and original task/time preservation |
