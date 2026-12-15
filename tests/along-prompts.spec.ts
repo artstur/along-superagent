@@ -127,7 +127,8 @@ it('Along-specific override versions survive restart and cannot alter generic re
 it('hashes the assembled Along role and every skill independently; only the changed content affects its provenance',()=>{
  const config=defaultPrompts(),context={role:'worker' as const,via:'task_due'},text=composeAlongPrompt(config,context),proof=alongPromptProvenance(config,context)
  expect(proof.sha256).toBe(createHash('sha256').update(text).digest('hex'))
- expect(proof.characters).toBeLessThan(8500)
+ // 预算随 ATS-262 的带图消息规则上移（现为 9305）；新增角色规则前先量一次这里。
+ expect(proof.characters).toBeLessThan(9500)
  const irrelevant={...config,delivery:'Different repository delivery',overrides:{'runtime/shared':{text:'repo-only'}}}
  expect(alongPromptProvenance(irrelevant,context)).toEqual(proof)
  expect(alongPromptProvenance({...config,overrides:{'along/task-due':{text:'changed task occurrence contract'}}},context).sha256).not.toBe(proof.sha256)
