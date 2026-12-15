@@ -1,7 +1,7 @@
 {
   "kind": "synthetic-source-assembly",
-  "sha256": "794c392bf02e98a1612d48570dcfd14112511b6eac2ae8f5672cbb012727d6a6",
-  "characters": 8499,
+  "sha256": "c8de1065dcc045ea2f3653a923a2698ad280dfe1c50616a8d9ffe75697718dfb",
+  "characters": 9347,
   "parts": [
     {
       "key": "along/shared",
@@ -9,7 +9,7 @@
     },
     {
       "key": "along/worker",
-      "sha256": "a91011f8d196550ebae1be7a1a4b6dd555d05966b172d3cdcc1fdf23c9769ea6"
+      "sha256": "2549a411adc63ad73c500299084f9a8d839a9abcfe9e51364dee8b063c0ea30b"
     },
     {
       "key": "along/task-due",
@@ -17,7 +17,7 @@
     },
     {
       "key": "along/skill-index",
-      "sha256": "c31ca3b2b8cca819d84fdd8d889b1122da521a9fb98bdef641edf51fbf90b4e8"
+      "sha256": "2d744604bd6d201574ef9790c7d7cfa1fa335e9342abc1f82f7a822dfeb36320"
     }
   ],
   "skills": [
@@ -39,7 +39,7 @@
     },
     {
       "name": "dsh-superagent-along-health",
-      "sha256": "04dbfc062fb6f4127743df58f9d6e75192270a19eb881c389ec2de4ff09593c4"
+      "sha256": "473980abb6a7858fc0df216f5e5f118a954be22604bb8d2f7c1d66533d9c3d7f"
     },
     {
       "name": "dsh-superagent-along-scheduling",
