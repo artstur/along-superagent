@@ -48,4 +48,4 @@ pnpm check    # 类型检查、全部测试、构建
 
 本工程基于 DSH Super Agent 的研究原型，保留 GitHub / 飞书编程 Agent 能力和相关技术文档；不是 DeepSeek 官方产品。原型与 Along 扩展均需按实际环境验证，文档中的设计方向不代表全部已实现。
 
-[MIT](LICENSE)，保留上游版权与许可。
+Along Agent 的自有扩展和文档采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE）。第 2 条列明对 Anthropic 及相关主体的限制。上游 DSH Super Agent 原型仍适用 MIT 许可，完整版权和许可声明保留在同一文件末尾。其他第三方组件保留各自的许可。
