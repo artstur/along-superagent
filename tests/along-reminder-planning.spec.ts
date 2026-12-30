@@ -122,6 +122,16 @@ it('requires task-linked original words for an exact clock and recurring action,
   expect(supportsRecurrence('禁止每周一上午提醒我预约周二课程',positive.slice(0,4),'预约周二课程','预约周二课程','weekly',1)).toBe(false)
   expect(nextDailyTime(first,timezone,Date.parse('2027-01-26T05:00:00Z'),first,1)).toBe('2027-02-01T02:00:00.000Z')
 })
+it('reads 晚上12点 as the midnight after the evening, not noon',async()=>{
+  now();const {say,commit}=fixture()
+  async function submit(text:string,content:string,quote:string,action:string,at:string){
+    say(text);return commit([{op:'task.create',trigger:{kind:'time',actor:'user',capability:'reminder'},content,scheduled_at:at,repeat:'once',reminder_plan:{state:'scheduled',source:'user',explanation,evidence:quote,action}}])
+  }
+  const quote='晚上12点提醒我睡觉'
+  expect(await submit(quote,'睡觉',quote,'睡觉','2027-01-03T16:00:00.000Z')).toMatchObject({status:'applied'})
+  const noon='中午12点提醒我吃午饭'
+  expect(await submit(noon,'吃午饭',noon,'吃午饭','2027-01-04T04:00:00.000Z')).toMatchObject({status:'applied'})
+})
 it('binds an overall delegation to each named action and its own day, including the day before class',async()=>{
   now();const {say,commit,store,goal}=fixture()
   const booking='每周二和周五上陶艺课，前一天要预约'

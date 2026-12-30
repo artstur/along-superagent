@@ -84,6 +84,9 @@ describe('staging admission', () => {
   it('reads the intrinsic dimensions of every accepted raster format', () => {
     expect(inspectStagedImage(png(12, 7), 'image/png')).toEqual({ width: 12, height: 7 })
     expect(inspectStagedImage(jpeg(640, 480), 'image/jpeg')).toEqual({ width: 640, height: 480 })
+    // JPEG permits any number of 0xFF fill bytes before a marker; decoders treat them as padding.
+    const padded = new Uint8Array([0xff, 0xd8, 0xff, 0xff, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, ...jpeg(640, 480).subarray(2)])
+    expect(inspectStagedImage(padded, 'image/jpeg')).toEqual({ width: 640, height: 480 })
     expect(inspectStagedImage(gif(3, 5), 'image/gif')).toEqual({ width: 3, height: 5 })
     expect(inspectStagedImage(webpLossless(20, 10), 'image/webp')).toEqual({ width: 20, height: 10 })
   })
