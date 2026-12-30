@@ -302,6 +302,16 @@ describe('reads, sync pull and ack', () => {
     expect((await asA(host, 'GET', `goals/${GOAL_A}/messages`, { query: { before_seq: '-1' } })).status).toBe(400)
   })
 
+  it('refuses malformed task keys and rounded message cursors instead of returning a misleading page', async () => {
+    const { host } = seededHost()
+    for (const cursor of ['["",""]', '["2026-01-01","id","extra"]']) {
+      expect(await asA(host, 'GET', 'tasks', { query: { user_id: USER_A, cursor } }))
+        .toEqual({ status: 400, body: { error: 'invalid_cursor' } })
+    }
+    expect(await asA(host, 'GET', `goals/${GOAL_A}/messages`, { query: { cursor: '9007199254740993' } }))
+      .toEqual({ status: 400, body: { error: 'invalid_cursor' } })
+  })
+
   it('rejects sequence parameters that lose precision before paging', async () => {
     const { host } = seededHost()
     const unsafe = '9007199254740993'
