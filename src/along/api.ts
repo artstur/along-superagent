@@ -278,6 +278,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   if (method === 'POST' && path === 'workspace/reset') {
     if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
     const input = WorkspaceResetSchema.parse(await body())
+    store.userProfile(identity)
     const receipt = store.resetWorkspace(identity.userId, input.request_id, input.workspace_version,
       () => host.workspaceTicketIds?.(identity.userId) ?? [])
     if (!receipt) throw new AlongApiError(409, 'workspace_version_changed')
@@ -287,6 +288,7 @@ async function route(host: AlongApiHost, identity: AlongIdentity, method: string
   if (method === 'POST' && path === 'goals/delete') {
     if (!host.ready()) throw new AlongApiError(503, 'along_source_not_ready')
     const input = GoalDeleteSchema.parse(await body())
+    store.userProfile(identity)
     const receipt = store.deleteGoal(identity.userId, input.goal_id, input.request_id, input.workspace_version,
       () => host.goalTicketIds?.(identity.userId, input.goal_id) ?? [])
     if (!receipt) throw new AlongApiError(409, 'conflict')
