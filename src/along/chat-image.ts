@@ -66,6 +66,9 @@ function jpegSize(data: Uint8Array): { width: number; height: number } | undefin
   if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return undefined
   for (let at = 2; at + 3 < data.length;) {
     if (data[at] !== 0xff) return undefined
+    // 0xFF fill bytes may pad a marker without changing it (ISO/IEC 10918-1 B.1.1.2).
+    while (data[at + 1] === 0xff && at + 3 < data.length) at += 1
+    if (at + 3 >= data.length) return undefined
     const marker = data[at + 1]!
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue }
     const length = be16(data, at + 2)

@@ -171,7 +171,8 @@ function clockInQuote(quote:string,time:string,zone:string,action:string,agentEx
   for (const r of quote.matchAll(/(?:^|[^\d])(\d{1,2})[:：](\d{2})(?!\d)/g)) if (Number(r[1])===h && Number(r[2])===m && directlyReminds(r)) return true
   for (const r of quote.matchAll(/(凌晨|早上|上午|中午|下午|傍晚|晚上|晚间|晚)?\s*([零一二两三四五六七八九十\d]+)[点时](?:([零一二两三四五六七八九十\d]+)分|(半))?/g)) {
     let hour=scheduleNumber(r[2]!)
-    if (/下午|傍晚|晚|中午/.test(r[1]??'') && hour<12) hour+=12
+    if (/晚上|晚间|晚/.test(r[1]??'') && hour===12) hour=0
+    else if (/下午|傍晚|晚|中午/.test(r[1]??'') && hour<12) hour+=12
     if (r[1]==='凌晨' && hour===12) hour=0
     if (hour===h && (r[4]?30:r[3]?scheduleNumber(r[3]):0)===m && directlyReminds(r)) return true
   }
