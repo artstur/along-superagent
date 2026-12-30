@@ -333,6 +333,9 @@ describe('reads, sync pull and ack', () => {
     }
     expect(await asA(host, 'GET', `goals/${GOAL_A}/messages`, { query: { cursor: '9007199254740993' } }))
       .toEqual({ status: 400, body: { error: 'invalid_cursor' } })
+    const oversized = JSON.stringify(['2026-01-01T00:00:00Z', 'a'.repeat(1100)])
+    expect(await asA(host, 'GET', 'tasks', { query: { user_id: USER_A, cursor: oversized } }))
+      .toEqual({ status: 400, body: { error: 'invalid_cursor' } })
   })
 
   it('rejects sequence parameters that lose precision before paging', async () => {

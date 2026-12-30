@@ -638,16 +638,26 @@ export function writePersonalHandoff(file: string, packet: PersonalHandoff): voi
   durableJSON(file, packet)
 }
 export function readPersonalHandoff(file: string): PersonalHandoff {
-  if (statSync(file).mode & 0o077) return fail('handoff_insecure_package')
-  return validatePersonalHandoff(JSON.parse(readFileSync(file, 'utf8')))
+  try {
+    if (statSync(file).mode & 0o077) return fail('handoff_insecure_package')
+    return validatePersonalHandoff(JSON.parse(readFileSync(file, 'utf8')))
+  } catch (error) {
+    if (error instanceof HandoffError) throw error
+    return fail('handoff_invalid_package')
+  }
 }
 export function writeHandoffActivationPermit(file: string, permit: string): void {
   if (existsSync(file) || !hex(permit)) return fail('handoff_output_exists')
   durableJSON(file, { format: HANDOFF_FORMAT, activationPermit: permit })
 }
 export function readHandoffActivationPermit(file: string): string {
-  if (statSync(file).mode & 0o077) return fail('handoff_insecure_permit')
-  const value = JSON.parse(readFileSync(file, 'utf8')) as { format?: unknown; activationPermit?: unknown }
-  if (value.format !== HANDOFF_FORMAT || !hex(value.activationPermit)) return fail('handoff_bad_activation_permit')
-  return value.activationPermit
+  try {
+    if (statSync(file).mode & 0o077) return fail('handoff_insecure_permit')
+    const value = JSON.parse(readFileSync(file, 'utf8')) as { format?: unknown; activationPermit?: unknown } | null
+    if (value?.format !== HANDOFF_FORMAT || !hex(value.activationPermit)) return fail('handoff_bad_activation_permit')
+    return value.activationPermit
+  } catch (error) {
+    if (error instanceof HandoffError) throw error
+    return fail('handoff_bad_activation_permit')
+  }
 }
