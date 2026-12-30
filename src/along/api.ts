@@ -121,7 +121,7 @@ function intParam(query: URLSearchParams, name: string, fallback: number): numbe
   const raw = query.get(name)
   if (raw === null || raw === '') return fallback
   const value = Number(raw)
-  if (!Number.isInteger(value)) throw new AlongApiError(400, 'invalid_param')
+  if (!Number.isSafeInteger(value)) throw new AlongApiError(400, 'invalid_param')
   return value
 }
 const pageLimit = (query: URLSearchParams, cap: number): number => Math.max(1, Math.min(cap, intParam(query, 'limit', 50)))
