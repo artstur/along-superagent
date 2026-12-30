@@ -120,6 +120,24 @@ describe('staging admission', () => {
     expect(await stage('evt-fake', jpeg(8, 8), 'image/png')).toEqual({ status: 400, body: { error: 'image_format_mismatch' } })
   })
 
+  it('does not stage new bytes for a device after replacement', async () => {
+    store.assertUser(USER_A, 'd_12345678')
+    expect((await stage('evt-late', png(8, 8))).status).toBe(404)
+    expect(store.findStagedChatImage(USER_A, 'evt-late')).toBeUndefined()
+  })
+
+  it('does not reuse or bind an unbound reference across devices of the same account', async () => {
+    const first = await stage('evt-repair', png(8, 8))
+    const device = 'd_12345678'
+    store.assertUser(USER_A, device)
+    expect(await stage('evt-repair', png(8, 8), 'image/png', USER_A, device))
+      .toEqual({ status: 409, body: { error: 'conflict' } })
+    const { attachment_id } = first.body as { attachment_id: string }
+    expect(await call(host(), 'events', message('evt-repair', { attachment_id }), USER_A, device))
+      .toMatchObject({ status: 400, body: { reason: 'attachment_unavailable' } })
+    expect(store.findStagedChatImage(USER_A, 'evt-repair')?.status).toBe('staged')
+  })
+
   it('replays a lost response under the same event id and refuses a different image for it', async () => {
     const first = await stage('evt-retry', png(8, 8))
     expect(await stage('evt-retry', png(8, 8))).toEqual(first)
