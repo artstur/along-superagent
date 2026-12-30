@@ -30,6 +30,20 @@ const feedbackAttribute = (taskId: string) => `task.feedback:${taskId}`
 export const feedbackMemoryId = (goalId: string, taskId: string) => id(goalId, feedbackAttribute(taskId))
 export const tradingMemoryId = (goalId: string) => id(goalId, tradingAttribute)
 
+/** Circular median on the 18:00-anchored night window; even samples cut at the largest gap. */
+export function sleepOnsetMedian(minutes: readonly number[]): number | undefined {
+  if (minutes.length < 5) return undefined
+  const sorted = [...minutes].sort((a, b) => a - b)
+  let cut = 0, gap = -1
+  for (let index = 0; index < sorted.length; index += 1) {
+    const next = index + 1 < sorted.length ? sorted[index + 1]! : sorted[0]! + 1440
+    if (next - sorted[index]! > gap) { gap = next - sorted[index]!; cut = index }
+  }
+  const ordered = [...sorted.slice(cut + 1), ...sorted.slice(0, cut + 1).map(value => value + 1440)]
+  const middle = Math.round((ordered[Math.floor((ordered.length - 1) / 2)]! + ordered[Math.floor(ordered.length / 2)]!) / 2)
+  return ((middle % 1440) + 1440) % 1440
+}
+
 function sleep(store: AlongStore, goalId: string, summary: HealthSummaryRow, now: number): DerivedMemory {
   const zone = summary.timezone!, [end] = civilDayBounds(new Date(now).toISOString(), zone, sleepBoundary)
   const start = civilMinutesAfter(end, zone, -14 * 1440)
@@ -48,15 +62,12 @@ function sleep(store: AlongStore, goalId: string, summary: HealthSummaryRow, now
     minutes.push((hour! * 60 + minute! - sleepBoundary * 60 + 1440) % 1440)
     sourceIds.push(night.eventId)
   }
-  minutes.sort((a, b) => a - b)
-  const count = minutes.length
-  const median = count >= 5
-    ? (Math.round((minutes[Math.floor((count - 1) / 2)]! + minutes[Math.floor(count / 2)]!) / 2) + sleepBoundary * 60) % 1440
-    : undefined
+  const count = minutes.length, median = sleepOnsetMedian(minutes)
+  const clockMedian = median === undefined ? undefined : (median + sleepBoundary * 60) % 1440
   return { id: id(goalId, sleepAttribute), kind: 'observation', attributeKey: sleepAttribute, goalId,
-    status: median === undefined ? 'insufficient' : 'active', sourceIds, window: { start, end, timezone: zone }, sampleCount: count,
+    status: clockMedian === undefined ? 'insufficient' : 'active', sourceIds, window: { start, end, timezone: zone }, sampleCount: count,
     data: { statistic: 'median_observed_sleep_onset', minimumNights: 5,
-      ...(median === undefined ? {} : { localTime: `${String(Math.floor(median / 60)).padStart(2, '0')}:${String(median % 60).padStart(2, '0')}` }) } }
+      ...(clockMedian === undefined ? {} : { localTime: `${String(Math.floor(clockMedian / 60)).padStart(2, '0')}:${String(clockMedian % 60).padStart(2, '0')}` }) } }
 }
 
 function workout(goalId: string, summary: HealthSummaryRow, now: number): DerivedMemory | undefined {
