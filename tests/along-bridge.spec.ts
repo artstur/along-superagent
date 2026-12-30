@@ -302,6 +302,14 @@ describe('reads, sync pull and ack', () => {
     expect((await asA(host, 'GET', `goals/${GOAL_A}/messages`, { query: { before_seq: '-1' } })).status).toBe(400)
   })
 
+  it('rejects sequence parameters that lose precision before paging', async () => {
+    const { host } = seededHost()
+    const unsafe = '9007199254740993'
+    expect((await asA(host, 'GET', 'sync', { query: { user_id: USER_A, after_seq: unsafe } })).status).toBe(400)
+    expect((await asA(host, 'GET', `goals/${GOAL_A}/messages`, { query: { before_seq: unsafe } })).status).toBe(400)
+    expect((await asA(host, 'GET', 'sync', { query: { user_id: USER_A, after_seq: String(Number.MAX_SAFE_INTEGER) } })).status).toBe(200)
+  })
+
   it('pulls the sync page and backfills delivered_at on ack', async () => {
     const { store, host } = seededHost()
     const page = await asA(host, 'GET', 'sync', { query: { user_id: USER_A, after_seq: '0' } })
