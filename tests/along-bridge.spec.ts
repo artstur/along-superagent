@@ -233,6 +233,16 @@ describe('event receipts map to the contract status codes', () => {
 })
 
 describe('reads, sync pull and ack', () => {
+  it.each(['goals/delete', 'workspace/reset'])('refuses %s from a replaced device before cleanup', async path => {
+    const { host, store } = seededHost()
+    store.assertUser(USER_A, 'd_12345678')
+    const body = { request_id: 'late', workspace_version: 0, ...(path === 'goals/delete' ? { goal_id: GOAL_A } : {}) }
+    expect((await asA(host, 'POST', path, { body })).status).toBe(404)
+    expect(store.workspace(USER_A).version).toBe(0)
+    expect(store.getGoal(USER_A, GOAL_A)?.status).toBe('active')
+    expect(store.getTask(USER_A, TASK_A)?.status).toBe('open')
+  })
+
   it('resets only the bound workspace and fences stale messages and work across restart', async () => {
     const { host, store } = seededHost()
     const realHost = { ...host, along: new AlongService(store, { inbox: createInbox(store), changeset: createChangeSetModule(store) }) }
