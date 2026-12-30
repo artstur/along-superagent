@@ -85,6 +85,8 @@ export interface ExecutorHost {
    * the Trigger carries none. Absent on deployments without the Along source.
    */
   chatImage?(agent: Agent, trigger: Trigger, signal: AbortSignal): Promise<readonly ImageAttachmentRef[]>
+  /** Marks the trigger's staged image delivered after the Worker message carrying it has been persisted. */
+  chatImageDelivered?(trigger: Trigger): void
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -349,6 +351,10 @@ export class DshExecutor implements Executor {
     // ATS-216: a follow-up chat message may carry an image; resolve it for this Worker's route before delivery.
     const images = await this.inputImages(ticket, input)
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live, undefined, images)
+    if (images.length && input.kind === 'trigger') {
+      const sent = this.host.store.triggers.get(input.triggerId)
+      if (sent) this.host.chatImageDelivered?.(sent)
+    }
   }
   /** The image attachments of a trigger input, resolved from the accepted event for this Worker's session. */
   private async inputImages(ticket: Ticket, input: TicketInput): Promise<readonly ImageAttachmentRef[]> {
@@ -487,6 +493,7 @@ export class DshExecutor implements Executor {
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) }, images)
+    if (images.length && source) this.host.chatImageDelivered?.(source)
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */

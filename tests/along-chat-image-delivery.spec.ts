@@ -17,7 +17,7 @@ import { AgentModel, modelSelectionProjectionDefinition,
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { AlongStore } from '../src/along/store.ts'
 import { createInbox } from '../src/along/inbox.ts'
-import { resolveChatImage, ChatImageDeliveryError } from '../src/along/chat-image-delivery.ts'
+import { resolveChatImage, ChatImageDeliveryError, markChatImageDelivered } from '../src/along/chat-image-delivery.ts'
 import type { Trigger } from '../src/core/index.ts'
 
 const USER = 'u_aaaa1111'
@@ -93,7 +93,24 @@ describe('chat image gate route source', () => {
     expect(images).toHaveLength(1)
     expect(saved).toHaveLength(1)
     expect(deliveryFailed()).toEqual([])
+    // Resolving only prepares the attachment; the row stays readable until the Worker prompt actually succeeds.
+    expect(store.findStagedChatImage(USER, EVENT)?.status).toBe('bound')
+  })
+
+  it('keeps a resolved image readable across retries and a newer upload until the prompt is persisted', async () => {
+    const { agent } = worker({ pending: ROLE_MODEL })
+    expect(await resolveChatImage(store, agent, trigger, new AbortController().signal)).toHaveLength(1)
+    expect(store.findStagedChatImage(USER, EVENT)?.status).toBe('bound')
+    // Another upload sweeps released rows; a resolved-but-not-yet-persisted image must survive a launch retry.
+    expect(store.stageChatImage({ userId: USER, deviceId: DEVICE, eventId: 'evt-next', workspaceVersion: 0,
+      mediaType: 'image/png', data: png }).conflict).toBe(false)
+    expect(store.chatImageBytes(USER, EVENT)).toBeDefined()
+    expect(await resolveChatImage(store, agent, trigger, new AbortController().signal)).toHaveLength(1)
+    markChatImageDelivered(store, trigger)
     expect(store.findStagedChatImage(USER, EVENT)?.status).toBe('delivered')
+    expect(store.stageChatImage({ userId: USER, deviceId: DEVICE, eventId: 'evt-next-2', workspaceVersion: 0,
+      mediaType: 'image/png', data: png }).conflict).toBe(false)
+    expect(store.findStagedChatImage(USER, EVENT)).toBeUndefined()
   })
 
   it('prefers a pending selection over a stale request header', async () => {

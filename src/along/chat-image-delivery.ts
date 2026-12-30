@@ -78,8 +78,14 @@ export async function resolveChatImage(store: AlongStore, agent: Agent, trigger:
   if (!info.inputModalities?.includes('image')) return fail('model_image_unsupported')
   signal.throwIfAborted()
   try {
-    const image = await attachments.saveImage({ data: staged.data, mediaType: staged.mediaType, name: `${staged.attachmentId}` })
-    store.markChatImageDelivered(userId, eventId)
-    return [image]
+    return [await attachments.saveImage({ data: staged.data, mediaType: staged.mediaType, name: `${staged.attachmentId}` })]
   } catch { return fail('attachment_rejected') }
+}
+
+/** Records delivery only after the Worker persisted the image into a DSH message. */
+export function markChatImageDelivered(store: AlongStore, trigger: Trigger): void {
+  if (!triggerHasImage(trigger)) return
+  const eventId = eventIdFromTriggerId(trigger.id), userId = trigger.actor.id
+  if (eventId === undefined || trigger.id !== `along:${userId}:${eventId}`) return
+  store.markChatImageDelivered(userId, eventId)
 }

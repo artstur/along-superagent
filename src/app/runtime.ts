@@ -49,7 +49,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { registerAlongSource, type AlongApiHost } from '../along/api.ts'
 import { startDeliveryPump } from '../along/delivery.ts'
-import { resolveChatImage } from '../along/chat-image-delivery.ts'
+import { markChatImageDelivered, resolveChatImage } from '../along/chat-image-delivery.ts'
 import { createChangeSetModule } from '../along/changeset.ts'
 import { createInbox } from '../along/inbox.ts'
 import { createRunRecord, type RunRecordModule } from '../along/runrecord.ts'
@@ -205,7 +205,8 @@ export class Runtime extends Service implements SourceHost {
         // ATS-216: only a Worker that already owns this user's ticket may obtain the message's image, and only
         // from the accepted event — never from the trigger text or from anything a model wrote.
         chatImage: async (agent, trigger, signal) => along
-          ? resolveChatImage(along.service.alongStore, agent, trigger, signal) : [] })
+          ? resolveChatImage(along.service.alongStore, agent, trigger, signal) : [],
+        chatImageDelivered: trigger => { if (along) markChatImageDelivered(along.service.alongStore, trigger) } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate),
