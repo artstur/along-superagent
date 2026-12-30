@@ -228,7 +228,7 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
         const attachmentId = envelope.payload.event_type === 'along.user_message' ? envelope.payload.attachment_id : undefined
         if (attachmentId !== undefined) {
           const staged = store.findStagedChatImage(identity.userId, envelope.event_id)
-          if (!staged || staged.attachmentId !== attachmentId || staged.status === 'failed' ||
+          if (!staged || staged.deviceId !== identity.deviceId || staged.attachmentId !== attachmentId || staged.status === 'failed' ||
               staged.workspaceVersion !== (envelope.workspace_version ?? 0) ||
               (staged.status === 'staged' && Date.parse(staged.expiresAt) <= Date.parse(receivedAt))) {
             return reject('attachment_unavailable', envelope.event_id)

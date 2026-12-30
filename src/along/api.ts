@@ -219,6 +219,7 @@ function stageChatImage(host: AlongApiHost, identity: AlongIdentity, body: unkno
   const service = host.along
   if (service === undefined) throw new AlongApiError(503, 'along_source_not_ready')
   const input = ChatImageStageSchema.parse(body)
+  service.alongStore.userProfile(identity)
   if (input.workspace_version !== service.alongStore.workspace(identity.userId).version) {
     throw new AlongApiError(409, 'workspace_version_changed')
   }

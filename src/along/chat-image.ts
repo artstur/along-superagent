@@ -9,7 +9,7 @@
  * Admission here is deliberately independent of the DSH attachment service: this module owns the *staging*
  * contract (canonical base64, decoded size, declared-vs-actual format, intrinsic dimensions), while
  * `attachments.saveImage()` remains the authoritative full-decode admission at the moment the bytes reach a
- * Worker. A disguised or truncated upload is refused here, before any row is written.
+ * Worker. Staging checks the declared format and dimensions only. A valid header can still precede incomplete image data.
  */
 import { createHash, randomBytes } from 'node:crypto'
 

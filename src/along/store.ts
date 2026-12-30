@@ -1544,7 +1544,7 @@ export class AlongStore {
   /**
    * Stages one uploaded chat image against the candidate `event_id` the phone will send with it.
    *
-   * Idempotent per `(user_id, event_id)`: replaying the same bytes after a lost response returns the original
+   * For the same device and workspace, replaying the same event id and bytes after a lost response returns the original
    * reference and expiry, while replaying different bytes for the same id is refused (`conflict`) so a retry can
    * never silently swap the image a queued event already points at. Unbound rows are swept before the write, and
    * the per-user cap drops the oldest unbound rows so a phone that keeps uploading without sending cannot grow
@@ -1562,7 +1562,8 @@ export class AlongStore {
       const existing = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', input.userId, input.eventId)
       if (existing !== undefined) {
         // A bound or delivered row is the image an already-accepted event carries: its bytes must not change.
-        const reusable = this.text(existing.digest) === digest && this.text(existing.status) !== 'failed'
+        const reusable = this.text(existing.device_id) === input.deviceId && this.int(existing.workspace_version) === input.workspaceVersion
+          && this.text(existing.digest) === digest && this.text(existing.status) !== 'failed'
         return { attachment_id: this.text(existing.attachment_id), expires_at: this.text(existing.expires_at), conflict: !reusable }
       }
       const unbound = this.all("SELECT attachment_id FROM chat_image_stage WHERE user_id = ? AND status = 'staged' ORDER BY created_at DESC", input.userId)
@@ -1579,12 +1580,12 @@ export class AlongStore {
 
   /** The staged row of one `(user, event)`, or `undefined` — the receive machine's binding check and the Worker's source. */
   findStagedChatImage(userId: string, eventId: string): {
-    attachmentId: string; mediaType: ChatImageMediaType; bytes: number; width: number; height: number
+    attachmentId: string; deviceId: string; mediaType: ChatImageMediaType; bytes: number; width: number; height: number
     workspaceVersion: number; status: string; expiresAt: string; digest: string
   } | undefined {
     const row = this.one('SELECT * FROM chat_image_stage WHERE user_id = ? AND event_id = ?', userId, eventId)
     if (row === undefined) return undefined
-    return { attachmentId: this.text(row.attachment_id), mediaType: this.text(row.media_type) as ChatImageMediaType,
+    return { attachmentId: this.text(row.attachment_id), deviceId: this.text(row.device_id), mediaType: this.text(row.media_type) as ChatImageMediaType,
       bytes: this.int(row.bytes), width: this.int(row.width), height: this.int(row.height),
       workspaceVersion: this.int(row.workspace_version), status: this.text(row.status), expiresAt: this.text(row.expires_at),
       digest: this.text(row.digest) }
