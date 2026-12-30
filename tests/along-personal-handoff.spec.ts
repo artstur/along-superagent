@@ -471,6 +471,22 @@ describe('administrative CLI sequence', () => {
     } finally { source.close() }
   })
 
+  it('refuses private, loopback, link-local, CGNAT and IPv6 local handoff targets', () => {
+    const source = fixture(join(dir, 'target-check', 'along.sqlite'))
+    try {
+      const packet = source.exportPersonalHandoff(INPUT)
+      for (const targetOrigin of ['http://along.example.com', 'https://localhost', 'https://127.0.0.1', 'https://10.1.2.3',
+        'https://192.168.1.9', 'https://169.254.1.1', 'https://172.16.0.1', 'https://172.31.255.254', 'https://0.0.0.0',
+        'https://100.64.0.1', 'https://[fc00::1]', 'https://[fd12::1]', 'https://[fe80::1]', 'https://[::ffff:127.0.0.1]']) {
+        expect(() => validatePersonalHandoff({ ...packet, manifest: { ...packet.manifest, targetOrigin } }), targetOrigin)
+          .toThrow('handoff_invalid_target')
+      }
+      for (const targetOrigin of ['https://along.example.com', 'https://172.32.0.1', 'https://8.8.8.8']) {
+        expect(() => validatePersonalHandoff({ ...packet, manifest: { ...packet.manifest, targetOrigin } }), targetOrigin).not.toThrow()
+      }
+    } finally { source.close() }
+  })
+
   it('rehearses freeze/stage/retry/retire/activate with private files and exact source continuity', () => {
     const sourceDir = join(dir, 'source'), targetDir = join(dir, 'target'), sourceState = join(dir, 'source-dsh'), targetState = join(dir, 'target-dsh')
     fixture().close(); mkdirSync(targetDir); dsh(sourceState); dsh(targetState)

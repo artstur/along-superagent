@@ -271,6 +271,24 @@ export interface HandoffExportInput {
   migrationId: string; sourceUserId: string; sourceDeviceId: string; goalIds: string[]; targetOrigin: string
   activationPermitSHA256: string; hostCompanionSHA256: string; createdAt: string
 }
+function nonPublicTarget(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  if (host === 'localhost') return true
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (ipv4) {
+    const a = Number(ipv4[1]), b = Number(ipv4[2])
+    if (ipv4.slice(1).some(part => Number(part) > 255)) return true
+    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const v6 = host.slice(1, -1)
+    if (v6 === '::' || v6 === '::1' || v6.startsWith('::ffff:')) return true
+    const first = Number.parseInt(v6.split(':')[0] || '0', 16)
+    return (first >= 0xfc00 && first <= 0xfdff) || (first >= 0xfe80 && first <= 0xfebf)
+  }
+  return false
+}
 function validateInput(input: HandoffExportInput): void {
   if (!id(input.migrationId) || !/^u_[a-f0-9]{8}$/.test(input.sourceUserId) || !/^d_[a-f0-9]{8}$/.test(input.sourceDeviceId) ||
     !Array.isArray(input.goalIds) || input.goalIds.length < 1 || input.goalIds.some(goal => !id(goal)) || !hex(input.activationPermitSHA256) || !hex(input.hostCompanionSHA256) ||
@@ -278,7 +296,7 @@ function validateInput(input: HandoffExportInput): void {
   let target: URL
   try { target = new URL(input.targetOrigin) } catch { return fail('handoff_invalid_target') }
   if (target.protocol !== 'https:' || target.origin !== input.targetOrigin || target.username || target.password ||
-    target.hostname === 'localhost' || target.hostname === '[::1]' || /^(?:127\.|10\.|192\.168\.|169\.254\.)/.test(target.hostname)) return fail('handoff_invalid_target')
+    nonPublicTarget(target.hostname)) return fail('handoff_invalid_target')
 }
 
 /** Header-only validation is also used by persisted startup fences, which must fail closed when corrupted. */
