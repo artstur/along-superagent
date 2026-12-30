@@ -210,14 +210,17 @@ const decodeKeyCursor = (cursor: string | undefined): [string, string] | undefin
   if (cursor === undefined) return undefined
   let value: unknown
   try { value = JSON.parse(cursor) } catch { throw new Error('invalid page cursor') }
-  if (!Array.isArray(value) || typeof value[0] !== 'string' || typeof value[1] !== 'string') throw new Error('invalid page cursor')
+  if (!Array.isArray(value) || value.length !== 2 || !value.every(part => typeof part === 'string' && part.length > 0)) {
+    throw new Error('invalid page cursor')
+  }
   return [value[0], value[1]]
 }
 /** Continuation cursor of seq-keyed pages: a plain non-negative integer string. */
 const decodeSeqCursor = (cursor: string | undefined): number | undefined => {
   if (cursor === undefined) return undefined
-  if (!/^\d+$/.test(cursor)) throw new Error('invalid page cursor')
-  return Number(cursor)
+  const seq = Number(cursor)
+  if (!/^\d+$/.test(cursor) || !Number.isSafeInteger(seq)) throw new Error('invalid page cursor')
+  return seq
 }
 const DELIVERY_LEASE_MS = 30_000
 const DELIVERY_FAILURE_LIMIT = 12
