@@ -243,6 +243,19 @@ describe('reads, sync pull and ack', () => {
     expect(store.getTask(USER_A, TASK_A)?.status).toBe('open')
   })
 
+  it('does not let a delayed event rebind the account after a device replacement', async () => {
+    const { host, store } = seededHost()
+    const live = { ...host, along: new AlongService(store, { inbox: createInbox(store) }) }
+    const current = { user: USER_A, device: 'd_12345678' }
+    store.assertUser(USER_A, current.device)
+    const body = envelope({ event_id: 'late-rebind' })
+    expect(await asA(live, 'POST', 'events', { body })).toMatchObject({ status: 400, body: { status: 'rejected', reason: 'not_found' } })
+    expect(store.findInboxEvent(USER_A, 'late-rebind')).toBeUndefined()
+    expect((await call(live, 'POST', 'profile', { ...current, body: {} })).status).toBe(200)
+    expect((await call(live, 'POST', 'events', { ...current, body })).status).toBe(200)
+    expect(store.findInboxEvent(USER_A, 'late-rebind')?.deviceId).toBe(current.device)
+  })
+
   it('resets only the bound workspace and fences stale messages and work across restart', async () => {
     const { host, store } = seededHost()
     const realHost = { ...host, along: new AlongService(store, { inbox: createInbox(store), changeset: createChangeSetModule(store) }) }

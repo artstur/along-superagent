@@ -462,6 +462,10 @@ export class AlongStore {
         userId, deviceId ?? '', new Date().toISOString())
     })
   }
+  /** Unpaired local imports have no device yet. Only explicit pairing may replace a nonempty binding. */
+  hasDifferentDevice({ userId, deviceId }: AlongIdentity): boolean {
+    return !!this.one("SELECT 1 FROM user WHERE id=? AND device_id<>'' AND device_id<>?", userId, deviceId)
+  }
   userProfile({ userId, deviceId }: AlongIdentity): { nickname: string | null; revision: number } {
     const row = this.one(`SELECT u.name, m.value AS revision FROM user u LEFT JOIN meta m ON m.key = ?
       WHERE u.id = ? AND u.device_id = ?`, nicknameRevisionKey(userId), userId, deviceId)

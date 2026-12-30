@@ -13,7 +13,7 @@ const user='u_owner',goal='g_study',peer='g_other',identity={userId:user,deviceI
 const at=(hour:number)=>new Date(Date.UTC(2026,11,4,hour)).toISOString()
 let store:AlongStore,dir:string
 function addGoal(userId:string,goalId:string) {
-  store.assertUser(userId,'device')
+  store.assertUser(userId,userId===user?identity.deviceId:'device')
   store.insertGoal({userId,goalId,domain:'custom'})
   store.appendGoalRevision({userId,goalId,title:'私人目标 '+goalId,status:'active'})
   store.ensureInputVersion(userId,goalId)

@@ -89,6 +89,10 @@ export function createInbox(store: AlongStore,activation=new TaskActivation({sto
       return store.atomic(() => {
         const raw = isRecord(input) ? input : undefined
         const rawEventId = legalId(raw?.event_id)
+        // A late request must neither replace the device nor reserve the event id against a legitimate retry.
+        if (store.hasDifferentDevice(identity)) {
+          return { status: 'rejected', event_id: rawEventId ?? '', reason: 'not_found' }
+        }
         const receivedAt = new Date().toISOString()
         /** Falls the rejected row (when a legal event id anchors it) and answers the unified external reason. */
         const reject = (reason: string, eventId: string | undefined): EventReceipt => {
