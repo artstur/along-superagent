@@ -17,7 +17,7 @@ import { testMachine } from './fixtures/deployment.ts'
 import { runHandoffCLI } from '../src/along-handoff.ts'
 import { abortHandoff, activateHandoffTarget, assertHandoffOrchestratorDrained, assertHandoffStartupAllowed,
   canonicalHandoffJSON, expectedHandoffTarget, freezeHandoffSource, HANDOFF_FENCE, HANDOFF_TABLES, handoffSHA256,
-  readHandoffStatus, retireHandoffSource, stageHandoffTarget, validatePersonalHandoff, withColdHandoffLocks,
+  readHandoffActivationPermit, readHandoffStatus, readPersonalHandoff, retireHandoffSource, stageHandoffTarget, validatePersonalHandoff, withColdHandoffLocks, HandoffError,
   type HandoffExportInput, type PersonalHandoff } from '../src/along/handoff.ts'
 
 const USER = 'u_11223344', DEVICE = 'd_11223344', GOAL = 'g_original', TASK = 't_original'
@@ -516,6 +516,31 @@ describe('administrative CLI sequence', () => {
     runHandoffCLI(['retire-source', ...flags(sourceDir, sourceState), '--migration-id', INPUT.migrationId, '--permit-file', permit])
     expect(runHandoffCLI(['activate-target', ...flags(targetDir, targetState), '--migration-id', INPUT.migrationId, '--package', packet, '--permit-file', permit]))
       .toMatchObject({ phase: 'target_active', targetReceipt: first.targetReceipt })
+  })
+})
+
+describe('readable errors for package and permit files', () => {
+  const thrown = (work: () => unknown): unknown => { try { work(); return 'none' } catch (error) { return error } }
+  it('maps missing, unreadable or malformed package and permit files to stable HandoffError codes', () => {
+    const missing = join(dir, 'missing.json'), broken = join(dir, 'broken.json')
+    writeFileSync(broken, '{broken', { mode: 0o600 })
+    for (const file of [missing, broken]) {
+      const error = thrown(() => readPersonalHandoff(file))
+      expect(error).toBeInstanceOf(HandoffError)
+      expect((error as HandoffError).code).toBe('handoff_invalid_package')
+    }
+    for (const content of ['{broken', 'null', '{}']) {
+      const file = join(dir, 'permit-' + Buffer.from(content).toString('hex') + '.json')
+      writeFileSync(file, content, { mode: 0o600 }); chmodSync(file, 0o600)
+      const error = thrown(() => readHandoffActivationPermit(file))
+      expect(error).toBeInstanceOf(HandoffError)
+      expect((error as HandoffError).code).toBe('handoff_bad_activation_permit')
+    }
+    const missingPermit = thrown(() => readHandoffActivationPermit(join(dir, 'no-permit.json')))
+    expect(missingPermit).toBeInstanceOf(HandoffError)
+    expect((missingPermit as HandoffError).code).toBe('handoff_bad_activation_permit')
+    const loose = join(dir, 'loose.json'); writeFileSync(loose, '{}', { mode: 0o600 }); chmodSync(loose, 0o644)
+    expect(() => readPersonalHandoff(loose)).toThrow('handoff_insecure_package')
   })
 })
 

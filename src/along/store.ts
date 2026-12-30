@@ -206,8 +206,10 @@ export function assertAlongDataIsolation(alongStateDir: string, workerRoot: stri
 const MAX_PAGE = 200
 const pageLimit = (limit: number): number => Math.max(1, Math.min(MAX_PAGE, Math.floor(limit)))
 const encodeKeyCursor = (at: string, id: string): string => JSON.stringify([at, id])
+const MAX_KEY_CURSOR_LENGTH = 1024
 const decodeKeyCursor = (cursor: string | undefined): [string, string] | undefined => {
   if (cursor === undefined) return undefined
+  if (cursor.length > MAX_KEY_CURSOR_LENGTH) throw new Error('invalid page cursor')
   let value: unknown
   try { value = JSON.parse(cursor) } catch { throw new Error('invalid page cursor') }
   if (!Array.isArray(value) || value.length !== 2 || !value.every(part => typeof part === 'string' && part.length > 0)) {
